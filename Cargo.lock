@@ -2239,8 +2239,7 @@ dependencies = [
 [[package]]
 name = "hwmedia"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46755e832954d1fb72aa8af3b5224e982535e3b446738cc4855f7ac49b696455"
+source = "git+https://github.com/v0l/hwmedia?rev=852015343cc6c984b43f79a535d5a702542a9017#852015343cc6c984b43f79a535d5a702542a9017"
 dependencies = [
  "cudarc",
  "js-sys",
