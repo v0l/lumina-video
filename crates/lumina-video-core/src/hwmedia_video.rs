@@ -19,6 +19,8 @@ use crate::media_backend::{
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::video::MacOSGpuSurface;
+#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+use crate::video::WindowsGpuSurface;
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 #[cfg(target_os = "linux")]
 use crate::video::{DmaBufPlane, LinuxGpuSurface};
@@ -32,7 +34,13 @@ const PENDING_LIMIT: usize = 32;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 const OUTPUT: OutputPreference = OutputPreference::Native;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+const OUTPUT: OutputPreference = OutputPreference::Native;
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "ios",
+    all(target_os = "windows", feature = "windows-native-video")
+)))]
 const OUTPUT: OutputPreference = OutputPreference::Cpu(HwFormat::Nv12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -339,6 +347,19 @@ fn native_surface(
                 )
             };
             Ok(DecodedFrame::MacOS(surface))
+        }
+        #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
+        NativeKind::D3d11SharedHandle => {
+            let owner = native
+                .owner
+                .clone()
+                .ok_or_else(|| MediaError::Decode("native frame without an owner".into()))?;
+            let handle = windows::Win32::Foundation::HANDLE(native.handle as *mut std::ffi::c_void);
+            // SAFETY: the owner keeps the shared texture and its NT handle alive for the surface's lifetime.
+            let surface = unsafe {
+                WindowsGpuSurface::new(handle, width, height, PixelFormat::Nv12, None, owner)
+            };
+            Ok(DecodedFrame::Windows(surface))
         }
         kind => Err(MediaError::Unsupported(format!(
             "hwmedia {kind:?} frames are not imported on this platform yet"
