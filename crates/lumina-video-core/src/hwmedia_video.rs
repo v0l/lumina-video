@@ -381,13 +381,17 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {
         let plan = plan_for(stream).ok()?;
         let caps = self.backend().capabilities();
-        let provider = caps
+        let entry = caps
             .find(Media::Video, Direction::Decode, plan.config.codec())
             .into_iter()
             .find(|e| {
                 e.implementation == hwmedia::Implementation::Hardware && plan.config.fits(e).is_ok()
-            })
-            .map(|e| e.provider.clone())?;
+            })?;
+        let provider = if entry.provider.is_empty() {
+            caps.backend.clone()
+        } else {
+            entry.provider.clone()
+        };
         Some(format!("hwmedia:{provider}"))
     }
 
