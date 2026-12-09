@@ -346,6 +346,21 @@ pub mod macos {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Result<wgpu::Texture, ZeroCopyError> {
+        import_iosurface_plane(device, io_surface, 0, width, height, format)
+    }
+
+    /// Imports one plane of an IOSurface as a wgpu texture.
+    ///
+    /// # Safety
+    /// `io_surface` must be a valid IOSurfaceRef that stays alive for the call and the texture's life.
+    pub unsafe fn import_iosurface_plane(
+        device: &wgpu::Device,
+        io_surface: IOSurfaceRef,
+        plane: usize,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+    ) -> Result<wgpu::Texture, ZeroCopyError> {
         if io_surface.is_null() {
             return Err(ZeroCopyError::InvalidResource(
                 "IOSurface is null".to_string(),
@@ -389,7 +404,7 @@ pub mod macos {
             // SAFETY: io_surface was checked non-null above and the caller keeps the IOSurface alive for this call.
             let surface = &*(io_surface as *const objc2_io_surface::IOSurfaceRef);
             let Some(metal_texture) =
-                metal_device.newTextureWithDescriptor_iosurface_plane(&descriptor, surface, 0)
+                metal_device.newTextureWithDescriptor_iosurface_plane(&descriptor, surface, plane)
             else {
                 warn!("Metal newTextureWithDescriptor:iosurface:plane: returned null");
                 return Err(ZeroCopyError::TextureCreationFailed(

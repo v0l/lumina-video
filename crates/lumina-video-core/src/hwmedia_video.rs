@@ -17,6 +17,8 @@ use crate::media_backend::{
     ticks_to_duration, DecodedVideo, DecoderOptions, MediaError, Packet, RawCodec, RawVideoDecoder,
     RawVideoSpec, Receive, StreamInfo, VideoDecode, VideoDecoderProvider,
 };
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::video::MacOSGpuSurface;
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 #[cfg(target_os = "linux")]
 use crate::video::{DmaBufPlane, LinuxGpuSurface};
@@ -28,10 +30,10 @@ const STALL_LIMIT: Duration = Duration::from_secs(5);
 #[cfg(not(target_arch = "wasm32"))]
 const PENDING_LIMIT: usize = 32;
 
-#[cfg(target_arch = "wasm32")]
-const OUTPUT_FORMAT: HwFormat = HwFormat::Rgba8;
-#[cfg(not(target_arch = "wasm32"))]
-const OUTPUT_FORMAT: HwFormat = HwFormat::Nv12;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const OUTPUT: OutputPreference = OutputPreference::Native;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const OUTPUT: OutputPreference = OutputPreference::Cpu(HwFormat::Nv12);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -188,8 +190,8 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         } else {
             vec![SideData::ParameterSets(sets)]
         },
-        output: OutputPreference::Cpu(OUTPUT_FORMAT),
-        allow_not_hardware: cfg!(target_arch = "wasm32"),
+        output: OUTPUT,
+        allow_not_hardware: false,
         ..Default::default()
     };
     Ok(Plan {
@@ -315,6 +317,28 @@ fn native_surface(
                 )
             };
             Ok(DecodedFrame::Linux(surface))
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        NativeKind::IoSurface | NativeKind::CvPixelBuffer => {
+            let surface = hwmedia::apple::io_surface_handle(native)
+                .filter(|h| *h != 0)
+                .ok_or_else(|| MediaError::Decode("frame has no IOSurface behind it".into()))?;
+            let owner = native
+                .owner
+                .clone()
+                .ok_or_else(|| MediaError::Decode("native frame without an owner".into()))?;
+            // SAFETY: the owner keeps the CVPixelBuffer, and with it the IOSurface, alive for the surface's lifetime.
+            let surface = unsafe {
+                MacOSGpuSurface::new(
+                    surface as *mut std::ffi::c_void,
+                    width,
+                    height,
+                    PixelFormat::Nv12,
+                    None,
+                    owner,
+                )
+            };
+            Ok(DecodedFrame::MacOS(surface))
         }
         kind => Err(MediaError::Unsupported(format!(
             "hwmedia {kind:?} frames are not imported on this platform yet"
