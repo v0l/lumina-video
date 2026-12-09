@@ -8,16 +8,18 @@ use std::thread;
 use std::time::Instant;
 
 use hwmedia::{
-    Backend, Chunk, Codec, ConfigInfo, Direction, Event, FlushId, FrameData, Media,
-    OutputPreference, Packaging, PixelFormat as HwFormat, Plane as HwPlane, SideData, SubmitError,
-    VideoDecoder, VideoDecoderConfig, VideoFrame as HwFrame,
+    Backend, Chunk, Codec, ConfigInfo, Direction, Event, FlushId, FrameData, Media, NativeFrame,
+    NativeKind, OutputPreference, Packaging, PixelFormat as HwFormat, Plane as HwPlane, SideData,
+    SubmitError, VideoDecoder, VideoDecoderConfig, VideoFrame as HwFrame,
 };
 
 use crate::media_backend::{
     ticks_to_duration, DecodedVideo, DecoderOptions, MediaError, Packet, RawCodec, RawVideoDecoder,
     RawVideoSpec, Receive, StreamInfo, VideoDecode, VideoDecoderProvider,
 };
-use crate::video::{CpuFrame, PixelFormat, Plane};
+use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
+#[cfg(target_os = "linux")]
+use crate::video::{DmaBufPlane, LinuxGpuSurface};
 
 #[cfg(not(target_arch = "wasm32"))]
 const POLL_IDLE: Duration = Duration::from_micros(200);
@@ -200,10 +202,18 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
 
 fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
     let pts = Duration::from_micros(frame.pts_us.max(0) as u64);
-    let FrameData::Cpu { format, planes } = frame.data else {
-        return Err(MediaError::Unsupported(
-            "hwmedia delivered a native frame, this route maps CPU frames".into(),
-        ));
+    let (width, height) = (frame.width, frame.height);
+    let format = match &frame.data {
+        FrameData::Native(native) => {
+            return Ok(DecodedVideo {
+                pts,
+                frame: native_surface(native, width, height)?,
+            })
+        }
+        FrameData::Cpu { format, .. } => *format,
+    };
+    let FrameData::Cpu { planes, .. } = frame.data else {
+        return Err(MediaError::Unsupported("unexpected frame kind".into()));
     };
     let mut planes = planes.into_iter();
     let first = planes
@@ -246,7 +256,70 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
             )))
         }
     };
-    Ok(DecodedVideo { pts, frame: cpu })
+    Ok(DecodedVideo {
+        pts,
+        frame: DecodedFrame::Cpu(cpu),
+    })
+}
+
+fn drm_pixel_format(fourcc: u32) -> Option<PixelFormat> {
+    match &fourcc.to_le_bytes() {
+        b"NV12" => Some(PixelFormat::Nv12),
+        b"YU12" => Some(PixelFormat::Yuv420p),
+        b"AR24" | b"XR24" => Some(PixelFormat::Bgra),
+        b"AB24" | b"XB24" => Some(PixelFormat::Rgba),
+        _ => None,
+    }
+}
+
+fn native_surface(
+    native: &NativeFrame,
+    width: u32,
+    height: u32,
+) -> Result<DecodedFrame, MediaError> {
+    match native.kind {
+        #[cfg(target_os = "linux")]
+        NativeKind::DmaBuf => {
+            let format = drm_pixel_format(native.drm_fourcc).ok_or_else(|| {
+                MediaError::Unsupported(format!(
+                    "DMABuf fourcc {:#x} has no lumina pixel format",
+                    native.drm_fourcc
+                ))
+            })?;
+            let owner = native
+                .owner
+                .clone()
+                .ok_or_else(|| MediaError::Decode("DMABuf frame without an owner".into()))?;
+            let planes: Vec<DmaBufPlane> = native
+                .dma_planes
+                .iter()
+                .map(|p| DmaBufPlane {
+                    fd: p.fd,
+                    offset: u64::from(p.offset),
+                    stride: p.stride,
+                    size: 0,
+                })
+                .collect();
+            let single_fd = planes.len() > 1 && planes.iter().all(|p| p.fd == planes[0].fd);
+            // SAFETY: the owner holds the exported surface and its file descriptors for as long as the surface lives.
+            let surface = unsafe {
+                LinuxGpuSurface::new(
+                    planes,
+                    width,
+                    height,
+                    format,
+                    native.drm_modifier,
+                    single_fd,
+                    None,
+                    owner,
+                )
+            };
+            Ok(DecodedFrame::Linux(surface))
+        }
+        kind => Err(MediaError::Unsupported(format!(
+            "hwmedia {kind:?} frames are not imported on this platform yet"
+        ))),
+    }
 }
 
 fn split_contiguous(mut first: HwPlane, height: usize) -> Result<(HwPlane, HwPlane), MediaError> {

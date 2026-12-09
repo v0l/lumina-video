@@ -13,7 +13,7 @@ use crate::media_backend::{
     RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleCue, SubtitleDecode,
     SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider,
 };
-use crate::video::{CpuFrame, PixelFormat, Plane};
+use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 pub fn providers() -> MediaProviders {
     MediaProviders {
@@ -490,7 +490,7 @@ impl VideoDecode for FfmpegVideoDecode {
                 let pts = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
                 Ok(Receive::Item(DecodedVideo {
                     pts,
-                    frame: self.convert(&frame)?,
+                    frame: DecodedFrame::Cpu(self.convert(&frame)?),
                 }))
             }
             Err(ffmpeg::Error::Eof) => Ok(Receive::Finished),

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::audio::AudioSamples;
-use crate::video::CpuFrame;
+use crate::video::DecodedFrame;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum MediaError {
@@ -182,7 +182,7 @@ impl Packet {
 #[derive(Debug, Clone)]
 pub struct DecodedVideo {
     pub pts: Duration,
-    pub frame: CpuFrame,
+    pub frame: DecodedFrame,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -6,7 +6,7 @@ use lumina_video_core::media_backend::{
 };
 use lumina_video_core::media_decoder::open_raw_decoder;
 
-use super::video::{DecodedFrame, VideoError, VideoFrame};
+use super::video::{VideoError, VideoFrame};
 
 pub(crate) fn raw_codec_of(name: &str) -> Option<RawCodec> {
     let lower = name.to_ascii_lowercase();
@@ -99,10 +99,7 @@ impl LiveVideoDecoder {
         let packet: Packet = self.packets.packet(data, timestamp_us, keyframe);
         self.decoder.send(&packet).map_err(media_error)?;
         match self.decoder.receive().map_err(media_error)? {
-            Receive::Item(frame) => Ok(Some(VideoFrame::new(
-                frame.pts,
-                DecodedFrame::Cpu(frame.frame),
-            ))),
+            Receive::Item(frame) => Ok(Some(VideoFrame::new(frame.pts, frame.frame))),
             Receive::NeedInput | Receive::Finished => Ok(None),
         }
     }

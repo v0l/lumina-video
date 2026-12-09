@@ -14,9 +14,7 @@ use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
     Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant,
 };
-use crate::video::{
-    DecodedFrame, HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata,
-};
+use crate::video::{HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata};
 
 pub fn open_raw_decoder(
     providers: &MediaProviders,
@@ -606,7 +604,7 @@ impl MediaVideoDecoder {
                         self.discard_until = None;
                     }
                     self.last_pts = Some(pts);
-                    return Ok(Some(VideoFrame::new(pts, DecodedFrame::Cpu(frame.frame))));
+                    return Ok(Some(VideoFrame::new(pts, frame.frame)));
                 }
                 Receive::Finished => {
                     self.eof = true;
