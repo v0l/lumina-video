@@ -61,7 +61,7 @@ pub use lumina_video_core::triple_buffer;
 // Platform-specific re-exports
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use lumina_video_core::audio_decoder;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub use lumina_video_core::macos_video;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use lumina_video_core::video_decoder;
@@ -147,7 +147,7 @@ pub use video_player::{VideoPlayer, VideoPlayerExt, VideoPlayerResponse};
 #[cfg(target_os = "android")]
 pub use android_video::{AndroidVideoDecoder, AndroidZeroCopySnapshot, ZeroCopyStatus};
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "ios")]
 pub use macos_video::{MacOSVideoDecoder, MacOSZeroCopyStatsSnapshot};
 
 #[cfg(target_os = "linux")]

@@ -124,11 +124,6 @@ ffmpeg = ["dep:ffmpeg-next"]
 hwmedia = ["dep:hwmedia"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
-[[test]]
-name = "macos_media_info"
-path = "tests/macos_media_info/main.rs"
-harness = false
-
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-clippy\"))"] }
 

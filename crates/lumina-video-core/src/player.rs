@@ -23,13 +23,13 @@ use crate::audio::AudioHandle;
 ))]
 use crate::frame_queue::AudioThread;
 use crate::frame_queue::{DecodeThread, FrameQueue, FrameScheduler};
-#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[cfg(target_os = "ios")]
 use crate::macos_video::MacOSVideoDecoder;
 use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
 /// Returns true if the URL points to a container format supported by AVFoundation.
-#[cfg(any(target_os = "ios", target_os = "macos"))]
+#[cfg(target_os = "ios")]
 fn is_avfoundation_supported_container(url: &str) -> bool {
     let path = url.split('?').next().unwrap_or(url);
     let ext = path
@@ -195,28 +195,6 @@ impl CorePlayer {
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
-        #[cfg(target_os = "macos")]
-        let macos_decoder_result: Option<Result<MacOSVideoDecoder, VideoError>> = {
-            if is_avfoundation_supported_container(&url)
-                && !std::env::var("LUMINA_VIDEO_BACKEND")
-                    .is_ok_and(|v| v.eq_ignore_ascii_case("ffmpeg"))
-            {
-                tracing::info!("Initializing macOS VideoToolbox decoder on main thread");
-                Some(MacOSVideoDecoder::new(&url))
-            } else {
-                tracing::info!(
-                    "Skipping macOS decoder for unsupported container, using FFmpeg: {}",
-                    url
-                );
-                None
-            }
-        };
-
-        // iOS: dispatch decoder creation to main queue for any-thread safety.
-        // run_on_main: if already on main thread, runs inline (no dispatch).
-        // Otherwise dispatches synchronously to main queue and waits.
-        // MacOSVideoDecoder::new() internally calls MainThreadMarker::new()
-        // which succeeds because run_on_main guarantees main-thread execution.
         #[cfg(target_os = "ios")]
         let ios_decoder_result: Option<Result<MacOSVideoDecoder, VideoError>> = {
             if is_avfoundation_supported_container(&url) {
@@ -231,32 +209,6 @@ impl CorePlayer {
         };
 
         let handle = std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                use crate::video_decoder::FfmpegDecoder;
-                match macos_decoder_result {
-                    Some(Ok(d)) => {
-                        tracing::info!("Using macOS VideoToolbox hardware decoder");
-                        Ok(Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
-                    }
-                    Some(Err(e)) => {
-                        tracing::warn!(
-                            "macOS VideoToolbox decoder failed, falling back to FFmpeg: {:?}",
-                            e
-                        );
-                        FfmpegDecoder::new(&url).map(|d| {
-                            Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
-                        })
-                    }
-                    None => {
-                        tracing::info!("Using FFmpeg for unsupported container format");
-                        FfmpegDecoder::new(&url).map(|d| {
-                            Box::new(d.into_paced()) as Box<dyn VideoDecoderBackend + Send>
-                        })
-                    }
-                }
-            };
-
             #[cfg(target_os = "ios")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 match ios_decoder_result {
@@ -280,7 +232,7 @@ impl CorePlayer {
                     .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
             };
 
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 match crate::media_backend::default_providers() {
                     Some(providers) => {
