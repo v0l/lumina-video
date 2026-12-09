@@ -121,7 +121,7 @@ tokio = { workspace = true }
 [features]
 default = ["ffmpeg"]
 ffmpeg = ["dep:ffmpeg-next"]
-hwmedia = ["dep:hwmedia", "dep:matroska-demuxer", "dep:web-time"]
+hwmedia = ["dep:hwmedia"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
 [[test]]
@@ -137,10 +137,6 @@ pollster = "0.4"
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-matroska-demuxer = { version = "0.8", optional = true }
-web-time = { version = "1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
