@@ -57,13 +57,13 @@ The platform decoders stay where they are on macOS, iOS, Android and Windows. On
 | Feature | Crate | Effect |
 | --- | --- | --- |
 | `ffmpeg` (default in core) | `lumina-video-core` | Demux, audio decode and software video decode |
-| `hwmedia` (off) | `lumina-video-core`, `lumina-video` | `HwmediaVideoProvider` and the `hwmedia` dependency. Native targets only |
+| `hwmedia` (off) | `lumina-video-core`, `lumina-video` | `HwmediaVideoProvider` and the `hwmedia` dependency. Builds on every native target and on wasm32 |
 
 ## Web (wasm32)
 
-On wasm32 the player does not use hwmedia. FFmpeg is not built for the browser, and a Rust demuxer would cover only a few of the containers FFmpeg opens, so the browser keeps its own playback through `HTMLVideoElement`. The `hwmedia` feature builds on native targets only.
+On wasm32 there is no FFmpeg, no blocking and no HTTP range reader. `hwmedia_mkv::HwmediaDecoder` plays a Matroska file that the caller fetched whole: `HwmediaDecoder::open_bytes_with(bytes, &backend, HwmediaOptions)`, where `backend` is `hwmedia::web::shared_backend()` after `.probe().await`. The Matroska demux (`mkv.rs`) is pure Rust and only compiled for wasm32. `decode_next` returns `Ok(None)` when WebCodecs has no frame yet, so the caller polls it from its own async loop. Frames come out as RGBA, the only conversion WebCodecs offers. `allow_not_hardware` is an option because a browser may report its decoder as not hardware.
 
-The earlier wasm32 route (a Rust Matroska demux and a WebCodecs decoder, tested in headless Chrome) was removed for that reason.
+Test: `tests/hwmedia_web.rs` decodes the H.264 counter fixture in headless Chrome on the real WebCodecs backend, 30 frame numbers in order from the RGBA pixels. Hardware decode in a browser, HEVC in the browser, range reads and seeking, and use by the egui web player are not done.
 
 ## Measurements
 
