@@ -80,12 +80,8 @@ pub mod macos_video;
 ))]
 pub mod video_decoder;
 
-#[cfg(all(target_arch = "wasm32", feature = "hwmedia"))]
-pub mod hwmedia_mkv;
 #[cfg(all(not(target_arch = "wasm32"), feature = "hwmedia"))]
 pub mod hwmedia_video;
-#[cfg(all(target_arch = "wasm32", feature = "hwmedia"))]
-pub mod mkv;
 
 #[cfg(target_os = "linux")]
 pub mod linux_video;
