@@ -65,19 +65,36 @@ impl RingFeed {
                 let n = n.min(self.lead_remaining);
                 self.producer.write(&vec![0.0f32; n]);
                 self.lead_remaining -= n;
-            } else if let Some(block) = self.held.pop_front() {
-                self.producer.write(&block.data);
+            } else if let Some(block) = self.held.front_mut() {
+                let channels = self.channels.max(1);
+                let whole = room / channels * channels;
+                if whole == 0 {
+                    break;
+                }
+                if block.data.len() <= whole {
+                    self.producer.write(&block.data);
+                    self.held.pop_front();
+                } else {
+                    let rest = block.data.split_off(whole);
+                    self.producer.write(&block.data);
+                    block.data = rest;
+                    break;
+                }
             } else {
                 break;
             }
         }
     }
 
+    fn refused_for_lack_of_room(&self) -> bool {
+        !self.held.is_empty() && self.room() == 0
+    }
+
     pub fn sink_consumed_nothing(&mut self) -> Option<String> {
         self.handle.playback_epoch()?;
         let m = self.producer.metrics();
         let baseline = *self.overflow_at_epoch.get_or_insert(m.overflow_count);
-        (m.total_read == 0 && m.overflow_count > baseline).then(|| {
+        (m.total_read == 0 && (m.overflow_count > baseline || self.refused_for_lack_of_room())).then(|| {
             format!(
                 "the output took no audio while {} samples were offered past a full buffer",
                 m.capacity_samples
@@ -141,11 +158,11 @@ impl RingFeed {
             }
         }
         self.handle.note_played(self.generation, samples.media_us());
-        if self.lead_remaining > 0 || !self.held.is_empty() {
+        if self.lead_remaining == 0 && self.held.is_empty() && samples.data.len() <= self.room() {
+            self.producer.write(&samples.data);
+        } else {
             self.held.push_back(samples.clone());
             self.service();
-        } else {
-            self.producer.write(&samples.data);
         }
     }
 

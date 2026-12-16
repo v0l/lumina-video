@@ -1613,7 +1613,7 @@ fn audio_thread_main(
         // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
         // so we must throttle the decode thread. When the buffer is comfortably full,
         // sleep for roughly one audio frame duration. When low, decode at max speed.
-        let fill = feed.fill_level();
+        let fill = feed.fill_level() + feed.pending_samples();
         let cap = feed.capacity();
         if fill > cap / 2 {
             thread::sleep(Duration::from_millis(20));

@@ -125,7 +125,11 @@ struct AudioHandleInner {
     meter_peak_milli: AtomicU32,
     output_name: std::sync::Mutex<Option<String>>,
     status: std::sync::Mutex<AudioStatus>,
+    played_tap: std::sync::Mutex<Option<PlayedTap>>,
+    flushes_applied: AtomicU64,
 }
+
+pub type PlayedTap = Arc<dyn Fn(&[f32], u64) + Send + Sync>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioStatus {
@@ -198,6 +202,8 @@ impl AudioHandle {
                 meter_peak_milli: AtomicU32::new(0),
                 output_name: std::sync::Mutex::new(None),
                 status: std::sync::Mutex::new(AudioStatus::default()),
+                played_tap: std::sync::Mutex::new(None),
+                flushes_applied: AtomicU64::new(0),
             }),
         }
     }
@@ -306,6 +312,30 @@ impl AudioHandle {
             position: self.position_for_sync(),
             drained: self.status().ended && self.is_audio_stalled(),
         })
+    }
+
+    pub fn set_played_tap(&self, tap: Option<PlayedTap>) {
+        *self
+            .inner
+            .played_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tap;
+    }
+
+    pub fn played_tap(&self) -> Option<PlayedTap> {
+        self.inner
+            .played_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn note_flush_applied(&self) {
+        self.inner.flushes_applied.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn flushes_applied(&self) -> u64 {
+        self.inner.flushes_applied.load(Ordering::Acquire)
     }
 
     pub fn underruns(&self) -> u64 {
