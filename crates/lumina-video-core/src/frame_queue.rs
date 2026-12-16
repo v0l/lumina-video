@@ -986,6 +986,13 @@ impl AudioThread {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.command_tx.send(DecodeCommand::Stop);
     }
+
+    /// Returns true once the audio thread's run function has returned.
+    pub fn exited(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+    }
 }
 
 #[cfg(all(
