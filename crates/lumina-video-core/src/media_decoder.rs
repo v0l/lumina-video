@@ -1079,6 +1079,10 @@ impl MediaAudioDecoder {
         &self.stream
     }
 
+    pub fn bytes_read(&self) -> Option<u64> {
+        self.demuxer.bytes_read()
+    }
+
     pub fn adopt_origin(&mut self, origin: Duration) {
         self.origin = origin;
     }

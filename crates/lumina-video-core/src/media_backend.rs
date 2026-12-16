@@ -253,6 +253,9 @@ pub trait Demuxer: Send {
     fn read(&mut self) -> Result<Option<Packet>, MediaError>;
     fn seek(&mut self, position: Duration) -> Result<(), MediaError>;
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError>;
+    fn bytes_read(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub trait VideoDecode: Send {

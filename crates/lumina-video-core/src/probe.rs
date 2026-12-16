@@ -533,11 +533,56 @@ fn display_kind_label(k: DisplayKind) -> String {
     format!("{k:?}")
 }
 
+pub struct FirstSound {
+    pub time_to_first_sound_ms: f64,
+    pub bytes_read_before_first_sound: Option<u64>,
+}
+
+pub fn first_sound(source: &str) -> Result<Option<FirstSound>, String> {
+    let Some(providers) = crate::media_backend::default_providers() else {
+        return Ok(None);
+    };
+    let started = Instant::now();
+    let mut audio = match crate::media_decoder::MediaAudioDecoder::open(
+        &url_of(source),
+        Arc::new(providers),
+        crate::media_backend::AudioOutput {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        true,
+    ) {
+        Ok(a) => a,
+        Err(crate::media_backend::MediaError::Open(e)) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    match audio.decode_next() {
+        Ok(Some(_)) => Ok(Some(FirstSound {
+            time_to_first_sound_ms: started.elapsed().as_secs_f64() * 1000.0,
+            bytes_read_before_first_sound: audio.bytes_read(),
+        })),
+        Ok(None) => Ok(None),
+        Err(e) => Err(format!("first sound: {e}")),
+    }
+}
+
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
+    let first = first_sound(source).unwrap_or(None);
     use crate::gpu_video::{ColorParams, VideoRenderer};
     use crate::present_meter::VideoPresentMeter;
     let probed = probe_source(source, &options.probe)?;
     let planned = negotiate(&probed.inputs, &[]);
+    if probed.inputs.video.is_none() {
+        return Ok(Report {
+            json: json!({
+                "source": redact_credentials(source),
+                "plan": plan_json(&planned),
+                "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
+                "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
+                "notes": probed.notes,
+            }),
+        });
+    }
     let instance = wgpu::Instance::default();
     let (_adapter, device, queue) = open_gpu(&instance, None, &options.probe.selection)
         .map_err(|e| format!("gpu: {e}"))?;
@@ -702,6 +747,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
             "opened_ms": opened_ms,
+            "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
+            "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
             "hardware_disabled": hardware_disabled,
             "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),

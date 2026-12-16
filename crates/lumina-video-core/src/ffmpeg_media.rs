@@ -426,6 +426,14 @@ impl Demuxer for FfmpegDemuxer {
         result
     }
 
+    fn bytes_read(&self) -> Option<u64> {
+        // SAFETY: self.input owns an opened AVFormatContext; pb is null for formats without an IO context and is only read here.
+        unsafe {
+            let pb = (*self.input.as_ptr()).pb;
+            (!pb.is_null()).then(|| u64::try_from((*pb).bytes_read).unwrap_or(0))
+        }
+    }
+
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
         // SAFETY: self.input owns an opened AVFormatContext whose streams table has
         // nb_streams valid entries, and discard is a plain field avformat reads per packet.
