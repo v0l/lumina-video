@@ -21,8 +21,60 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         rgb10a2_surface: rgb10,
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
+        detile_ms_per_megapixel: None,
     }
 }
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64, String> {
+    use hwmedia::sand::SandLayout;
+    use hwmedia::wgpu_import::sand::{SandDetile, WideSamples};
+    let side = device.limits().max_texture_dimension_2d / MEASURE_SIDE_DIVISOR;
+    let layout = SandLayout {
+        bit_depth: MEASURE_BIT_DEPTH,
+        col_height: side as usize,
+    };
+    let pass = SandDetile::new(device).map_err(|e| e.to_string())?;
+    let took = pass
+        .measure(device, queue, layout, side, side, WideSamples::for_device(device))
+        .map_err(|e| e.to_string())?;
+    let megapixels = f64::from(side) * f64::from(side) / MEASURE_PIXELS_PER_MEGAPIXEL;
+    Ok(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels)
+}
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub fn gpu_caps_measured(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> crate::playback_plan::GpuCaps {
+    let mut caps = gpu_caps(adapter, device);
+    if caps.dmabuf_import.is_ok() {
+        match measure_detile(device, queue) {
+            Ok(rate) => caps.detile_ms_per_megapixel = Some(rate),
+            Err(why) => tracing::warn!("de-tile cost not measured: {why}"),
+        }
+    }
+    caps
+}
+
+#[cfg(not(all(target_os = "linux", feature = "hwmedia")))]
+pub fn gpu_caps_measured(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+) -> crate::playback_plan::GpuCaps {
+    gpu_caps(adapter, device)
+}
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_SIDE_DIVISOR: u32 = 4;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_BIT_DEPTH: u8 = 10;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_MS_PER_SECOND: f64 = 1000.0;
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
@@ -115,7 +167,7 @@ pub fn open_gpu(
         ..Default::default()
     }))
     .map_err(|e| format!("no device: {e}"))?;
-    note_opened(&adapter, &device);
+    note_opened(&adapter, &device, &queue);
     Ok((adapter, device, queue))
 }
 
@@ -127,8 +179,9 @@ static OPENED: std::sync::Mutex<Option<crate::playback_plan::GpuCaps>> = std::sy
     target_os = "android",
     target_os = "ios"
 ))]
-pub fn note_opened(adapter: &wgpu::Adapter, device: &wgpu::Device) {
-    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(gpu_caps(adapter, device));
+pub fn note_opened(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) {
+    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(gpu_caps_measured(adapter, device, queue));
 }
 
 pub fn opened_gpu() -> Option<crate::playback_plan::GpuCaps> {
@@ -361,6 +414,7 @@ mod tests {
                 } else {
                     Err("scripted refusal".into())
                 },
+                detile_ms_per_megapixel: None,
             },
             display: DisplayModes {
                 caps: crate::colour::DisplayCaps::sdr(),

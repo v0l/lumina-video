@@ -105,6 +105,7 @@ fn gpus() -> Vec<GpuCaps> {
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
                     dmabuf_import: Err("no import".into()),
+                    detile_ms_per_megapixel: None,
                 });
             }
         }
@@ -578,4 +579,43 @@ fn a_gpu_whose_probe_import_passed_plans_the_dmabuf_route() {
     let planned = plan(&hevc10_inputs(Ok(())), &[]);
     assert!(planned.rejected.iter().all(|r| r.stage != "frames"));
     assert_eq!(planned.video.unwrap().unwrap().frames, FrameRoute::DmaBuf);
+}
+
+fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> PlaybackInputs {
+    let mut inputs = hevc10_inputs(Ok(()));
+    inputs.gpu.detile_ms_per_megapixel = Some(ms_per_megapixel);
+    inputs.gpu.max_texture_dimension = width.max(height);
+    inputs.video.as_mut().unwrap().width = width;
+    inputs.video.as_mut().unwrap().height = height;
+    inputs.video.as_mut().unwrap().frame_rate = 24.0;
+    inputs.video_decoders.push(decoder("software hevc", false, "hevc", &[8, 10, 12], 8192));
+    inputs
+}
+
+#[test]
+fn a_measured_detile_cost_above_the_frame_interval_plans_software_with_the_numbers() {
+    let planned = plan(&slow_detile_inputs(10.0, 3840, 1604), &[]);
+    let video = planned.video.unwrap().unwrap();
+    assert_eq!(video.decoder.name, "software hevc");
+    let why = planned
+        .rejected
+        .iter()
+        .find(|r| r.option == "hw hevc")
+        .expect("hardware decoder rejection");
+    assert!(why.reason.contains("de-tiling 3840x1604"), "{}", why.reason);
+    assert!(why.reason.contains("frame interval"), "{}", why.reason);
+}
+
+#[test]
+fn a_measured_detile_cost_inside_the_frame_interval_keeps_the_hardware_decoder() {
+    let planned = plan(&slow_detile_inputs(10.0, 1920, 804), &[]);
+    assert_eq!(planned.video.unwrap().unwrap().decoder.name, "hw hevc");
+}
+
+#[test]
+fn a_hardware_decoder_with_no_software_alternative_stays_whatever_the_detile_cost() {
+    let mut inputs = slow_detile_inputs(10.0, 3840, 1604);
+    inputs.video_decoders.truncate(1);
+    let planned = plan(&inputs, &[]);
+    assert_eq!(planned.video.unwrap().unwrap().decoder.name, "hw hevc");
 }

@@ -23,6 +23,7 @@ pub struct GpuCaps {
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
+    pub detile_ms_per_megapixel: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,33 @@ pub struct DecoderCaps {
 }
 
 pub const DMABUF: &str = "DmaBuf";
+
+const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
+const MS_PER_SECOND: f64 = 1000.0;
+
+pub fn detile_refusal(
+    decoder: &DecoderCaps,
+    width: u32,
+    height: u32,
+    frame_rate: f32,
+    gpu: &GpuCaps,
+) -> Option<String> {
+    if !decoder.native.iter().any(|k| k == DMABUF) || gpu.dmabuf_import.is_err() {
+        return None;
+    }
+    let rate = gpu.detile_ms_per_megapixel?;
+    if frame_rate <= 0.0 {
+        return None;
+    }
+    let cost = rate * f64::from(width) * f64::from(height) / PIXELS_PER_MEGAPIXEL;
+    let budget = MS_PER_SECOND / f64::from(frame_rate);
+    (cost > budget).then(|| {
+        format!(
+            "de-tiling {width}x{height} frames takes {cost:.1} ms on {}, longer than the {budget:.1} ms frame interval",
+            gpu.name
+        )
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameRoute {
@@ -371,6 +399,14 @@ fn pick_decoder(
     let mut ranked: Vec<&DecoderCaps> = inputs.video_decoders.iter().collect();
     ranked.sort_by_key(|d| !d.hardware);
     let mut chosen: Option<DecoderCaps> = None;
+    let alternative = |d: &DecoderCaps| {
+        inputs.video_decoders.iter().any(|o| {
+            o.name != d.name
+                && !removed.contains(&o.name)
+                && !o.native.iter().any(|k| k == DMABUF)
+                && o.refusal_for(&v.codec, depth, v.width, v.height).is_none()
+        })
+    };
     for d in ranked {
         let reason = if removed.contains(&d.name) {
             Some("failed at open, removed from the plan".to_string())
@@ -379,7 +415,7 @@ fn pick_decoder(
         } else if chosen.is_some() {
             Some("a better ranked decoder was chosen".to_string())
         } else {
-            None
+            detile_refusal(d, v.width, v.height, v.frame_rate, &inputs.gpu).filter(|_| alternative(d))
         };
         match reason {
             Some(reason) => rejected.push(Rejected {
