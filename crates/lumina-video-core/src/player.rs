@@ -401,7 +401,10 @@ impl CorePlayer {
             #[cfg(target_os = "android")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 use crate::android_video::AndroidVideoDecoder;
-                tracing::info!("Using Android ExoPlayer decoder for {}", url);
+                tracing::info!(
+                    "Using Android ExoPlayer decoder for {}",
+                    crate::media_info::redact_credentials(&url)
+                );
                 AndroidVideoDecoder::new(&url)
                     .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
             };
@@ -576,7 +579,10 @@ impl CorePlayer {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());
                         self.audio_handle = audio_thread.handle();
                         self.scheduler.set_audio_handle(self.audio_handle.clone());
-                        tracing::info!("FFmpeg audio playback initialized for {}", self.url);
+                        tracing::info!(
+                            "FFmpeg audio playback initialized for {}",
+                            crate::media_info::redact_credentials(&self.url)
+                        );
                         self.audio_thread = Some(audio_thread);
                     }
                 }

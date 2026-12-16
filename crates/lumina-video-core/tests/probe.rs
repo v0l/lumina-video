@@ -1,6 +1,10 @@
 #![cfg(all(target_os = "linux", feature = "ffmpeg"))]
 
+mod common;
+
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::Arc;
 
 use lumina_video_core::capabilities::GpuSelection;
 use lumina_video_core::probe::{caps, check, plan, CheckOptions, ProbeOptions};
@@ -128,4 +132,88 @@ fn plan_follows_the_modes_and_channel_limit_the_app_hands_it() {
     assert_eq!(report.json["plan"]["video"]["refresh_mhz"], 50_000);
     assert_eq!(report.json["plan"]["audio"]["channels"], 2);
     let _ = std::fs::remove_file(clip);
+}
+
+fn probe_binary() -> Option<std::path::PathBuf> {
+    if let Some(bin) = std::env::var_os("LUMINA_PROBE_BIN") {
+        return Some(bin.into());
+    }
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .map(|dir| dir.join("examples").join("lumina-probe"))
+        .find(|bin| bin.exists())
+}
+
+const TOKEN: &str = "0123456789abcdefTOKEN";
+
+fn run_probe(bin: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let out = Command::new(bin)
+        .args(args)
+        .envs(env.iter().copied())
+        .env("RUST_LOG", "trace")
+        .env("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json")
+        .env("__EGL_VENDOR_LIBRARY_FILENAMES", "/nonexistent")
+        .output()
+        .expect("run lumina-probe");
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), text)
+}
+
+#[test]
+fn lumina_probe_never_prints_the_token_of_a_jellyfin_style_url() {
+    let Some(bin) = probe_binary() else {
+        common::fixture_failed("the lumina-probe example is not built");
+        return;
+    };
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("probe-token");
+    let clip = dir.join("clip.mkv");
+    let made = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("testsrc2=s=320x180:r=25:d=2")
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&clip)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !made {
+        common::fixture_failed("ffmpeg could not make the clip");
+        return;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let port = common::serve_ranged(
+        clip,
+        Arc::clone(&stop),
+        Arc::default(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let url = format!(
+        "http://127.0.0.1:{port}/Videos/65/stream?static=true&MediaSourceId=65&api_key={TOKEN}"
+    );
+    let refused = format!("http://127.0.0.1:1/Videos/65/stream?static=true&api_key={TOKEN}");
+    let from_env = ["--url-env", "LUMINA_TEST_URL"];
+    let short = ["--seconds", "1", "--null-audio", "--json"];
+    let runs = [
+        (["plan", url.as_str(), "--json"].to_vec(), &url, true),
+        (["plan", url.as_str()].to_vec(), &url, true),
+        ([["check", url.as_str()].as_slice(), &short].concat(), &url, true),
+        ([["check"].as_slice(), &from_env, &short].concat(), &url, true),
+        (["plan", refused.as_str()].to_vec(), &refused, false),
+        ([["check"].as_slice(), &from_env, &["--null-audio"]].concat(), &refused, false),
+    ];
+    for (args, env_url, succeeds) in runs {
+        let (code, text) = run_probe(&bin, &args, &[("LUMINA_TEST_URL", env_url)]);
+        assert_eq!(code == 0, succeeds, "{args:?} exit {code}: {text}");
+        assert!(!text.contains(TOKEN), "{args:?} printed the token: {text}");
+        assert!(
+            text.contains("api_key=REDACTED"),
+            "{args:?} names no redacted source: {text}"
+        );
+    }
+    let (code, text) = run_probe(&bin, &["check", "--url-env", "LUMINA_TEST_UNSET"], &[]);
+    assert_eq!(code, 2, "{text}");
+    assert!(text.contains("LUMINA_TEST_UNSET"), "{text}");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }

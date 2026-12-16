@@ -356,7 +356,10 @@ impl WindowsVideoDecoder {
     /// Returns `VideoError` if initialization fails.
     pub fn new(url: &str, debug_logging: bool) -> Result<Self, VideoError> {
         if debug_logging {
-            info!("WindowsVideoDecoder::new() - Initializing for URL: {}", url);
+            info!(
+                "WindowsVideoDecoder::new() - Initializing for URL: {}",
+                crate::media_info::redact_credentials(url)
+            );
         }
 
         // Initialize COM for this thread via RAII guard.
@@ -561,7 +564,10 @@ impl WindowsVideoDecoder {
         debug_logging: bool,
     ) -> Result<(IMFSourceReader, OutputFormat), VideoError> {
         if debug_logging {
-            debug!("Creating source reader for: {}", url);
+            debug!(
+                "Creating source reader for: {}",
+                crate::media_info::redact_credentials(url)
+            );
         }
 
         // Create attributes for source reader

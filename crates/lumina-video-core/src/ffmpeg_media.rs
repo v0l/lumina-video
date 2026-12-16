@@ -359,7 +359,8 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         let location = location.as_ref();
         if location.contains('\0') {
             return Err(MediaError::Open(format!(
-                "Failed to open {url}: embedded NUL"
+                "Failed to open {}: embedded NUL",
+                crate::media_info::redact_credentials(url)
             )));
         }
         let mut options = ffmpeg::Dictionary::new();
@@ -376,7 +377,12 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
             move || cancel.load(Ordering::Acquire),
             options,
         )
-        .map_err(|e| MediaError::Open(format!("Failed to open {url}: {e}")))?;
+        .map_err(|e| {
+            MediaError::Open(format!(
+                "Failed to open {}: {e}",
+                crate::media_info::redact_credentials(url)
+            ))
+        })?;
         let info = container_info(&input);
         Ok(Box::new(FfmpegDemuxer { input, info }))
     }
