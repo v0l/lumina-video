@@ -205,9 +205,7 @@ async fn run_discovery(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tracing::info!("Nostr discovery: starting");
 
-    // Install rustls crypto provider (required for rustls 0.23+)
-    // This must be done before any TLS connections are made
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    lumina_video_core::network::ensure_crypto_provider();
 
     // Create Nostr client
     let client = Client::default();

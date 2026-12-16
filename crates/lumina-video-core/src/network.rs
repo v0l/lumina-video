@@ -10,6 +10,14 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use url::Url;
 
+static CRYPTO_PROVIDER: std::sync::Once = std::sync::Once::new();
+
+pub fn ensure_crypto_provider() {
+    CRYPTO_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Default max body size (20MB) for general HTTP requests
 const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
@@ -39,6 +47,8 @@ where
     F: FnMut(usize),
 {
     use std::io::Write;
+
+    ensure_crypto_provider();
 
     let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
 
@@ -172,6 +182,7 @@ async fn http_get(
     max_body_bytes: usize,
     range: Option<(u64, u64)>,
 ) -> Result<Fetched, HyperHttpError> {
+    ensure_crypto_provider();
     let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
 
     // On Android, use bundled webpki-roots since native root certs aren't accessible
