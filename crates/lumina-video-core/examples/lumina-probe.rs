@@ -1,9 +1,11 @@
 use std::process::ExitCode;
 
 use lumina_video_core::capabilities::GpuSelection;
-use lumina_video_core::probe::{caps, check, measure_audio, plan, CheckOptions, ProbeOptions, Report};
+use lumina_video_core::probe::{
+    caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
+};
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]";
 
 struct Parsed {
     command: String,
@@ -19,7 +21,7 @@ struct Parsed {
 fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut it = args.iter();
     let command = it.next().ok_or(USAGE)?.clone();
-    if !matches!(command.as_str(), "caps" | "plan" | "check" | "measure-audio") {
+    if !matches!(command.as_str(), "caps" | "plan" | "check" | "measure-audio" | "dmabuf-probe") {
         return Err(USAGE.into());
     }
     let mut p = Parsed {
@@ -57,7 +59,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
         }
     }
-    if !matches!(p.command.as_str(), "caps" | "measure-audio") && p.source.is_none() {
+    if !matches!(p.command.as_str(), "caps" | "measure-audio" | "dmabuf-probe") && p.source.is_none() {
         return Err(USAGE.into());
     }
     Ok(p)
@@ -94,6 +96,7 @@ fn main() -> ExitCode {
         "caps" => Ok(caps(&probe)),
         "measure-audio" => measure_audio(p.seconds as u64, history.as_deref()),
         "plan" => plan(&source, &probe),
+        "dmabuf-probe" => dmabuf_probe(&probe),
         _ => check(
             &source,
             &CheckOptions {

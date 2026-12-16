@@ -265,6 +265,45 @@ fn hardware_json() -> Vec<Value> {
     Vec::new()
 }
 
+#[cfg(all(feature = "hwmedia", target_os = "linux"))]
+pub fn dmabuf_probe(options: &ProbeOptions) -> Result<Report, String> {
+    use hwmedia::wgpu_import::dma_heap::{heap_names, probe_heap};
+    let instance = wgpu::Instance::default();
+    let (adapter, device, _queue) = open_gpu(&instance, None, &options.selection)
+        .map_err(|e| format!("gpu: {e}"))?;
+    let info = adapter.get_info();
+    let heaps: Vec<Value> = heap_names()
+        .iter()
+        .map(|heap| {
+            let probe = probe_heap(&device, heap);
+            json!({
+                "heap": heap,
+                "ok": probe.ok,
+                "refusal": probe.refusal,
+                "detail": probe.detail,
+            })
+        })
+        .collect();
+    let verdict = match crate::capabilities::dmabuf_import(&device) {
+        Ok(()) => json!({ "ok": true }),
+        Err(why) => json!({ "ok": false, "refusal": why }),
+    };
+    Ok(Report {
+        json: json!({
+            "adapter": info.name,
+            "driver": info.driver,
+            "driver_info": info.driver_info,
+            "heaps": heaps,
+            "plan_verdict": verdict,
+        }),
+    })
+}
+
+#[cfg(not(all(feature = "hwmedia", target_os = "linux")))]
+pub fn dmabuf_probe(_options: &ProbeOptions) -> Result<Report, String> {
+    Err("the dmabuf probe needs the hwmedia feature on Linux".into())
+}
+
 pub fn caps(options: &ProbeOptions) -> Report {
     let mut unread: Vec<String> = Vec::new();
     let instance = wgpu::Instance::default();
