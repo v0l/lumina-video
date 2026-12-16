@@ -172,14 +172,14 @@ impl RingFeed {
         }
         let channels = usize::from(samples.channels).max(1);
         let seconds_per_sample = 1_000_000.0 / f64::from(samples.sample_rate.max(1));
-        let skip = ((floor - start) as f64 / seconds_per_sample) as usize * channels;
+        let skip = ((floor - start) as f64 / seconds_per_sample).ceil() as usize * channels;
         let skip = skip.min(samples.data.len());
         tracing::debug!("dropping {skip} samples that repeat media already offered");
         Trim::From(AudioSamples {
             data: samples.data.get(skip..).map(<[f32]>::to_vec).unwrap_or_default(),
             sample_rate: samples.sample_rate,
             channels: samples.channels,
-            pts: samples.pts + Duration::from_secs_f64(skip as f64 * seconds_per_sample),
+            pts: samples.pts + Duration::from_micros((skip / channels) as u64 * 1_000_000 / u64::from(samples.sample_rate.max(1))),
         })
     }
 
@@ -294,8 +294,8 @@ mod tests {
         f.write(&block(Duration::from_secs(5), 100));
         handle.start_playback_epoch();
         assert_eq!(f.sink_consumed_nothing(), None);
-        for _ in 0..40 {
-            f.write(&block(Duration::from_secs(5), 100));
+        for n in 0..40u64 {
+            f.write(&block(Duration::from_millis(5000 + n * 100), 100));
         }
         assert!(
             f.sink_consumed_nothing().is_some(),
@@ -384,7 +384,7 @@ mod tests {
     #[test]
     fn a_block_from_an_earlier_media_time_than_what_was_already_offered_is_dropped() {
         let mut f = feed();
-        let handle = AudioHandle::new();
+        let handle = f.handle().clone();
         handle.start_playback_epoch();
         f.write(&tagged(0, 100));
         f.write(&tagged(200, 100));
@@ -407,7 +407,7 @@ mod tests {
         f.write(&tagged(100, 400));
         assert_eq!(
             f.metrics().total_written - offered,
-            302,
+            300,
             "the part behind the floor is not offered twice"
         );
         assert_eq!(f.handle().played_order_violations(), 0);
