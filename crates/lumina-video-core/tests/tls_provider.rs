@@ -38,10 +38,11 @@ impl TlsConn {
         let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_bytes()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(std::io::Error::other)?;
-        let key = rustls_pemfile::pkcs8_private_keys(&mut std::io::BufReader::new(key_pem.as_bytes()))
-            .next()
-            .ok_or_else(|| std::io::Error::other("no private key"))?
-            .map_err(std::io::Error::other)?;
+        let key =
+            rustls_pemfile::pkcs8_private_keys(&mut std::io::BufReader::new(key_pem.as_bytes()))
+                .next()
+                .ok_or_else(|| std::io::Error::other("no private key"))?
+                .map_err(std::io::Error::other)?;
         let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(certs, PrivateKeyDer::Pkcs8(key))
@@ -84,8 +85,7 @@ fn handle(conn: &mut TlsConn) -> std::io::Result<()> {
             break;
         }
     }
-    let reply =
-        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOK!!";
+    let reply = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOK!!";
     conn.write_all(reply.as_bytes())?;
     conn.flush()
 }
