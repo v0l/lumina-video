@@ -130,6 +130,10 @@ windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-clippy\", \"zero-copy\"))"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+rustls-pemfile = "2"
+
 [dev-dependencies]
 pollster = "0.4"
 
