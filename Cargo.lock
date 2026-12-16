@@ -2257,7 +2257,7 @@ dependencies = [
 [[package]]
 name = "hwmedia"
 version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=3f079f02cd1864ff3f9a7b7e0c2713187ca98c9d#3f079f02cd1864ff3f9a7b7e0c2713187ca98c9d"
+source = "git+https://github.com/v0l/hwmedia?rev=4dfc5b952de9fe681d3312ce90156a940c91fc39#4dfc5b952de9fe681d3312ce90156a940c91fc39"
 dependencies = [
  "ash",
  "cudarc",
