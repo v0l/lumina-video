@@ -291,8 +291,8 @@ mod tests {
         });
         let handle = AudioHandle::new();
         let mut f = RingFeed::new(producer, handle.clone(), 48_000);
-        handle.start_playback_epoch();
         f.write(&block(Duration::from_secs(5), 100));
+        handle.start_playback_epoch();
         assert_eq!(f.sink_consumed_nothing(), None);
         for _ in 0..40 {
             f.write(&block(Duration::from_secs(5), 100));
