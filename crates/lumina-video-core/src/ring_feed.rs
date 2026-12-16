@@ -156,9 +156,14 @@ impl RingFeed {
     /// offered keeps only the part that is still ahead; one that lies entirely
     /// behind it is dropped whole.
     fn trim_behind_media(&mut self, samples: &AudioSamples) -> Trim {
+        let seen = samples.media_end_us();
         let floor = match self.floor {
             None => {
-                self.floor = Some(samples.media_end_us());
+                self.floor = Some(seen);
+                return Trim::Keep;
+            }
+            Some(floor) if floor > seen => {
+                self.floor = Some(seen);
                 return Trim::Keep;
             }
             Some(floor) => floor,
