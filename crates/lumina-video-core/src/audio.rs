@@ -115,6 +115,14 @@ struct AudioHandleInner {
     output_delay_us: AtomicU64,
     user_delay_us: AtomicI64,
     underruns: AtomicU64,
+    /// Media time (microseconds) of the last sample the device consumed.
+    played_media_us: AtomicU64,
+    /// How many times consumed media time went below the previous sample.
+    played_order_violations: AtomicU64,
+    /// Largest backwards step seen, in microseconds.
+    played_order_worst_us: AtomicU64,
+    /// Media time of the first sample consumed after the last reset.
+    played_first_us: AtomicU64,
     meter_frames: AtomicU64,
     meter_rms_milli: AtomicU32,
     meter_peak_milli: AtomicU32,
@@ -183,6 +191,10 @@ impl AudioHandle {
                 output_delay_us: AtomicU64::new(0),
                 user_delay_us: AtomicI64::new(0),
                 underruns: AtomicU64::new(0),
+                played_media_us: AtomicU64::new(0),
+                played_order_violations: AtomicU64::new(0),
+                played_order_worst_us: AtomicU64::new(0),
+                played_first_us: AtomicU64::new(u64::MAX),
                 meter_frames: AtomicU64::new(0),
                 meter_rms_milli: AtomicU32::new(0),
                 meter_peak_milli: AtomicU32::new(0),
@@ -304,6 +316,41 @@ impl AudioHandle {
 
     pub fn set_underruns(&self, count: u64) {
         self.inner.underruns.store(count, Ordering::Relaxed);
+    }
+
+    /// Counts a sample consumed at `media_us` on the timeline the device reads.
+    pub fn note_played(&self, media_us: u64) {
+        let first = self.inner.played_first_us.load(Ordering::Relaxed);
+        if first == u64::MAX {
+            self.inner.played_first_us.store(media_us, Ordering::Relaxed);
+        }
+        let last = self.inner.played_media_us.swap(media_us, Ordering::Relaxed);
+        if media_us < last {
+            let step = (last - media_us).max(self.inner.played_order_worst_us.load(Ordering::Relaxed));
+            self.inner.played_order_worst_us.store(step, Ordering::Relaxed);
+            self.inner.played_order_violations.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Media time of the first sample consumed, or None if nothing was consumed.
+    pub fn played_first_media_us(&self) -> Option<u64> {
+        let first = self.inner.played_first_us.load(Ordering::Relaxed);
+        (first != u64::MAX).then_some(first)
+    }
+
+    /// Media time of the last sample consumed.
+    pub fn played_last_media_us(&self) -> u64 {
+        self.inner.played_media_us.load(Ordering::Relaxed)
+    }
+
+    /// How many times consumed media time went backwards.
+    pub fn played_order_violations(&self) -> u64 {
+        self.inner.played_order_violations.load(Ordering::Relaxed)
+    }
+
+    /// Largest backwards step of consumed media time, in microseconds.
+    pub fn played_order_worst_us(&self) -> u64 {
+        self.inner.played_order_worst_us.load(Ordering::Relaxed)
     }
 
     pub fn set_output_name(&self, name: Option<String>) {
@@ -656,6 +703,7 @@ impl AudioHandle {
     pub fn start_playback_epoch(&self) {
         self.inner.samples_played.store(0, Ordering::Release);
         self.reset_speed_anchor();
+        self.reset_played_order();
 
         let now_us = self.inner.wall.now_us();
         self.inner.fastest_speed_bits.store(self.speed().to_bits(), Ordering::Relaxed);
@@ -700,6 +748,13 @@ impl AudioHandle {
     /// Clears the playback epoch (for seek/stop).
     pub fn clear_playback_epoch(&self) {
         self.inner.playback_epoch_us.store(0, Ordering::Release);
+        self.reset_played_order();
+    }
+
+    fn reset_played_order(&self) {
+        self.inner.played_first_us.store(u64::MAX, Ordering::Release);
+        self.inner.played_media_us.store(0, Ordering::Release);
+        self.inner.played_order_worst_us.store(0, Ordering::Release);
     }
 
     // ========================================================================
@@ -739,6 +794,7 @@ impl AudioHandle {
     pub fn reset_samples_played(&self) {
         self.inner.samples_played.store(0, Ordering::Relaxed);
         self.reset_speed_anchor();
+        self.reset_played_order();
     }
 
     pub fn samples_played_duration(&self) -> Duration {
@@ -778,6 +834,23 @@ pub struct AudioSamples {
     pub channels: u16,
     /// Presentation timestamp
     pub pts: Duration,
+}
+
+impl AudioSamples {
+    /// The media time of the first frame these samples hold, in microseconds.
+    /// A block that holds no frame reports the time it starts at.
+    pub fn media_us(&self) -> u64 {
+        self.pts.as_micros() as u64
+    }
+
+    /// The media time one sample past the last frame these samples hold, in
+    /// microseconds, so a block never repeats the media of the block after it.
+    pub fn media_end_us(&self) -> u64 {
+        let channels = usize::from(self.channels).max(1);
+        let rate = f64::from(self.sample_rate.max(1));
+        let frames = self.data.len() / channels;
+        (self.media_us() as f64 + frames as f64 * 1_000_000.0 / rate) as u64
+    }
 }
 
 impl std::fmt::Debug for AudioSamples {

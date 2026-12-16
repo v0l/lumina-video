@@ -412,7 +412,7 @@ mod tests {
             a.handle().audio_base_pts(),
             Some(Duration::from_millis(1500))
         );
-        assert_eq!(a.fill_level(), 2048 * 2);
+        assert_eq!(a.fill_level(), 2033 * 2);
         assert!(a.has_room());
     }
 

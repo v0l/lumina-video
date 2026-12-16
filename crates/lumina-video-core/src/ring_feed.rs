@@ -20,6 +20,7 @@ pub struct RingFeed {
     lead_remaining: usize,
     held: VecDeque<AudioSamples>,
     channels: usize,
+    floor: Option<u64>,
 }
 
 impl RingFeed {
@@ -34,6 +35,7 @@ impl RingFeed {
             lead_remaining: 0,
             held: VecDeque::new(),
             channels: 2,
+            floor: None,
         }
     }
 
@@ -98,8 +100,16 @@ impl RingFeed {
     }
 
     pub fn write(&mut self, samples: &AudioSamples) {
-        let trimmed;
+        let mut trimmed;
         let samples = match self.trim_before_start(samples) {
+            Trim::Drop => return,
+            Trim::Keep => samples,
+            Trim::From(t) => {
+                trimmed = t;
+                &trimmed
+            }
+        };
+        let samples = match self.trim_behind_media(samples) {
             Trim::Drop => return,
             Trim::Keep => samples,
             Trim::From(t) => {
@@ -128,12 +138,48 @@ impl RingFeed {
                 None => self.handle.set_audio_base_pts(samples.pts),
             }
         }
+        self.handle.note_played(samples.media_us());
         if self.lead_remaining > 0 || !self.held.is_empty() {
             self.held.push_back(samples.clone());
             self.service();
         } else {
             self.producer.write(&samples.data);
         }
+    }
+
+    /// Media already offered to the ring is never offered again. A decode that
+    /// restarted at an earlier position, a held block written after a newer one
+    /// and a track switch that reseeked to a point already queued all repeat
+    /// media the user has heard. A block that starts behind the newest media
+    /// offered keeps only the part that is still ahead; one that lies entirely
+    /// behind it is dropped whole.
+    fn trim_behind_media(&mut self, samples: &AudioSamples) -> Trim {
+        let floor = match self.floor {
+            None => {
+                self.floor = Some(samples.media_end_us());
+                return Trim::Keep;
+            }
+            Some(floor) => floor,
+        };
+        if samples.media_end_us() < floor {
+            return Trim::Drop;
+        }
+        let start = samples.media_us();
+        if start >= floor {
+            self.floor = Some(samples.media_end_us());
+            return Trim::Keep;
+        }
+        let channels = usize::from(samples.channels).max(1);
+        let seconds_per_sample = 1_000_000.0 / f64::from(samples.sample_rate.max(1));
+        let skip = ((floor - start) as f64 / seconds_per_sample) as usize * channels;
+        let skip = skip.min(samples.data.len());
+        tracing::debug!("dropping {skip} samples that repeat media already offered");
+        Trim::From(AudioSamples {
+            data: samples.data.get(skip..).map(<[f32]>::to_vec).unwrap_or_default(),
+            sample_rate: samples.sample_rate,
+            channels: samples.channels,
+            pts: samples.pts + Duration::from_secs_f64(skip as f64 * seconds_per_sample),
+        })
     }
 
     fn trim_before_start(&self, samples: &AudioSamples) -> Trim {
@@ -169,6 +215,7 @@ impl RingFeed {
         self.lead_remaining = 0;
         self.handle.set_audio_lead(Duration::ZERO);
         self.held.clear();
+        self.floor = None;
     }
 
     pub fn finish(&self) {
@@ -223,6 +270,17 @@ mod tests {
         }
     }
 
+    fn tagged(start_frame: usize, frames: usize) -> AudioSamples {
+        AudioSamples {
+            data: (0..frames * 2)
+                .map(|i| (start_frame * 2 + i) as f32)
+                .collect(),
+            sample_rate: 48_000,
+            channels: 2,
+            pts: Duration::from_nanos(start_frame as u64 * 1_000_000_000 / 48_000),
+        }
+    }
+
     #[test]
     fn a_sink_that_takes_nothing_is_reported_once_the_buffer_overflows() {
         let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
@@ -237,7 +295,7 @@ mod tests {
         for _ in 0..40 {
             f.write(&block(Duration::from_secs(5), 100));
         }
-        assert!(f.sink_consumed_nothing().is_some());
+        assert!(f.sink_consumed_nothing().is_some(), "a full ring the output never reads is reported");
     }
 
     #[test]
@@ -316,5 +374,47 @@ mod tests {
         let f = feed();
         assert_eq!(f.set_speed(2.0), 24_000);
         assert_eq!(f.set_speed(0.5), 96_000);
+    }
+
+    #[test]
+    fn a_block_from_an_earlier_media_time_than_what_was_already_offered_is_dropped() {
+        let mut f = feed();
+        let handle = AudioHandle::new();
+        handle.start_playback_epoch();
+        f.write(&tagged(0, 100));
+        f.write(&tagged(200, 100));
+        let offered = f.metrics().total_written;
+        f.write(&tagged(50, 100));
+        assert_eq!(f.metrics().total_written, offered);
+        assert_eq!(handle.played_order_violations(), 0);
+    }
+
+    #[test]
+    fn a_block_that_straddles_what_was_already_offered_keeps_only_the_part_after_it() {
+        let mut f = feed();
+        f.write(&tagged(0, 100));
+        f.write(&tagged(150, 200));
+        let offered = f.metrics().total_written;
+        f.write(&tagged(100, 400));
+        assert_eq!(
+            f.metrics().total_written - offered,
+            302,
+            "the part behind the floor is not offered twice"
+        );
+        f.write(&tagged(0, 200));
+        assert_eq!(f.metrics().total_written, offered + 302);
+        assert_eq!(f.handle().played_order_violations(), 0);
+    }
+
+    #[test]
+    fn a_flush_starts_the_media_time_floor_again() {
+        let mut f = feed();
+        let handle = AudioHandle::new();
+        handle.start_playback_epoch();
+        f.write(&tagged(200, 100));
+        f.flush();
+        f.write(&tagged(0, 100));
+        assert!(f.metrics().total_written > 0);
+        assert_eq!(handle.played_order_violations(), 0);
     }
 }
