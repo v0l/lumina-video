@@ -37,19 +37,19 @@ impl TlsConn {
     fn server(stream: TcpStream, cert_pem: &str, key_pem: &str) -> std::io::Result<Self> {
         let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(cert_pem.as_bytes()))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| std::io::Error::other(e))?;
+            .map_err(std::io::Error::other)?;
         let key = rustls_pemfile::pkcs8_private_keys(&mut std::io::BufReader::new(key_pem.as_bytes()))
             .next()
             .ok_or_else(|| std::io::Error::other("no private key"))?
-            .map_err(|e| std::io::Error::other(e))?;
+            .map_err(std::io::Error::other)?;
         let config = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(certs, PrivateKeyDer::Pkcs8(key))
-            .map_err(|e| std::io::Error::other(e))?;
+            .map_err(std::io::Error::other)?;
         Ok(Self {
             stream: rustls::StreamOwned::new(
                 rustls::ServerConnection::new(std::sync::Arc::new(config))
-                    .map_err(|e| std::io::Error::other(e))?,
+                    .map_err(std::io::Error::other)?,
                 stream,
             ),
         })
