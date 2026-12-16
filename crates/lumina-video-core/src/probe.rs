@@ -514,6 +514,10 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
         json: json!({
             "source": source,
             "gpu": probed.inputs.gpu.name,
+            "dmabuf_import": match &probed.inputs.gpu.dmabuf_import {
+                Ok(()) => json!({ "ok": true }),
+                Err(why) => json!({ "ok": false, "refusal": why }),
+            },
             "plan": plan_json(&result),
             "notes": probed.notes,
         }),

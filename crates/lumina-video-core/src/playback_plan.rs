@@ -22,7 +22,7 @@ pub struct GpuCaps {
     pub texture_format_16bit_norm: bool,
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
-    pub dmabuf_import: bool,
+    pub dmabuf_import: Result<(), String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,11 +48,8 @@ pub fn frame_route(decoder: &DecoderCaps, gpu: &GpuCaps) -> Result<FrameRoute, S
     if !decoder.native.iter().any(|k| k == DMABUF) {
         return Err(format!("{} delivers no DMABuf frames", decoder.name));
     }
-    if !gpu.dmabuf_import {
-        return Err(format!(
-            "{} has no Vulkan DMABuf import enabled, frames are copied through the CPU",
-            gpu.name
-        ));
+    if let Err(why) = &gpu.dmabuf_import {
+        return Err(format!("dmabuf import refused: {why}"));
     }
     Ok(FrameRoute::DmaBuf)
 }

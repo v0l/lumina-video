@@ -24,14 +24,51 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
     }
 }
 
-#[cfg(target_os = "linux")]
-pub fn dmabuf_import(device: &wgpu::Device) -> bool {
-    crate::zero_copy::linux::is_dmabuf_import_available(device)
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
+    use hwmedia::wgpu_import::dma_heap::{heap_names, probe_heap};
+    let heaps = heap_names();
+    let ordered = heaps
+        .iter()
+        .filter(|h| h.as_str() == "system")
+        .chain(heaps.iter().filter(|h| h.as_str() != "system"));
+    let mut refusals = Vec::new();
+    let mut unprobed = Vec::new();
+    for heap in ordered {
+        let probe = probe_heap(device, heap);
+        tracing::info!(heap = %heap, ok = probe.ok, detail = %probe.detail, "dmabuf import probe");
+        if probe.ok {
+            return Ok(());
+        }
+        let why = probe.refusal.unwrap_or_default();
+        if why.contains("allocation:") {
+            unprobed.push(why);
+        } else {
+            refusals.push(why);
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(refusals.join("; "));
+    }
+    refusals.extend(unprobed);
+    if refusals.is_empty() {
+        refusals.push("no dma_heap to allocate a probe page from".into());
+    }
+    Err(refusals.join("; "))
+}
+
+#[cfg(all(target_os = "linux", not(feature = "hwmedia")))]
+pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
+    if crate::zero_copy::linux::is_dmabuf_import_available(device) {
+        Ok(())
+    } else {
+        Err("the Vulkan device enables no DMABuf import extension".into())
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn dmabuf_import(_device: &wgpu::Device) -> bool {
-    false
+pub fn dmabuf_import(_device: &wgpu::Device) -> Result<(), String> {
+    Err("DMABuf import is a Linux route".into())
 }
 
 #[cfg(any(
@@ -319,7 +356,11 @@ mod tests {
                 texture_format_16bit_norm: false,
                 rgb10a2_surface: false,
                 max_texture_dimension: 8192,
-                dmabuf_import,
+                dmabuf_import: if dmabuf_import {
+                    Ok(())
+                } else {
+                    Err("scripted refusal".into())
+                },
             },
             display: DisplayModes {
                 caps: crate::colour::DisplayCaps::sdr(),
@@ -426,7 +467,7 @@ mod tests {
                                             "{label}"
                                         );
                                         assert_eq!(
-                                            named("frames", "DMABuf"),
+                                            named("frames", "dmabuf import refused: scripted refusal"),
                                             !native.is_empty() && !dmabuf_import,
                                             "{label}"
                                         );

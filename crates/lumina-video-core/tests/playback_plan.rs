@@ -6,7 +6,7 @@ use lumina_video_core::colour::{
 use lumina_video_core::display_probe::SurfaceHdr;
 use lumina_video_core::playback_plan::SurfaceOffer;
 use lumina_video_core::playback_plan::{
-    plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, GpuCaps, PlaneFormat,
+    plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, FrameRoute, GpuCaps, PlaneFormat,
     PlaybackInputs, SinkRange, VideoSource,
 };
 
@@ -104,7 +104,7 @@ fn gpus() -> Vec<GpuCaps> {
                     texture_format_16bit_norm: norm16,
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
-                    dmabuf_import: false,
+                    dmabuf_import: Err("no import".into()),
                 });
             }
         }
@@ -538,4 +538,44 @@ fn a_track_nothing_can_decode_or_pass_through_is_refused_with_a_reason() {
     });
     let r = plan(&inputs, &[]).audio.unwrap().unwrap_err();
     assert_eq!(r.stage, "audio route");
+}
+
+fn dmabuf_decoder() -> DecoderCaps {
+    let mut d = decoder("hw hevc", true, "hevc", &[8, 10], 4096);
+    d.native = vec!["DmaBuf".into()];
+    d
+}
+
+fn hevc10_inputs(import: Result<(), String>) -> PlaybackInputs {
+    let v = sources()
+        .into_iter()
+        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10)
+        .unwrap();
+    let mut inputs = base(Some(VideoSource { width: 1920, height: 1080, ..v }));
+    inputs.video_decoders = vec![dmabuf_decoder()];
+    inputs.gpu.dmabuf_import = import;
+    inputs
+}
+
+#[test]
+fn a_gpu_whose_probe_import_failed_plans_cpu_copy_with_the_vulkan_error() {
+    let inputs = hevc10_inputs(Err("vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE".into()));
+    let planned = plan(&inputs, &[]);
+    let rejected = planned
+        .rejected
+        .iter()
+        .find(|r| r.stage == "frames")
+        .expect("frames rejection");
+    assert_eq!(
+        rejected.reason,
+        "dmabuf import refused: vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE"
+    );
+    assert_eq!(planned.video.unwrap().unwrap().frames, FrameRoute::CpuCopy);
+}
+
+#[test]
+fn a_gpu_whose_probe_import_passed_plans_the_dmabuf_route() {
+    let planned = plan(&hevc10_inputs(Ok(())), &[]);
+    assert!(planned.rejected.iter().all(|r| r.stage != "frames"));
+    assert_eq!(planned.video.unwrap().unwrap().frames, FrameRoute::DmaBuf);
 }
