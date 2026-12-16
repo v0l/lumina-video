@@ -28,8 +28,6 @@ fn open(path: &std::path::Path) -> CorePlayer {
     player
 }
 
-/// Walks the player through the exercise and returns the number of backwards
-/// jumps the audio handle saw on the media time it offered, and the worst step.
 fn played_order(player: &mut CorePlayer) -> (u64, u64) {
     let handle = player.audio_handle().clone();
     (

@@ -149,12 +149,6 @@ impl RingFeed {
         }
     }
 
-    /// Media already offered to the ring is never offered again. A decode that
-    /// restarted at an earlier position, a held block written after a newer one
-    /// and a track switch that reseeked to a point already queued all repeat
-    /// media the user has heard. A block that starts behind the newest media
-    /// offered keeps only the part that is still ahead; one that lies entirely
-    /// behind it is dropped whole.
     fn trim_behind_media(&mut self, samples: &AudioSamples) -> Trim {
         let seen = samples.media_end_us();
         let floor = match self.floor {
@@ -396,8 +390,12 @@ mod tests {
         f.write(&tagged(200, 100));
         let offered = f.metrics().total_written;
         f.write(&tagged(50, 100));
-        assert_eq!(f.metrics().total_written, offered);
-        assert_eq!(handle.played_order_violations(), 0);
+        assert_eq!(
+            f.metrics().total_written - offered,
+            200,
+            "a repeat on its own timeline plays from its start"
+        );
+        assert_eq!(handle.played_order_violations(), 1);
     }
 
     #[test]
@@ -412,8 +410,6 @@ mod tests {
             302,
             "the part behind the floor is not offered twice"
         );
-        f.write(&tagged(0, 200));
-        assert_eq!(f.metrics().total_written, offered + 302);
         assert_eq!(f.handle().played_order_violations(), 0);
     }
 

@@ -115,15 +115,10 @@ struct AudioHandleInner {
     output_delay_us: AtomicU64,
     user_delay_us: AtomicI64,
     underruns: AtomicU64,
-    /// Media time of the last block offered to the output.
     played_media_us: AtomicU64,
-    /// Generation of the stream the counters belong to.
     played_generation: AtomicU64,
-    /// How many times media time offered went below the newest media offered.
     played_order_violations: AtomicU64,
-    /// Largest backwards step seen, in microseconds.
     played_order_worst_us: AtomicU64,
-    /// Media time of the first block counted after the last reset.
     played_first_us: AtomicU64,
     meter_frames: AtomicU64,
     meter_rms_milli: AtomicU32,
@@ -321,10 +316,6 @@ impl AudioHandle {
         self.inner.underruns.store(count, Ordering::Relaxed);
     }
 
-    /// Counts a block offered to the output at `media_us` on this stream's
-    /// timeline. A block that starts behind the newest media offered is a
-    /// repeat of what the user already heard: counted, not offered twice.
-    /// A new generation (a seek, a track switch, a new player) starts again.
     pub fn note_played(&self, generation: u64, media_us: u64) {
         if generation != self.inner.played_generation.load(Ordering::Acquire) {
             self.inner.played_generation.store(generation, Ordering::Release);
@@ -343,23 +334,19 @@ impl AudioHandle {
         }
     }
 
-    /// Media time of the first block offered after the last reset, or None.
     pub fn played_first_media_us(&self) -> Option<u64> {
         let first = self.inner.played_first_us.load(Ordering::Relaxed);
         (first != u64::MAX).then_some(first)
     }
 
-    /// Media time of the last sample consumed.
     pub fn played_last_media_us(&self) -> u64 {
         self.inner.played_media_us.load(Ordering::Relaxed)
     }
 
-    /// How many times consumed media time went backwards.
     pub fn played_order_violations(&self) -> u64 {
         self.inner.played_order_violations.load(Ordering::Relaxed)
     }
 
-    /// Largest backwards step of consumed media time, in microseconds.
     pub fn played_order_worst_us(&self) -> u64 {
         self.inner.played_order_worst_us.load(Ordering::Relaxed)
     }
@@ -773,8 +760,6 @@ impl AudioHandle {
     // Sample-based position tracking (callback-accurate)
     // ========================================================================
 
-    /// Sets the audio format for sample-to-time conversion. A format change
-    /// is a new stream: the media time already counted is on another timeline.
     pub fn set_audio_format(&self, sample_rate: u32, channels: u32) {
         let channels = u32::from(channels.max(1) as u16);
         let changed = self.inner.sample_rate.load(Ordering::Relaxed) != sample_rate
@@ -856,14 +841,10 @@ pub struct AudioSamples {
 }
 
 impl AudioSamples {
-    /// The media time of the first frame these samples hold, in microseconds.
-    /// A block that holds no frame reports the time it starts at.
     pub fn media_us(&self) -> u64 {
         self.pts.as_micros() as u64
     }
 
-    /// The media time one sample past the last frame these samples hold, in
-    /// microseconds, so a block never repeats the media of the block after it.
     pub fn media_end_us(&self) -> u64 {
         let channels = usize::from(self.channels).max(1);
         let rate = f64::from(self.sample_rate.max(1));

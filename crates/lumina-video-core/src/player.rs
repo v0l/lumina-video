@@ -820,8 +820,6 @@ impl CorePlayer {
         &self.frame_queue
     }
 
-    /// Stops the decode thread and joins the audio thread, so the device is
-    /// free before a new player opens it. Called from stop and from drop.
     pub fn stop_and_join_threads(&mut self) {
         if let Some(ref mut thread) = self.decode_thread {
             thread.stop();
@@ -1112,7 +1110,6 @@ impl CorePlayer {
         }
     }
 
-    /// Stops the decode thread and joins the audio thread (called during cleanup).
     fn stop(&mut self) {
         self.stop_and_join_threads();
     }

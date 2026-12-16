@@ -507,8 +507,6 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// A clip whose audio is a numbered tone: two tones mixed so each sample of
-/// every frame is unique, at a rate and length the test asks for.
 pub fn numbered_audio_clip(dir: &Path, name: &str, seconds: u32) -> Option<PathBuf> {
     let out = dir.join(format!("{name}.mkv"));
     let audio = format!(

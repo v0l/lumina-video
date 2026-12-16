@@ -210,12 +210,10 @@ impl RingBufferProducer {
         s.flush_generation.fetch_add(1, Ordering::Release);
     }
 
-    /// The flush generation the producer's last write belonged to.
     pub fn write_generation(&self) -> u64 {
         self.shared.write_generation.load(Ordering::Acquire)
     }
 
-    /// The flush generation in force now.
     pub fn flush_generation(&self) -> u64 {
         self.shared.flush_generation.load(Ordering::Acquire)
     }
