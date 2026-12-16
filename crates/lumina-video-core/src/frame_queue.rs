@@ -799,7 +799,7 @@ fn decode_loop<D: VideoDecoderBackend>(
     )
 ))]
 pub struct AudioThread {
-    /// Handle to the audio thread
+    /// Audio decode thread handle, taken when the thread is stopped and joined.
     handle: Option<JoinHandle<()>>,
     /// Channel to send commands to the audio thread
     command_tx: crossbeam_channel::Sender<DecodeCommand>,
@@ -973,6 +973,15 @@ impl AudioThread {
 
     pub fn set_speed(&self, speed: f32) {
         let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
+    }
+
+    /// Stops the audio thread and waits for it to leave, so a new player can
+    /// open the same device without the old thread writing into it.
+    pub fn stop_and_join(&mut self) {
+        self.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Stops the audio thread.

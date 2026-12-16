@@ -14,6 +14,7 @@ pub struct RingFeed {
     producer: RingBufferProducer,
     handle: AudioHandle,
     rate: u32,
+    generation: u64,
     awaiting_first: bool,
     overflow_at_epoch: Option<u64>,
     expected_start: Option<Duration>,
@@ -29,6 +30,7 @@ impl RingFeed {
             producer,
             handle,
             rate,
+            generation: 0,
             awaiting_first: true,
             overflow_at_epoch: None,
             expected_start: None,
@@ -138,7 +140,7 @@ impl RingFeed {
                 None => self.handle.set_audio_base_pts(samples.pts),
             }
         }
-        self.handle.note_played(samples.media_us());
+        self.handle.note_played(self.generation, samples.media_us());
         if self.lead_remaining > 0 || !self.held.is_empty() {
             self.held.push_back(samples.clone());
             self.service();
@@ -216,6 +218,7 @@ impl RingFeed {
         self.handle.set_audio_lead(Duration::ZERO);
         self.held.clear();
         self.floor = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn finish(&self) {
@@ -295,7 +298,10 @@ mod tests {
         for _ in 0..40 {
             f.write(&block(Duration::from_secs(5), 100));
         }
-        assert!(f.sink_consumed_nothing().is_some(), "a full ring the output never reads is reported");
+        assert!(
+            f.sink_consumed_nothing().is_some(),
+            "a full ring the output never reads is reported"
+        );
     }
 
     #[test]

@@ -115,13 +115,15 @@ struct AudioHandleInner {
     output_delay_us: AtomicU64,
     user_delay_us: AtomicI64,
     underruns: AtomicU64,
-    /// Media time (microseconds) of the last sample the device consumed.
+    /// Media time of the last block offered to the output.
     played_media_us: AtomicU64,
-    /// How many times consumed media time went below the previous sample.
+    /// Generation of the stream the counters belong to.
+    played_generation: AtomicU64,
+    /// How many times media time offered went below the newest media offered.
     played_order_violations: AtomicU64,
     /// Largest backwards step seen, in microseconds.
     played_order_worst_us: AtomicU64,
-    /// Media time of the first sample consumed after the last reset.
+    /// Media time of the first block counted after the last reset.
     played_first_us: AtomicU64,
     meter_frames: AtomicU64,
     meter_rms_milli: AtomicU32,
@@ -192,6 +194,7 @@ impl AudioHandle {
                 user_delay_us: AtomicI64::new(0),
                 underruns: AtomicU64::new(0),
                 played_media_us: AtomicU64::new(0),
+                played_generation: AtomicU64::new(0),
                 played_order_violations: AtomicU64::new(0),
                 played_order_worst_us: AtomicU64::new(0),
                 played_first_us: AtomicU64::new(u64::MAX),
@@ -318,21 +321,29 @@ impl AudioHandle {
         self.inner.underruns.store(count, Ordering::Relaxed);
     }
 
-    /// Counts a sample consumed at `media_us` on the timeline the device reads.
-    pub fn note_played(&self, media_us: u64) {
-        let first = self.inner.played_first_us.load(Ordering::Relaxed);
-        if first == u64::MAX {
-            self.inner.played_first_us.store(media_us, Ordering::Relaxed);
+    /// Counts a block offered to the output at `media_us` on this stream's
+    /// timeline. A block that starts behind the newest media offered is a
+    /// repeat of what the user already heard: counted, not offered twice.
+    /// A new generation (a seek, a track switch, a new player) starts again.
+    pub fn note_played(&self, generation: u64, media_us: u64) {
+        if generation != self.inner.played_generation.load(Ordering::Acquire) {
+            self.inner.played_generation.store(generation, Ordering::Release);
+            self.reset_played_order();
         }
-        let last = self.inner.played_media_us.swap(media_us, Ordering::Relaxed);
+        let last = self.inner.played_media_us.load(Ordering::Relaxed);
         if media_us < last {
             let step = (last - media_us).max(self.inner.played_order_worst_us.load(Ordering::Relaxed));
             self.inner.played_order_worst_us.store(step, Ordering::Relaxed);
             self.inner.played_order_violations.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.inner.played_media_us.store(media_us, Ordering::Relaxed);
+        if media_us < self.inner.played_first_us.load(Ordering::Relaxed) {
+            self.inner.played_first_us.store(media_us, Ordering::Relaxed);
         }
     }
 
-    /// Media time of the first sample consumed, or None if nothing was consumed.
+    /// Media time of the first block offered after the last reset, or None.
     pub fn played_first_media_us(&self) -> Option<u64> {
         let first = self.inner.played_first_us.load(Ordering::Relaxed);
         (first != u64::MAX).then_some(first)
@@ -536,6 +547,7 @@ impl AudioHandle {
         self.inner
             .audio_base_pts_us_plus1
             .store(us.saturating_add(1), Ordering::Relaxed);
+        self.reset_played_order();
     }
 
     pub fn set_audio_lead(&self, lead: Duration) {
@@ -761,10 +773,17 @@ impl AudioHandle {
     // Sample-based position tracking (callback-accurate)
     // ========================================================================
 
-    /// Sets the audio format for sample-to-time conversion.
+    /// Sets the audio format for sample-to-time conversion. A format change
+    /// is a new stream: the media time already counted is on another timeline.
     pub fn set_audio_format(&self, sample_rate: u32, channels: u32) {
+        let channels = u32::from(channels.max(1) as u16);
+        let changed = self.inner.sample_rate.load(Ordering::Relaxed) != sample_rate
+            || self.inner.channels.load(Ordering::Relaxed) != channels;
         self.inner.sample_rate.store(sample_rate, Ordering::Relaxed);
         self.inner.channels.store(channels, Ordering::Relaxed);
+        if changed {
+            self.reset_played_order();
+        }
     }
 
     /// Returns the current audio channel count used for sample accounting.
