@@ -1145,6 +1145,19 @@ const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 ))]
 const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
 
+const RETRY_EXPANSION: usize = 2;
+
+fn sample_period(sample_rate: u32, channels: u16) -> Duration {
+    let rate = u64::from(sample_rate.max(1)) * u64::from(channels.max(1));
+    Duration::from_nanos(1_000_000_000 / rate)
+}
+
+fn retry_delay(attempts: usize, period: Duration) -> Duration {
+    period
+        .saturating_mul(attempts.min(RETRY_EXPANSION) as u32)
+        .max(period)
+}
+
 #[cfg(all(
     feature = "ffmpeg",
     any(
@@ -1261,6 +1274,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Continue(Some(false))
         }
         DecodeCommand::Seek(position) => {
+            handle.clear_stream_end();
             handle.update_status(|s| s.ended = false);
             feed.flush();
             feed.expect_start(Some(position));
@@ -1276,6 +1290,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
         | DecodeCommand::SelectSubtitle(_)
         | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
         DecodeCommand::SelectAudio(track) => {
+            handle.clear_stream_end();
             let resume = state.position(handle, feed.awaiting_first());
             let selected = decoder.select_track(track);
             if let Err(e) = &selected {
@@ -1499,6 +1514,7 @@ fn audio_thread_main(
     let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), device_sample_rate);
     feed.expect_start(Some(Duration::ZERO));
     let mut state = AudioWorkerState::new();
+    let mut attempts = 0usize;
     if let Some(resume) = resume {
         let context = AudioCommandContext {
             media: &media,
@@ -1587,13 +1603,19 @@ fn audio_thread_main(
                     state.seeking = false;
                 }
                 state.empty_decode_count = 0;
+                attempts = 0;
                 samples
             }
             Ok(None) => {
                 let eof = decoder.is_eof();
                 if eof {
                     feed.finish();
-                    handle.update_status(|s| s.ended = true);
+                    handle.update_status(|s| {
+                        s.ended = true;
+                        if s.stream_end.is_none() {
+                            s.stream_end = Some(crate::audio::AudioStreamEnd::Ended);
+                        }
+                    });
                 }
                 state.on_empty_decode(eof);
                 if state.gave_up_before_first_sample(&feed) {
@@ -1603,11 +1625,20 @@ fn audio_thread_main(
                 continue;
             }
             Err(e) => {
-                tracing::error!("Audio decode error: {}", e);
                 if feed.awaiting_first() {
                     handle.report_start_failure(format!("audio decode failed before the first sample: {e}"));
+                    return;
                 }
-                thread::sleep(Duration::from_millis(10));
+                if e.is_stream_read() {
+                    handle.report_stream_end(crate::audio::AudioStreamEnd::Errored(e.to_string()));
+                    tracing::error!("Audio stream read failed, playback stopped: {}", e);
+                    return;
+                }
+                attempts += 1;
+                let period = sample_period(decoder.metadata().sample_rate, player_channels);
+                let delay = retry_delay(attempts, period);
+                tracing::warn!("Audio decode error, retry {} in {delay:?}: {e}", attempts);
+                thread::sleep(delay);
                 continue;
             }
         };

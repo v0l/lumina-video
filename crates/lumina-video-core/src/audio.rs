@@ -132,6 +132,14 @@ struct AudioHandleInner {
 pub type PlayedTap = Arc<dyn Fn(&[f32], u64) + Send + Sync>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
+pub enum AudioStreamEnd {
+    Playing,
+    Ended,
+    Errored(String),
+    Stalled(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioStatus {
     pub error: Option<String>,
     pub ended: bool,
@@ -139,6 +147,7 @@ pub struct AudioStatus {
     pub source_rate: u32,
     pub source_channels: u32,
     pub bitrate: Option<u32>,
+    pub stream_end: Option<AudioStreamEnd>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -413,6 +422,31 @@ impl AudioHandle {
                 s.error = Some(reason.into());
             }
         });
+    }
+
+    pub fn report_stream_end(&self, end: AudioStreamEnd) {
+        self.update_status(|s| {
+            if s.stream_end.is_none() {
+                if let AudioStreamEnd::Errored(cause) = &end {
+                    s.error.get_or_insert_with(|| cause.clone());
+                }
+                s.stream_end = Some(end);
+            }
+        });
+    }
+
+    pub fn clear_stream_end(&self) {
+        self.update_status(|s| {
+            s.stream_end = None;
+        });
+    }
+
+    pub fn stream_end(&self) -> Option<AudioStreamEnd> {
+        self.status().stream_end
+    }
+
+    pub fn is_stream_stalled(&self) -> bool {
+        matches!(self.stream_end(), Some(AudioStreamEnd::Stalled(_)))
     }
 
     pub fn start_failed(&self) -> bool {

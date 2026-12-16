@@ -8,7 +8,14 @@ pub enum AudioError {
     NoAudioStream,
     DecoderInit(String),
     DecodeFailed(String),
+    StreamRead(String),
     SeekFailed(String),
+}
+
+impl AudioError {
+    pub fn is_stream_read(&self) -> bool {
+        matches!(self, Self::StreamRead(_))
+    }
 }
 
 impl std::fmt::Display for AudioError {
@@ -18,6 +25,7 @@ impl std::fmt::Display for AudioError {
             Self::NoAudioStream => write!(f, "No audio stream found"),
             Self::DecoderInit(s) => write!(f, "Decoder init failed: {s}"),
             Self::DecodeFailed(s) => write!(f, "Decode failed: {s}"),
+            Self::StreamRead(s) => write!(f, "Stream read failed: {s}"),
             Self::SeekFailed(s) => write!(f, "Seek failed: {s}"),
         }
     }
@@ -117,9 +125,16 @@ mod imp {
         }
 
         pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, AudioError> {
-            self.inner
-                .decode_next()
-                .map_err(|e| AudioError::DecodeFailed(e.to_string()))
+            match self.inner.decode_next() {
+                Ok(value) => Ok(value),
+                Err(e) => {
+                    if self.inner.read_error().is_some() {
+                        Err(AudioError::StreamRead(e.to_string()))
+                    } else {
+                        Err(AudioError::DecodeFailed(e.to_string()))
+                    }
+                }
+            }
         }
 
         pub fn is_eof(&self) -> bool {

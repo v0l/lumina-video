@@ -1019,6 +1019,7 @@ pub struct MediaAudioDecoder {
     eof: bool,
     seeking: bool,
     empty_after_seek: u32,
+    read_error: Option<String>,
 }
 
 const MAX_EMPTY_AFTER_SEEK: u32 = 100;
@@ -1072,6 +1073,7 @@ impl MediaAudioDecoder {
             eof: false,
             seeking: false,
             empty_after_seek: 0,
+            read_error: None,
         })
     }
 
@@ -1127,7 +1129,12 @@ impl MediaAudioDecoder {
         self.stream = stream;
         self.eof = false;
         self.eof_sent = false;
+        self.read_error = None;
         Ok(())
+    }
+
+    pub fn read_error(&self) -> Option<&str> {
+        self.read_error.as_deref()
     }
 
     pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, MediaError> {
@@ -1153,14 +1160,14 @@ impl MediaAudioDecoder {
                         self.eof = true;
                         return Ok(None);
                     }
-                    match self.demuxer.read()? {
-                        Some(p) if p.stream == self.stream.index => {
+                    match self.demuxer.read() {
+                        Ok(Some(p)) if p.stream == self.stream.index => {
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("audio packet rejected: {e}");
                             }
                         }
-                        Some(_) => {}
-                        None => {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
                             if self.seeking {
                                 self.empty_after_seek += 1;
                                 if self.empty_after_seek >= MAX_EMPTY_AFTER_SEEK {
@@ -1171,6 +1178,10 @@ impl MediaAudioDecoder {
                             }
                             self.decoder.drain();
                             self.eof_sent = true;
+                        }
+                        Err(e) => {
+                            self.read_error = Some(e.to_string());
+                            return Err(e);
                         }
                     }
                 }
@@ -1194,6 +1205,7 @@ impl MediaAudioDecoder {
         self.eof_sent = false;
         self.seeking = true;
         self.empty_after_seek = 0;
+        self.read_error = None;
         Ok(())
     }
 }

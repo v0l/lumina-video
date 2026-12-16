@@ -393,6 +393,11 @@ struct FfmpegDemuxer {
     info: ContainerInfo,
 }
 
+fn is_end_of_stream(error: &ffmpeg::Error) -> bool {
+    let message = error.to_string();
+    message.contains("End of file") || message.contains("EOF")
+}
+
 impl Demuxer for FfmpegDemuxer {
     fn info(&self) -> &ContainerInfo {
         &self.info
@@ -410,6 +415,7 @@ impl Demuxer for FfmpegDemuxer {
                 payload: Box::new(FfPacket(packet)),
             })),
             Err(ffmpeg::Error::Eof) => Ok(None),
+            Err(e) if is_end_of_stream(&e) => Ok(None),
             Err(e) => Err(MediaError::Decode(format!("read: {e}"))),
         }
     }
