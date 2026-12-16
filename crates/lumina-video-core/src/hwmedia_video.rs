@@ -21,6 +21,7 @@ use crate::media_backend::{
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::video::MacOSGpuSurface;
+use crate::playback_plan::{frame_route, FrameRoute};
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 #[cfg(target_os = "linux")]
 use crate::video::{DmaBufPlane, LinuxGpuSurface};
@@ -42,11 +43,14 @@ const MAX_DEPTH: u8 = 10;
 const MAX_DEPTH_LABEL: &str = "8 and 10 bit";
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn output_for(_bit_depth: u8) -> OutputPreference {
+fn output_for(_bit_depth: u8, _native_frames: bool) -> OutputPreference {
     OutputPreference::Native
 }
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn output_for(bit_depth: u8) -> OutputPreference {
+fn output_for(bit_depth: u8, native_frames: bool) -> OutputPreference {
+    if native_frames {
+        return OutputPreference::Native;
+    }
     OutputPreference::Cpu(if bit_depth > 8 {
         HwFormat::P010
     } else {
@@ -94,7 +98,7 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         } else {
             vec![SideData::ParameterSets(sets)]
         },
-        output: output_for(bit_depth),
+        output: output_for(bit_depth, false),
         allow_not_hardware: false,
         ..Default::default()
     };
@@ -174,7 +178,14 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
 }
 
 #[cfg(target_os = "linux")]
-fn drm_pixel_format(fourcc: u32) -> Option<PixelFormat> {
+fn drm_pixel_format(fourcc: u32, modifier: u64) -> Option<PixelFormat> {
+    if let Some(sand) = hwmedia::sand::SandLayout::from_drm(fourcc, modifier) {
+        return Some(if sand.wide() {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        });
+    }
     match &fourcc.to_le_bytes() {
         b"NV12" => Some(PixelFormat::Nv12),
         b"YU12" => Some(PixelFormat::Yuv420p),
@@ -192,10 +203,10 @@ fn native_surface(
     match native.kind {
         #[cfg(target_os = "linux")]
         NativeKind::DmaBuf => {
-            let format = drm_pixel_format(native.drm_fourcc).ok_or_else(|| {
+            let format = drm_pixel_format(native.drm_fourcc, native.drm_modifier).ok_or_else(|| {
                 MediaError::Unsupported(format!(
-                    "DMABuf fourcc {:#x} has no lumina pixel format",
-                    native.drm_fourcc
+                    "DMABuf fourcc {:#x} with modifier {:#x} has no lumina pixel format",
+                    native.drm_fourcc, native.drm_modifier
                 ))
             })?;
             let owner = native
@@ -256,6 +267,14 @@ fn native_surface(
     }
 }
 
+fn media_error(what: &str, e: &hwmedia::Error) -> MediaError {
+    let text = format!("{what}: {e}");
+    match e.kind {
+        hwmedia::ErrorKind::Unsupported => MediaError::Unsupported(text),
+        _ => MediaError::Decode(text),
+    }
+}
+
 fn split_contiguous(mut first: HwPlane, height: usize) -> Result<(HwPlane, HwPlane), MediaError> {
     let luma_len = first.stride * height;
     if first.data.len() < luma_len {
@@ -295,6 +314,38 @@ impl HwmediaVideoProvider {
             .check(Media::Video, Direction::Decode, &plan.config)
             .map_err(|e| format!("hwmedia: {e}"))
     }
+
+    fn chosen_entry(&self, plan: &Plan) -> Option<(hwmedia::CodecCaps, String)> {
+        let caps = self.backend().capabilities();
+        let entry = caps
+            .find(Media::Video, Direction::Decode, plan.config.codec())
+            .into_iter()
+            .find(|e| {
+                e.implementation == hwmedia::Implementation::Hardware && plan.config.fits(e).is_ok()
+            })?
+            .clone();
+        let provider = if entry.provider.is_empty() {
+            caps.backend.clone()
+        } else {
+            entry.provider.clone()
+        };
+        Some((entry, provider))
+    }
+
+    fn frame_route(&self, plan: &Plan) -> Result<FrameRoute, String> {
+        let Some((entry, provider)) = self.chosen_entry(plan) else {
+            return Err("no hardware entry fits the stream".into());
+        };
+        let mut caps = hwmedia::Capabilities::empty(provider);
+        caps.entries.push(entry);
+        let decoder = crate::capabilities::hardware_decoders(&caps)
+            .into_iter()
+            .next()
+            .ok_or("the entry is not a hardware video decoder")?;
+        let gpu = crate::capabilities::opened_gpu()
+            .ok_or("no GPU has been opened yet, so DMABuf import was not read")?;
+        frame_route(&decoder, &gpu)
+    }
 }
 
 impl Default for HwmediaVideoProvider {
@@ -314,18 +365,7 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
 
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {
         let plan = plan_for(stream).ok()?;
-        let caps = self.backend().capabilities();
-        let entry = caps
-            .find(Media::Video, Direction::Decode, plan.config.codec())
-            .into_iter()
-            .find(|e| {
-                e.implementation == hwmedia::Implementation::Hardware && plan.config.fits(e).is_ok()
-            })?;
-        let provider = if entry.provider.is_empty() {
-            caps.backend.clone()
-        } else {
-            entry.provider.clone()
-        };
+        let (_, provider) = self.chosen_entry(&plan)?;
         Some(format!("hwmedia:{provider}"))
     }
 
@@ -344,8 +384,11 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         stream: &StreamInfo,
         _options: DecoderOptions,
     ) -> Result<Box<dyn VideoDecode>, MediaError> {
-        let plan = plan_for(stream).map_err(MediaError::Unsupported)?;
+        let mut plan = plan_for(stream).map_err(MediaError::Unsupported)?;
         self.capable(&plan).map_err(MediaError::Unsupported)?;
+        let route = self.frame_route(&plan);
+        tracing::info!("hwmedia frame route for {}: {route:?}", stream.codec);
+        plan.config.output = output_for(plan.config.bit_depth, route == Ok(FrameRoute::DmaBuf));
         let decoder = self
             .backend()
             .open_video_decoder(plan.config)
@@ -391,7 +434,7 @@ impl HwmediaVideoDecode {
                     return Ok(());
                 }
                 Err(SubmitError::Failed(e, _)) => {
-                    return Err(MediaError::Decode(format!("hwmedia submit: {e}")))
+                    return Err(media_error("hwmedia submit", &e))
                 }
             }
         }
@@ -425,7 +468,7 @@ impl VideoDecode for HwmediaVideoDecode {
             match self.decoder.poll() {
                 Some(Event::Output(frame)) => return Ok(Receive::Item(map_frame(frame)?)),
                 Some(Event::Flushed(id)) if Some(id) == self.flush => return Ok(Receive::Finished),
-                Some(Event::Error(e)) => return Err(MediaError::Decode(format!("hwmedia: {e}"))),
+                Some(Event::Error(e)) => return Err(media_error("hwmedia", &e)),
                 Some(_) => {}
                 None => {
                     #[cfg(target_arch = "wasm32")]

@@ -208,10 +208,52 @@ fn ten_bit_stream_takes_hardware_when_a_ten_bit_decoder_is_offered_and_software_
     }
     assert_eq!(info.path, DecodePath::Software);
     assert!(
-        matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("10 bit")),
+        matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("bit depth 10")),
         "{:?}",
         info.reason
     );
+}
+
+#[test]
+fn a_stream_the_hardware_refuses_mid_playback_falls_back_to_software_with_hwmedia_s_reason() {
+    use hwmedia::fake::{FakeBackend, Script};
+    use hwmedia::{Capabilities, CodecCaps, Error, Implementation, Layer};
+    let reason = "explicit weighted prediction is not decoded bit exactly by the stateless V4L2 decoders measured so far, so the stream is refused rather than shown corrupt";
+    let mut caps = Capabilities::empty("fake");
+    let mut entry = CodecCaps::new(
+        Media::Video,
+        Direction::Decode,
+        Codec::Hevc,
+        Implementation::Hardware,
+    );
+    entry.provider = "v4l2-stateless".into();
+    entry.bit_depths = vec![8, 10];
+    caps.entries.push(entry);
+    let mut script = Script::new(caps);
+    script.fail_at_submit = Some(2);
+    script.failure = Error::unsupported(Layer::Backend, reason);
+    let mut decoder = MediaVideoDecoder::open(
+        &fixture("counter_hevc.mkv"),
+        providers_with_backend(FakeBackend::shared(script)),
+    )
+    .expect("open");
+    assert!(
+        matches!(&decoder.decode_path().path, DecodePath::Hardware { backend } if backend == "hwmedia:v4l2-stateless"),
+        "{:?}",
+        decoder.decode_path()
+    );
+    let mut frames = 0;
+    while let Some(_frame) = decoder.decode_next().expect("playback continues in software") {
+        frames += 1;
+    }
+    let info = decoder.decode_path();
+    assert_eq!(info.path, DecodePath::Software);
+    assert!(
+        matches!(&info.reason, DecodePathReason::HardwareFailedDuringPlayback(why) if why.contains("weighted prediction")),
+        "{:?}",
+        info.reason
+    );
+    assert_eq!(frames, FRAMES, "every picture is shown once across the hand over");
 }
 
 #[test]

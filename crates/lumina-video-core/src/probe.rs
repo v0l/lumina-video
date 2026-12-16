@@ -99,6 +99,7 @@ fn dec_json(d: &DecoderCaps) -> Value {
         "bit_depths": d.bit_depths,
         "max_width": size(d.max_width),
         "max_height": size(d.max_height),
+        "native": d.native,
     })
 }
 
@@ -248,10 +249,15 @@ fn software_json() -> Vec<Value> {
 
 #[cfg(feature = "hwmedia")]
 fn hardware_json() -> Vec<Value> {
-    crate::capabilities::hardware_decoders(&hwmedia::default_backend().capabilities())
+    let (caps, absent) = crate::capabilities::hwmedia_backend_report();
+    let offered = crate::capabilities::hardware_decoders(&caps)
         .iter()
         .map(dec_json)
-        .collect()
+        .collect::<Vec<_>>();
+    let refused = crate::capabilities::decoders_not_offered(&caps, &absent)
+        .into_iter()
+        .map(|r| json!({ "name": r.option, "not_offered": r.reason }));
+    offered.into_iter().chain(refused).collect()
 }
 
 #[cfg(not(feature = "hwmedia"))]
@@ -432,9 +438,15 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         notes.push(format!("audio sink limited to {limit} channels by the app's speaker setting"));
     }
     #[cfg(feature = "hwmedia")]
-    let decoders = crate::capabilities::video_decoders(&hwmedia::default_backend().capabilities());
+    let (decoders, decoders_not_offered) = {
+        let (caps, absent) = crate::capabilities::hwmedia_backend_report();
+        (
+            crate::capabilities::video_decoders(&caps),
+            crate::capabilities::decoders_not_offered(&caps, &absent),
+        )
+    };
     #[cfg(not(feature = "hwmedia"))]
-    let decoders = software_decoders();
+    let (decoders, decoders_not_offered) = (software_decoders(), Vec::new());
     let mut audio_decoders: Vec<AudioCodec> = Vec::new();
     for stream in info.streams_of(StreamKind::Audio) {
         let codec = AudioCodec::classify(&stream.codec);
@@ -455,6 +467,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             preference: options.preference,
             preferred_language: options.preferred_language.clone(),
             buffer_history: crate::audio_buffer::load_history(options.audio_history.as_deref()),
+            decoders_not_offered,
         },
         colour,
         notes,
@@ -467,6 +480,7 @@ fn plan_json(p: &PlaybackPlan) -> Value {
         "video": p.video.as_ref().map(|v| match v {
             Ok(v) => json!({
                 "decoder": dec_json(&v.decoder),
+                "frames": format!("{:?}", v.frames),
                 "deinterlace": v.deinterlace,
                 "planes": format!("{:?}", v.planes),
                 "texture_bit_depth": v.texture_bit_depth,
@@ -596,6 +610,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut failure: Option<String> = None;
     let mut centre: Option<[u8; 4]> = None;
     let mut reuse = None;
+    let mut zero_copy_frames = 0u64;
+    let mut copied_frames = 0u64;
     let mut last_pts = Duration::ZERO;
     while play_start.elapsed() < limit && !player.is_eos() {
         if Instant::now() > deadline {
@@ -616,6 +632,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         last_pts = frame.pts;
         match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
             Ok(tex) => {
+                if tex.is_zero_copy() {
+                    zero_copy_frames += 1;
+                } else {
+                    copied_frames += 1;
+                }
                 let mut enc = device.create_command_encoder(&Default::default());
                 {
                     let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -717,6 +738,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "source_channels": status.source_channels,
             },
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
+            "frames_imported_zero_copy": zero_copy_frames,
+            "frames_copied_through_cpu": copied_frames,
             "tone_mapped": params.and_then(|p| p.tone).map(|t| t.tone_map),
             "display": display_kind_label(display.kind),
             "centre_pixel_rgba": centre,

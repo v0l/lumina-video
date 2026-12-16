@@ -22,6 +22,7 @@ pub struct GpuCaps {
     pub texture_format_16bit_norm: bool,
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
+    pub dmabuf_import: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,28 @@ pub struct DecoderCaps {
     pub max_width: u32,
     pub max_height: u32,
     pub bit_depths: Vec<u8>,
+    pub native: Vec<String>,
+}
+
+pub const DMABUF: &str = "DmaBuf";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameRoute {
+    CpuCopy,
+    DmaBuf,
+}
+
+pub fn frame_route(decoder: &DecoderCaps, gpu: &GpuCaps) -> Result<FrameRoute, String> {
+    if !decoder.native.iter().any(|k| k == DMABUF) {
+        return Err(format!("{} delivers no DMABuf frames", decoder.name));
+    }
+    if !gpu.dmabuf_import {
+        return Err(format!(
+            "{} has no Vulkan DMABuf import enabled, frames are copied through the CPU",
+            gpu.name
+        ));
+    }
+    Ok(FrameRoute::DmaBuf)
 }
 
 impl DecoderCaps {
@@ -106,6 +129,7 @@ pub struct PlaybackInputs {
     pub preference: OutputPreference,
     pub preferred_language: Option<String>,
     pub buffer_history: crate::audio_buffer::BufferHistory,
+    pub decoders_not_offered: Vec<Rejected>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +154,7 @@ pub struct Refusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPlan {
     pub decoder: DecoderCaps,
+    pub frames: FrameRoute,
     pub deinterlace: bool,
     pub planes: [PlaneFormat; 2],
     pub texture_bit_depth: u8,
@@ -287,7 +312,20 @@ fn plan_video(
     rejected: &mut Vec<Rejected>,
 ) -> Result<VideoPlan, Refusal> {
     let depth = v.colour.bit_depth.max(8);
+    rejected.extend(inputs.decoders_not_offered.iter().cloned());
     let decoder = pick_decoder(v, depth, inputs, removed, rejected)?;
+    let frames = match frame_route(&decoder, &inputs.gpu) {
+        Ok(route) => route,
+        Err(_) if decoder.native.is_empty() => FrameRoute::CpuCopy,
+        Err(reason) => {
+            rejected.push(Rejected {
+                stage: "frames",
+                option: DMABUF.into(),
+                reason,
+            });
+            FrameRoute::CpuCopy
+        }
+    };
     let display = effective_display(inputs, rejected);
     let render = plan_colour(&v.colour, &display);
     let (texture_bit_depth, colour_path, planes) = if depth <= 8 {
@@ -316,6 +354,7 @@ fn plan_video(
     let refresh_mhz = pick_refresh(v.frame_rate, &inputs.display.refresh_mhz, rejected);
     Ok(VideoPlan {
         decoder,
+        frames,
         deinterlace: v.interlaced,
         planes,
         texture_bit_depth,

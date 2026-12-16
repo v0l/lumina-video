@@ -69,6 +69,7 @@ fn decoder(name: &str, hardware: bool, codec: &str, depths: &[u8], side: u32) ->
         max_width: side,
         max_height: side,
         bit_depths: depths.to_vec(),
+        native: vec![],
     }
 }
 
@@ -103,6 +104,7 @@ fn gpus() -> Vec<GpuCaps> {
                     texture_format_16bit_norm: norm16,
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
+                    dmabuf_import: false,
                 });
             }
         }
@@ -166,6 +168,7 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
         preference: OutputPreference::Auto,
         preferred_language: None,
         buffer_history: Default::default(),
+        decoders_not_offered: vec![],
     }
 }
 
