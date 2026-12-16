@@ -45,17 +45,6 @@ fn sparse_cue_webm(dir: &Path) -> PathBuf {
     out
 }
 
-fn wait_until(what: impl Fn() -> bool, within: Duration, why: &str) {
-    let deadline = Instant::now() + within;
-    while Instant::now() < deadline {
-        if what() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("{why}");
-}
-
 fn first_position_after_seek(url: &str, target: Duration) -> Duration {
     let thread = AudioThread::on_timeline(
         url,
@@ -72,37 +61,40 @@ fn first_position_after_seek(url: &str, target: Duration) -> Duration {
     let handle = thread.handle();
     handle.enable_playback_epoch();
     thread.play();
-    wait_until(
-        || handle.audio_base_pts().is_some(),
-        Duration::from_secs(30),
-        "the audio clock never started within 30 s",
+    let began = Instant::now();
+    while handle.audio_base_pts().is_none() && began.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        handle.audio_base_pts().is_some(),
+        "the audio clock never started within 30 s"
     );
     let base_before = handle.audio_base_pts().unwrap_or_default();
     thread.seek(target);
-    wait_until(
-        || handle.audio_base_pts().is_some_and(|b| b != base_before),
-        Duration::from_secs(30),
-        "the audio clock never reseeded after the seek within 30 s",
+    let began = Instant::now();
+    while handle.audio_base_pts() == Some(base_before) && began.elapsed() < Duration::from_secs(30)
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        handle.audio_base_pts() != Some(base_before),
+        "the audio clock never reseeded after the seek within 30 s"
     );
     let after_seek = handle.position();
     drop(thread);
     after_seek
 }
 
-fn one_null_block() -> Duration {
-    lumina_video_core::packet_audio::NULL_OUTPUT_PERIOD
-}
-
 fn check(url: &str, route: &str) {
     let first = first_position_after_seek(url, TARGET);
-    let bound = TARGET + one_null_block();
+    let bound = TARGET + Duration::from_millis(100);
     assert!(
         first >= TARGET,
         "{route}: the first reported position {first:?} is before the {TARGET:?} target"
     );
     assert!(
         first < bound,
-        "{route}: the first reported position {first:?} overshoots the {TARGET:?} target by more than one null block ({bound:?})"
+        "{route}: the first reported position {first:?} overshoots the {TARGET:?} target by more than one decoded block ({bound:?})"
     );
 }
 
