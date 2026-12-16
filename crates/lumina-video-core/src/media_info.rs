@@ -535,6 +535,90 @@ pub fn is_adaptive_url(url: &str) -> bool {
     path.ends_with(".m3u8") || path.ends_with(".mpd")
 }
 
+const CREDENTIAL_KEYS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "access_token",
+    "token",
+    "x-emby-token",
+    "x-mediabrowser-token",
+    "jwt",
+    "auth",
+    "password",
+    "signature",
+];
+
+const CREDENTIAL_HEADERS: &[&str] = &["x-emby-token", "x-mediabrowser-token", "authorization"];
+
+const REDACTED: &str = "REDACTED";
+
+fn ends_value(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | ',' | ')' | ';' | ':' | '\\')
+}
+
+fn key_before(head: &str) -> &str {
+    let start = head
+        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .map_or(0, |i| i + 1);
+    head.get(start..).unwrap_or("")
+}
+
+fn redact_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("://") {
+        let (head, tail) = rest.split_at(at + 3);
+        out.push_str(head);
+        let authority_end = tail
+            .find(|c: char| matches!(c, '/' | '?' | '#') || (c != ':' && ends_value(c)))
+            .unwrap_or(tail.len());
+        let authority = tail.get(..authority_end).unwrap_or("");
+        match (authority.find(':'), authority.rfind('@')) {
+            (Some(colon), Some(atsign)) if colon < atsign => {
+                out.push_str(authority.get(..=colon).unwrap_or(""));
+                out.push_str(REDACTED);
+                out.push_str(authority.get(atsign..).unwrap_or(""));
+            }
+            _ => out.push_str(authority),
+        }
+        rest = tail.get(authority_end..).unwrap_or("");
+    }
+    out.push_str(rest);
+    out
+}
+
+pub fn redact_credentials(text: &str) -> String {
+    let text = redact_userinfo(text);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find(['=', ':']) {
+        let (head, tail) = rest.split_at(at);
+        let key = key_before(head).to_ascii_lowercase();
+        let header = tail.starts_with(':') && CREDENTIAL_HEADERS.contains(&key.as_str());
+        let query = tail.starts_with('=') && CREDENTIAL_KEYS.contains(&key.as_str());
+        out.push_str(head);
+        let value = tail.get(1..).unwrap_or("");
+        if header {
+            out.push_str(": ");
+            out.push_str(REDACTED);
+            rest = value
+                .find('\n')
+                .map_or("", |end| value.get(end..).unwrap_or(""));
+        } else if query {
+            out.push('=');
+            out.push_str(REDACTED);
+            rest = value
+                .find(ends_value)
+                .map_or("", |end| value.get(end..).unwrap_or(""));
+        } else {
+            out.push_str(tail.get(..1).unwrap_or(""));
+            rest = value;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn normalize_language(tag: &str) -> Option<String> {
     let tag = tag.trim().to_ascii_lowercase();
     let primary = tag.split(['-', '_']).next().unwrap_or("");
@@ -744,6 +828,62 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].height, Some(1080));
         assert_eq!(v[1].bitrate, 1_000_000);
+    }
+
+    #[test]
+    fn credentials_are_redacted_in_every_form_a_url_or_header_carries_them() {
+        let cases = [
+            (
+                "http://h:8096/Videos/1/stream?static=true&MediaSourceId=1&api_key=SECRET",
+                "http://h:8096/Videos/1/stream?static=true&MediaSourceId=1&api_key=REDACTED",
+            ),
+            ("http://h/a?ApiKey=SECRET#t", "http://h/a?ApiKey=REDACTED#t"),
+            (
+                "http://h/a?X-Emby-Token=SECRET&x=1",
+                "http://h/a?X-Emby-Token=REDACTED&x=1",
+            ),
+            (
+                "open http://h/a?api_key=SECRET: Server returned 404",
+                "open http://h/a?api_key=REDACTED: Server returned 404",
+            ),
+            (
+                "Open(\"Failed http://h/a?api_key=SECRET\")",
+                "Open(\"Failed http://h/a?api_key=REDACTED\")",
+            ),
+            ("X-Emby-Token: SECRET\nnext", "X-Emby-Token: REDACTED\nnext"),
+            (
+                "Authorization: MediaBrowser Token=\"SECRET\"",
+                "Authorization: REDACTED",
+            ),
+            ("moqs://relay/b?jwt=SECRET", "moqs://relay/b?jwt=REDACTED"),
+            (
+                "https://user:SECRET@h/a.mkv",
+                "https://user:REDACTED@h/a.mkv",
+            ),
+            (
+                "http://h/a.mkv?MediaSourceId=abc",
+                "http://h/a.mkv?MediaSourceId=abc",
+            ),
+            ("/videos/token_list.mkv", "/videos/token_list.mkv"),
+            ("wrapped api_key=SECRET", "wrapped api_key=REDACTED"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(redact_credentials(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn every_credential_key_is_redacted_in_a_query() {
+        for key in CREDENTIAL_KEYS {
+            let url = format!("http://h/a?x=1&{}=SECRET", key.to_ascii_uppercase());
+            assert!(!redact_credentials(&url).contains("SECRET"), "{key}");
+        }
+        for header in CREDENTIAL_HEADERS {
+            assert!(
+                !redact_credentials(&format!("{header}: SECRET")).contains("SECRET"),
+                "{header}"
+            );
+        }
     }
 
     #[test]

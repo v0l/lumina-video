@@ -183,6 +183,46 @@ bench_script_still_runs_on_macos() {
     [ "$status" -eq 0 ]
 }
 
+probe_fixtures_are_the_streams_the_board_runs_need() {
+    local encoders
+    encoders=$(ffmpeg -hide_banner -encoders 2>/dev/null) || encoders=
+    command -v ffprobe >/dev/null && printf '%s' "$encoders" | grep -q libx265 || {
+        echo "skip: no ffmpeg with libx265"
+        return 0
+    }
+    local work ok=0
+    work=$(mktemp -d)
+    FIXTURE_SECONDS=1 bash "$root/scripts/probe-fixtures.sh" make "$work" >/dev/null || ok=1
+    stream() {
+        ffprobe -v error -select_streams v:0 \
+            -show_entries stream=codec_name,profile,width,height,pix_fmt,r_frame_rate,color_transfer,color_primaries \
+            -of default=nw=1 "$work/$1"
+    }
+    has() {
+        local file=$1
+        shift
+        local info
+        info=$(stream "$file") || return 1
+        for want in "$@"; do
+            printf '%s\n' "$info" | grep -qx "$want" || { echo "$file lacks $want" >&2; return 1; }
+        done
+    }
+    has hevc10_hdr10_3840x1604.mkv codec_name=hevc "profile=Main 10" width=3840 height=1604 pix_fmt=yuv420p10le \
+        r_frame_rate=24000/1001 color_transfer=smpte2084 color_primaries=bt2020 || ok=1
+    has hevc8_3840x1604.mkv codec_name=hevc profile=Main width=3840 height=1604 pix_fmt=yuv420p r_frame_rate=24000/1001 || ok=1
+    has h264_1920x1080.mkv codec_name=h264 profile=High width=1920 height=1080 r_frame_rate=24000/1001 || ok=1
+    ffprobe -v error -show_frames -select_streams v:0 -read_intervals '%+#1' "$work/hevc10_hdr10_3840x1604.mkv" |
+        grep -q 'Mastering display metadata' || ok=1
+    rm -rf "$work"
+    return $ok
+}
+
+probe_fixtures_refuse_unknown_commands() {
+    local status=0
+    bash "$root/scripts/probe-fixtures.sh" play /tmp >/dev/null 2>&1 || status=$?
+    [ "$status" -eq 2 ]
+}
+
 build_script_always_verifies_the_source_hash() {
     local work status=0 out
     work=$(mktemp -d)
@@ -309,6 +349,8 @@ check licence_script_accepts_the_prefix_as_the_output_directory licence_script_a
 check guard_rejects_an_enabled_version3_in_a_nix_file guard_rejects_an_enabled_version3_in_a_nix_file
 check guard_requires_the_flake_to_turn_version3_off guard_requires_the_flake_to_turn_version3_off
 check every_package_install_list_carries_the_licence_text every_package_install_list_carries_the_licence_text
+check probe_fixtures_are_the_streams_the_board_runs_need probe_fixtures_are_the_streams_the_board_runs_need
+check probe_fixtures_refuse_unknown_commands probe_fixtures_refuse_unknown_commands
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures script checks failed"

@@ -607,7 +607,10 @@ impl MoqDecoder {
 
     /// Creates a new MoQ decoder with explicit configuration.
     pub fn new_with_config(url: &str, mut config: MoqDecoderConfig) -> Result<Self, VideoError> {
-        tracing::info!("MoqDecoder::new_with_config: creating decoder for {}", url);
+        tracing::info!(
+            "MoqDecoder::new_with_config: creating decoder for {}",
+            lumina_video_core::media_info::redact_credentials(url)
+        );
 
         // Parse the MoQ URL
         let moq_url = MoqUrl::parse(url).map_err(|e| {
