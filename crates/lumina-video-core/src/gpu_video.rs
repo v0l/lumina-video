@@ -174,6 +174,8 @@ pub struct VideoRenderer {
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     dummy: wgpu::Texture,
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    sand: std::sync::OnceLock<Result<hwmedia::wgpu_import::sand::SandDetile, String>>,
 }
 
 fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
@@ -443,6 +445,8 @@ impl VideoRenderer {
             params,
             dummy,
             sixteen_bit_planes,
+            #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+            sand: std::sync::OnceLock::new(),
         })
     }
 
@@ -622,7 +626,7 @@ impl VideoRenderer {
         match frame {
             DecodedFrame::Cpu(cpu) => Ok(self.upload_cpu(device, queue, cpu, reuse)),
             #[cfg(target_os = "linux")]
-            DecodedFrame::Linux(surface) => match self.import_dmabuf(device, surface) {
+            DecodedFrame::Linux(surface) => match self.import_linux(device, queue, surface) {
                 Ok(t) => Ok(t),
                 Err(e) => match &surface.cpu_fallback {
                     Some(cpu) => {
@@ -718,6 +722,92 @@ impl VideoRenderer {
         );
         texture.keepalive = Some(surface.owner());
         Ok(texture)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_linux(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &crate::video::LinuxGpuSurface,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        #[cfg(feature = "hwmedia")]
+        if let Some(layout) = surface.sand_layout() {
+            return self.import_sand(device, queue, surface, layout);
+        }
+        let _ = queue;
+        self.import_dmabuf(device, surface)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    fn import_sand(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &crate::video::LinuxGpuSurface,
+        layout: hwmedia::sand::SandLayout,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        use hwmedia::wgpu_import::sand::{SandDetile, WideSamples};
+        let pass = self
+            .sand
+            .get_or_init(|| SandDetile::new(device).map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| GpuVideoError::Import(e.clone()))?;
+        let wide = if self.sixteen_bit_planes {
+            WideSamples::Unorm16
+        } else {
+            WideSamples::Float16
+        };
+        let dma_planes = surface
+            .planes
+            .iter()
+            .map(|p| {
+                Ok(hwmedia::DmaBufPlane {
+                    fd: p.fd,
+                    offset: u32::try_from(p.offset).map_err(|_| {
+                        GpuVideoError::Import(format!("plane offset {} does not fit 32 bits", p.offset))
+                    })?,
+                    stride: p.stride,
+                })
+            })
+            .collect::<Result<Vec<_>, GpuVideoError>>()?;
+        let frame = hwmedia::VideoFrame {
+            width: surface.width,
+            height: surface.height,
+            pts_us: 0,
+            duration_us: None,
+            color: Default::default(),
+            hdr: None,
+            data: hwmedia::FrameData::Native(hwmedia::NativeFrame {
+                kind: hwmedia::NativeKind::DmaBuf,
+                handle: 0,
+                drm_fourcc: hwmedia::sand::drm_fourcc(layout.bit_depth),
+                drm_modifier: surface.modifier,
+                dma_planes,
+                device: None,
+                owner: Some(surface.owner()),
+            }),
+        };
+        let imported = pass
+            .import(device, queue, &frame, wide)
+            .map_err(|e| GpuVideoError::Import(e.message))?;
+        let mut planes = imported.planes.into_iter().map(|p| p.texture);
+        let (Some(luma), Some(chroma)) = (planes.next(), planes.next()) else {
+            return Err(GpuVideoError::Import("the de-tile pass gave fewer than two planes".into()));
+        };
+        let format = if layout.wide() {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        };
+        Ok(self.with_planes(
+            device,
+            [luma, chroma, self.dummy.clone()],
+            surface.width,
+            surface.height,
+            format,
+            true,
+        ))
     }
 
     #[cfg(target_os = "linux")]

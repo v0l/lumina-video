@@ -729,6 +729,9 @@ impl MediaVideoDecoder {
         if self.path.is_software() {
             return Err(video_error(e));
         }
+        if let MediaError::Unsupported(why) = &e {
+            return self.hand_over_to_software(why.clone());
+        }
         self.hardware_errors += 1;
         if self.hardware_errors >= HARDWARE_MAX_CONSECUTIVE_ERRORS {
             return self.hand_over_to_software(e.to_string());

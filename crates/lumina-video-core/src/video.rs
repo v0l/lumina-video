@@ -643,6 +643,16 @@ impl LinuxGpuSurface {
         self.planes.first().map(|p| p.fd).unwrap_or(-1)
     }
 
+    #[cfg(feature = "hwmedia")]
+    pub fn sand_layout(&self) -> Option<hwmedia::sand::SandLayout> {
+        let depth = match self.format {
+            PixelFormat::Nv12 => 8,
+            PixelFormat::P010 => 10,
+            _ => return None,
+        };
+        hwmedia::sand::SandLayout::from_drm(hwmedia::sand::drm_fourcc(depth), self.modifier)
+    }
+
     /// Returns the primary plane's offset (from plane 0).
     pub fn primary_offset(&self) -> u64 {
         self.planes.first().map(|p| p.offset).unwrap_or(0)
