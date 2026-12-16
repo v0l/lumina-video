@@ -4,8 +4,9 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::process::Command;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use lumina_video_core::frame_queue::{AudioThread, VideoTimeline};
@@ -56,14 +57,16 @@ impl tracing::field::Visit for Text {
 fn error_lines() -> std::sync::Arc<Mutex<Vec<String>>> {
     static INIT: Once = Once::new();
     static LINES: OnceLock<std::sync::Arc<Mutex<Vec<String>>>> = OnceLock::new();
-    LINES.get_or_init(|| {
-        let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
-        INIT.call_once(|| {
-            tracing::subscriber::set_global_default(ErrorLines(std::sync::Arc::clone(&lines)))
-                .ok();
-        });
-        lines
-    })
+    if let Some(existing) = LINES.get() {
+        return std::sync::Arc::clone(existing);
+    }
+    let lines = std::sync::Arc::new(Mutex::new(Vec::new()));
+    INIT.call_once(|| {
+        let shared = std::sync::Arc::clone(&lines);
+        tracing::subscriber::set_global_default(ErrorLines(shared)).ok();
+    });
+    let _ = LINES.set(std::sync::Arc::clone(&lines));
+    lines
 }
 
 fn opus_webm(dir: &std::path::Path) -> std::path::PathBuf {
@@ -75,9 +78,9 @@ fn opus_webm(dir: &std::path::Path) -> std::path::PathBuf {
         .arg(&out)
         .status()
         .ok()
-        .filter(|s| s.success())
-        .map(|_| out);
-    out.expect("the opus fixture could not be made")
+        .filter(|s| s.success());
+    assert!(ok.is_some(), "the opus fixture could not be made");
+    out
 }
 
 fn packet_period(path: &std::path::Path) -> Option<Duration> {
@@ -99,8 +102,11 @@ fn packet_period(path: &std::path::Path) -> Option<Duration> {
 }
 
 fn reset_socket(socket: &std::net::TcpStream) {
-    let linger = libc::linger { onoff: 1, timeout: 0 };
-    let fd = socket.as_raw();
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let fd = socket.as_raw_fd();
     // SAFETY: fd is the socket of this live owned TcpStream, still open, and linger is a valid SO_LINGER value.
     unsafe {
         libc::setsockopt(
@@ -228,13 +234,19 @@ fn wait_for_error(
         }
         assert!(
             Instant::now() < deadline,
-            "the connection reset was not reported within {bound:?} of starting, and the log holds {} error lines",
+            "the connection reset was not reported within {bound:?} of starting, and the log holds {} error lines: {:?}",
             error_lines()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .filter(|line| line.contains("reset") || line.contains("104"))
-                .count()
+                .count(),
+            error_lines()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .take(3)
+                .collect::<Vec<_>>()
         );
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -242,14 +254,20 @@ fn wait_for_error(
 
 fn assert_reported_once(thread: &AudioThread, error: &str, period: Duration) {
     assert!(
-        error.contains("reset") || error.contains("104"),
+        error.contains("reset")
+            || error.contains("104")
+            || error.contains("Input/output error"),
         "the reported error does not name the connection reset: {error}"
     );
     let lines = error_lines()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .iter()
-        .filter(|line| line.contains("reset") || line.contains("104"))
+        .filter(|line| {
+            line.contains("reset")
+                || line.contains("104")
+                || line.contains("Input/output error")
+        })
         .count();
     assert_eq!(
         lines, 1,

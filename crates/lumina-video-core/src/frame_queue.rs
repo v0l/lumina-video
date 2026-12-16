@@ -1975,6 +1975,16 @@ mod tests {
         }
 
         #[test]
+        fn the_retry_backoff_grows_with_the_attempts_and_stays_bounded() {
+            let period = sample_period(48_000, 2);
+            assert_eq!(period, Duration::from_nanos(1_000_000_000 / 96_000));
+            assert_eq!(retry_delay(1, period), period);
+            assert_eq!(retry_delay(2, period), period * 2);
+            assert_eq!(retry_delay(3, period), period * 2);
+            assert_eq!(retry_delay(usize::MAX, period), period * 2);
+        }
+
+        #[test]
         fn temporary_emptiness_during_a_seek_keeps_the_worker_polling() {
             let mut state = AudioWorkerState::new();
             state.playing = true;

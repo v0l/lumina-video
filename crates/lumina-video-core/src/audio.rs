@@ -133,6 +133,7 @@ pub type PlayedTap = Arc<dyn Fn(&[f32], u64) + Send + Sync>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum AudioStreamEnd {
+    #[default]
     Playing,
     Ended,
     Errored(String),

@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::fd::AsRawFd;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
@@ -75,6 +78,90 @@ fn masked() -> ProbeOptions {
         },
         ..ProbeOptions::default()
     }
+}
+
+fn serve_reset_half(body: Vec<u8>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut socket) = stream else { continue };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(&body[..body.len() / 2]);
+                let _ = socket.flush();
+                reset_socket(&socket);
+            });
+        }
+    });
+    port
+}
+
+fn reset_socket(socket: &std::net::TcpStream) {
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    let fd = socket.as_raw_fd();
+    // SAFETY: fd is the socket of this live owned TcpStream, still open, and linger is a valid SO_LINGER value.
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &linger as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        );
+    }
+}
+
+#[test]
+fn check_of_an_audio_stream_reset_by_the_server_reports_the_error() {
+    lavapipe();
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("probe-reset");
+    let path = dir.join("audio.webm");
+    let ok = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg("sine=frequency=440:sample_rate=48000:duration=4")
+        .args(["-c:a", "libopus", "-b:a", "64k"])
+        .arg(&path)
+        .status()
+        .ok()
+        .filter(|s| s.success())
+        .map(|_| path);
+    let Some(path) = ok else {
+        common::fixture_failed("the opus fixture could not be made");
+        return;
+    };
+    let body = std::fs::read(&path).unwrap();
+    let port = serve_reset_half(body);
+    let url = format!("http://127.0.0.1:{port}/audio.webm");
+    let report = check(
+        &url,
+        &CheckOptions {
+            probe: masked(),
+            seconds: 10.0,
+            null_audio: true,
+            software: true,
+        },
+    )
+    .expect("check");
+    let j = &report.json;
+    assert!(
+        j["audio"]["error"].is_string(),
+        "the reset was not reported to the app: {j}"
+    );
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
