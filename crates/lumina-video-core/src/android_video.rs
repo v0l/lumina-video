@@ -433,7 +433,10 @@ impl AndroidVideoDecoder {
         .map_err(|e| VideoError::DecoderInit(format!("Failed to start playback: {}", e)))?;
 
         self.started = true;
-        tracing::info!("Started ExoPlayer playback for {}", self.url);
+        tracing::info!(
+            "Started ExoPlayer playback for {}",
+            crate::media_info::redact_credentials(&self.url)
+        );
         Ok(())
     }
 

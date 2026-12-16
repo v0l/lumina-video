@@ -379,7 +379,10 @@ impl VideoPlayer {
             let (sender, promise) = Promise::new();
 
             let handle = std::thread::spawn(move || {
-                tracing::info!("Using MoQ decoder for live stream: {}", url);
+                tracing::info!(
+                    "Using MoQ decoder for live stream: {}",
+                    lumina_video_core::media_info::redact_credentials(&url)
+                );
                 let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> =
                     match MoqDecoder::new(&url) {
                         Ok(decoder) => {

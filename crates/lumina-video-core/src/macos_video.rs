@@ -481,7 +481,10 @@ impl MacOSVideoDecoder {
     /// The AVPlayer will buffer in the background. Frame polling in decode_next()
     /// will return None until frames are available.
     pub fn new(url: &str) -> Result<Self, VideoError> {
-        tracing::info!("MacOSVideoDecoder: Opening {}", url);
+        tracing::info!(
+            "MacOSVideoDecoder: Opening {}",
+            crate::media_info::redact_credentials(url)
+        );
 
         // Check that we're on the main thread
         let mtm = MainThreadMarker::new().ok_or_else(|| {
@@ -506,8 +509,12 @@ impl MacOSVideoDecoder {
         // Create NSURL
         let ns_url: Retained<NSURL> = if url.starts_with("http://") || url.starts_with("https://") {
             let ns_string = NSString::from_str(url);
-            NSURL::URLWithString(&ns_string)
-                .ok_or_else(|| VideoError::DecoderInit(format!("Invalid URL: {}", url)))?
+            NSURL::URLWithString(&ns_string).ok_or_else(|| {
+                VideoError::DecoderInit(format!(
+                    "Invalid URL: {}",
+                    crate::media_info::redact_credentials(url)
+                ))
+            })?
         } else {
             let path = url.strip_prefix("file://").unwrap_or(url);
             let ns_string = NSString::from_str(path);

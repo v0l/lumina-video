@@ -193,7 +193,10 @@ mod placeholder_impl {
         }
 
         pub fn test_pattern(url: &str, hw_config: HwAccelConfig) -> Self {
-            tracing::warn!("FfmpegDecoder: test pattern for {url}");
+            tracing::warn!(
+                "FfmpegDecoder: test pattern for {}",
+                crate::media_info::redact_credentials(url)
+            );
             let metadata = VideoMetadata {
                 width: 1920,
                 height: 1080,

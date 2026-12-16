@@ -10,6 +10,8 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use url::Url;
 
+use crate::media_info::redact_credentials;
+
 static CRYPTO_PROVIDER: std::sync::Once = std::sync::Once::new();
 
 pub fn ensure_crypto_provider() {
@@ -372,10 +374,19 @@ fn hls_fetch(
         .block_on(async {
             tokio::time::timeout(deadline, http_get(url, max_body_bytes, range)).await
         })
-        .map_err(|_| format!("{url}: fetch failed, request timed out"))?
-        .map_err(|e| format!("{url}: fetch failed, {e}"))?;
+        .map_err(|_| {
+            format!(
+                "{}: fetch failed, request timed out",
+                redact_credentials(url)
+            )
+        })?
+        .map_err(|e| redact_credentials(&format!("{url}: fetch failed, {e}")))?;
     if !(200..300).contains(&fetched.status) {
-        return Err(format!("{url}: HTTP status {}", fetched.status));
+        return Err(format!(
+            "{}: HTTP status {}",
+            redact_credentials(url),
+            fetched.status
+        ));
     }
     Ok(fetched)
 }
@@ -439,9 +450,12 @@ pub fn download_hls_vod_within(
             Some((offset, len)) if resp.status == 200 => {
                 let start = offset as usize;
                 let end = start.saturating_add(len as usize);
-                resp.bytes
-                    .get(start..end)
-                    .ok_or_else(|| format!("{}: range outside the response", part.uri))?
+                resp.bytes.get(start..end).ok_or_else(|| {
+                    format!(
+                        "{}: range outside the response",
+                        redact_credentials(&part.uri)
+                    )
+                })?
             }
             _ => &resp.bytes,
         };

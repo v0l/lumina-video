@@ -759,7 +759,7 @@ fn ten_bit_hevc_is_delivered_without_scaling_to_rgba() {
             "lavfi",
             "-i",
         ])
-        .arg("gradients=s=128x64:r=10:d=1:c0=black:c1=white:x0=0:y0=0:x1=128:y1=0:nb_colors=2")
+        .arg("nullsrc=s=128x64:r=10:d=1,format=yuv420p10le,geq=lum='X*7+1':cb=512:cr=512")
         .args(["-c:v", "libx265", "-pix_fmt", "yuv420p10le"])
         .args(["-x265-params", "log-level=none:lossless=1"])
         .args(["-color_primaries", "bt2020", "-color_trc", "smpte2084"])

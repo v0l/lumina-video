@@ -11,6 +11,7 @@ use crate::capabilities::{
 use crate::colour::{DisplayCaps, DisplayKind};
 use crate::display_probe::{connected_displays, display_caps, ConnectedDisplay, SurfaceHdr};
 use crate::media_backend::{default_providers, StreamKind};
+use crate::media_info::redact_credentials;
 use crate::playback_plan::{
     plan as negotiate, AudioSource, DecoderCaps, DisplayModes, PlaybackInputs,
     PlaybackPlan, SinkRange, VideoSource,
@@ -422,7 +423,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let demuxer = providers
         .demuxer
         .open(&url_of(source))
-        .map_err(|e| format!("open {source}: {e:?}"))?;
+        .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
     let info = demuxer.info().clone();
     let video_stream = info.best(StreamKind::Video);
     let colour = video_stream.and_then(crate::ffmpeg_media::stream_colour);
@@ -551,7 +552,7 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
     let result = negotiate(&probed.inputs, &[]);
     Ok(Report {
         json: json!({
-            "source": source,
+            "source": redact_credentials(source),
             "gpu": probed.inputs.gpu.name,
             "dmabuf_import": match &probed.inputs.gpu.dmabuf_import {
                 Ok(()) => json!({ "ok": true }),
@@ -741,7 +742,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let shown = meter.reading(decoded);
     Ok(Report {
         json: json!({
-            "source": source,
+            "source": redact_credentials(source),
             "plan": plan_json(&planned),
             "opened_ms": opened_ms,
             "hardware_disabled": hardware_disabled,
