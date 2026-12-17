@@ -556,6 +556,10 @@ impl VideoPlayer {
         self.core.audio_handle()
     }
 
+    pub fn audio_tap(&self, capacity_frames: usize) -> lumina_video_core::audio_tap::AudioTap {
+        self.core.audio_tap(capacity_frames)
+    }
+
     /// Returns the current volume (0-100).
     pub fn volume(&self) -> u32 {
         self.core.audio_handle().volume()

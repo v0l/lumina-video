@@ -36,6 +36,7 @@ pub struct ProbeOptions {
     pub refresh_for: Option<RefreshPolicy>,
     pub sink_max_channels: Option<u32>,
     pub start_secs: f64,
+    pub variant_height: Option<u32>,
 }
 
 pub struct Report {
@@ -238,6 +239,16 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "device-audio")]
+fn audio_host_name() -> String {
+    crate::audio_output::system_host().id().name().to_string()
+}
+
+#[cfg(not(feature = "device-audio"))]
+fn audio_host_name() -> String {
+    "none".to_string()
+}
+
 #[cfg(not(feature = "device-audio"))]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
     unread.push("audio sinks: built without device audio".into());
@@ -340,7 +351,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
                 "software": software_json(),
             },
             "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
-            "audio": { "sinks": sinks, "eld": elds },
+            "audio": { "host": audio_host_name(), "sinks": sinks, "eld": elds },
             "unread": unread,
         }),
     }
@@ -420,12 +431,13 @@ fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
 pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, String> {
     let mut notes = Vec::new();
     let providers = default_providers().ok_or("this build has no media backend")?;
+    let opened = crate::hls_open::resolve(&url_of(source), options.variant_height);
     let demuxer = providers
         .demuxer
-        .open(&url_of(source))
+        .open(opened.as_ref().map_or(&url_of(source), |r| &r.url))
         .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
     let info = demuxer.info().clone();
-    let video_stream = info.best(StreamKind::Video);
+    let video_stream = crate::media_decoder::opening_video_stream(&info);
     let colour = video_stream.and_then(crate::ffmpeg_media::stream_colour);
     let video = video_stream.map(|s| VideoSource {
         codec: s.codec.clone(),
@@ -570,6 +582,103 @@ pub struct CheckOptions {
     pub seconds: f64,
     pub null_audio: bool,
     pub software: bool,
+    pub pause_for: Option<f64>,
+    pub prepared: bool,
+}
+
+enum PausePhase {
+    Playing,
+    Paused(Instant),
+    Resumed(Instant),
+    Done,
+}
+
+struct PauseWalk {
+    pause_for: Option<Duration>,
+    phase: PausePhase,
+    started_at: Option<Instant>,
+    last_pts: Option<Duration>,
+    first_after_resume: bool,
+    gap_after_resume: Option<Duration>,
+    backwards: u32,
+    frames_after_resume: u64,
+}
+
+const PAUSE_AFTER: Duration = Duration::from_secs(1);
+
+impl PauseWalk {
+    fn new(pause_for: Option<f64>) -> Self {
+        Self {
+            pause_for: pause_for.map(Duration::from_secs_f64),
+            phase: PausePhase::Playing,
+            started_at: None,
+            last_pts: None,
+            first_after_resume: false,
+            gap_after_resume: None,
+            backwards: 0,
+            frames_after_resume: 0,
+        }
+    }
+
+    fn total(&self) -> Duration {
+        self.pause_for.unwrap_or(Duration::ZERO)
+    }
+
+    fn holding(&self) -> bool {
+        matches!(self.phase, PausePhase::Paused(_))
+    }
+
+    fn step(&mut self, player: &mut crate::player::CorePlayer, played: Duration) {
+        let Some(pause_for) = self.pause_for else {
+            return;
+        };
+        match self.phase {
+            PausePhase::Playing if played >= PAUSE_AFTER => {
+                player.pause();
+                self.phase = PausePhase::Paused(Instant::now());
+            }
+            PausePhase::Paused(at) if at.elapsed() >= pause_for => {
+                player.play_with_muted(false);
+                let now = Instant::now();
+                self.started_at = Some(now);
+                self.first_after_resume = true;
+                self.phase = PausePhase::Resumed(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(&mut self, pts: Duration) {
+        if self.pause_for.is_none() {
+            return;
+        }
+        if self.last_pts.is_some_and(|last| pts < last) {
+            self.backwards += 1;
+        }
+        self.last_pts = Some(pts);
+        if let (PausePhase::Resumed(at), true) = (&self.phase, self.first_after_resume) {
+            self.gap_after_resume = Some(at.elapsed());
+            self.first_after_resume = false;
+            self.phase = PausePhase::Done;
+        }
+        if matches!(self.phase, PausePhase::Done) {
+            self.frames_after_resume += 1;
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self.pause_for {
+            None => Value::Null,
+            Some(d) => json!({
+                "pause_for_s": d.as_secs_f64(),
+                "resumed": self.started_at.is_some(),
+                "gap_after_resume_ms": self.gap_after_resume.map(|g| g.as_secs_f64() * 1000.0),
+                "monotonic": self.backwards == 0,
+                "backwards_steps": self.backwards,
+                "frames_after_resume": self.frames_after_resume,
+            }),
+        }
+    }
 }
 
 fn display_kind_label(k: DisplayKind) -> String {
@@ -578,16 +687,105 @@ fn display_kind_label(k: DisplayKind) -> String {
 
 pub struct FirstSound {
     pub time_to_first_sound_ms: f64,
+    pub open_ms: f64,
+    pub first_block_ms: f64,
     pub bytes_read_before_first_sound: Option<u64>,
 }
 
-pub fn first_sound(source: &str) -> Result<Option<FirstSound>, String> {
+#[cfg(feature = "device-audio")]
+const PREPARED_SETTLE_CALLBACKS: u64 = 8;
+
+#[cfg(feature = "device-audio")]
+pub fn prepared_open(
+    source: &str,
+    null_audio: bool,
+    variant_height: Option<u32>,
+) -> Result<Value, String> {
+    use crate::frame_queue::{AudioThread, VideoTimeline};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    crate::audio_output::set_null_output(null_audio);
+    let began = Instant::now();
+    let thread = AudioThread::prepare(
+        &url_of(source),
+        VideoTimeline::default(),
+        None,
+        crate::audio_passthrough::AudioOutputCaps::default(),
+        crate::audio_buffer::AudioBufferPolicy::from_environment(),
+        variant_height,
+    )
+    .ok_or("prepare: the audio thread did not start")?;
+    let first_callback: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let callbacks_before_start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let started = Arc::new(AtomicBool::new(false));
+    {
+        let (first, before, started) = (
+            Arc::clone(&first_callback),
+            Arc::clone(&callbacks_before_start),
+            Arc::clone(&started),
+        );
+        thread
+            .handle()
+            .set_played_tap(Some(Arc::new(move |_buffer: &[f32], _| {
+                if !started.load(Ordering::Acquire) {
+                    before.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    first
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert_with(Instant::now);
+                }
+            })));
+    }
+    thread.wait_prepared(Duration::from_secs(60))?;
+    let prepare_ms = began.elapsed().as_secs_f64() * 1000.0;
+    let output = thread.handle().output_report().map(|o| o.device);
+    let settle_until = Instant::now() + Duration::from_secs(2);
+    while callbacks_before_start.load(Ordering::Relaxed) < PREPARED_SETTLE_CALLBACKS
+        && Instant::now() < settle_until
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let start_at = Instant::now();
+    started.store(true, Ordering::Release);
+    thread.start();
+    let start_call_ms = start_at.elapsed().as_secs_f64() * 1000.0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let heard = loop {
+        if let Some(at) = *first_callback.lock().unwrap_or_else(|p| p.into_inner()) {
+            break Some(at);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    };
+    Ok(json!({
+        "prepare_ms": prepare_ms,
+        "start_call_ms": start_call_ms,
+        "start_to_first_device_callback_ms": heard.map(|at| at.duration_since(start_at).as_secs_f64() * 1000.0),
+        "device_callbacks_while_prepared": callbacks_before_start.load(Ordering::Relaxed),
+        "output": output,
+    }))
+}
+
+#[cfg(not(feature = "device-audio"))]
+pub fn prepared_open(
+    _source: &str,
+    _null_audio: bool,
+    _variant_height: Option<u32>,
+) -> Result<Value, String> {
+    Err("prepared open needs the device-audio feature".into())
+}
+
+pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<FirstSound>, String> {
     let Some(providers) = crate::media_backend::default_providers() else {
         return Ok(None);
     };
     let started = Instant::now();
+    let url = crate::hls_open::resolve(&url_of(source), variant_height)
+        .map_or_else(|| url_of(source), |r| r.url);
     let mut audio = match crate::media_decoder::MediaAudioDecoder::open(
-        &url_of(source),
+        &url,
         Arc::new(providers),
         crate::media_backend::AudioOutput {
             sample_rate: 48_000,
@@ -599,9 +797,13 @@ pub fn first_sound(source: &str) -> Result<Option<FirstSound>, String> {
         Err(crate::media_backend::MediaError::Open(e)) => return Err(e),
         Err(_) => return Ok(None),
     };
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let block_started = Instant::now();
     match audio.decode_next() {
         Ok(Some(_)) => Ok(Some(FirstSound {
             time_to_first_sound_ms: started.elapsed().as_secs_f64() * 1000.0,
+            open_ms,
+            first_block_ms: block_started.elapsed().as_secs_f64() * 1000.0,
             bytes_read_before_first_sound: audio.bytes_read(),
         })),
         Ok(None) => Ok(None),
@@ -643,8 +845,15 @@ fn play_audio_only(source: &str, seconds: f64) -> Value {
     })
 }
 
+const TAP_WINDOW_FRAMES: usize = 2048;
+const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
+
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
-    let first = first_sound(source).unwrap_or(None);
+    let first = first_sound(source, options.probe.variant_height).unwrap_or(None);
+    let prepared = options
+        .prepared
+        .then(|| prepared_open(source, options.null_audio, options.probe.variant_height))
+        .transpose()?;
     use crate::gpu_video::{ColorParams, VideoRenderer};
     use crate::present_meter::VideoPresentMeter;
     let probed = probe_source(source, &options.probe)?;
@@ -659,6 +868,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
                 "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
                 "audio": audio,
+                "open_ms": first.as_ref().map(|f| f.open_ms),
+                "first_block_ms": first.as_ref().map(|f| f.first_block_ms),
+                "prepared": prepared,
                 "notes": probed.notes,
             }),
         });
@@ -676,9 +888,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     if hardware_disabled {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     }
+    #[cfg(feature = "device-audio")]
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    player.set_variant_height(options.probe.variant_height);
     player.init_decoder();
     let init_deadline = Instant::now() + Duration::from_secs(60);
     while !player.check_init_complete() {
@@ -691,6 +905,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         return Err(format!("open: {e:?}"));
     }
     let path = player.decode_path();
+    let hls = player.hls_open();
     let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
     let renderer =
         VideoRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).map_err(|e| e.to_string())?;
@@ -750,7 +965,20 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut render_ms: Vec<f64> = Vec::new();
     let mut copied_frames = 0u64;
     let mut last_pts = Duration::ZERO;
-    while play_start.elapsed() < limit && !player.is_eos() {
+    let mut tap = player.audio_tap(TAP_CAPACITY_FRAMES);
+    let mut tap_window = Vec::new();
+    let mut tap_info = crate::audio_tap::TapInfo::default();
+    let mut pause_state = PauseWalk::new(options.pause_for);
+    while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
+        pause_state.step(&mut player, play_start.elapsed());
+        if pause_state.holding() {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+        let latest = tap.read_latest(TAP_WINDOW_FRAMES, &mut tap_window);
+        if latest.sample_rate != 0 {
+            tap_info = latest;
+        }
         if Instant::now() > deadline {
             failure = Some("deadline passed before the clip ended".into());
             break;
@@ -766,6 +994,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         if first_frame_ms.is_none() {
             first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
+        pause_state.frame(frame.pts);
         last_pts = frame.pts;
         let import_started = Instant::now();
         match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
@@ -850,11 +1079,26 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
             "opened_ms": opened_ms,
+            "open_phases_ms": {
+                "open_master": hls.as_ref().map(|h| h.master_fetch_ms),
+                "open_decoder_after_master": hls.as_ref().map(|h| opened_ms - h.master_fetch_ms),
+                "opened": opened_ms,
+                "first_frame": first_frame_ms,
+                "first_frame_after_open": first_frame_ms.map(|f| f - opened_ms),
+                "first_sound": first.as_ref().map(|f| f.time_to_first_sound_ms),
+            },
+            "hls_variants_in_master": hls.as_ref().map(|h| h.variants_in_master),
+            "hls_variants_opened": hls.as_ref().map(|h| h.variants_kept),
+            "variant_height_requested": options.probe.variant_height,
             "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
             "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
+            "open_ms": first.as_ref().map(|f| f.open_ms),
+            "first_block_ms": first.as_ref().map(|f| f.first_block_ms),
+            "prepared": prepared,
             "hardware_disabled": hardware_disabled,
             "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
+            "pause": pause_state.json(),
             "first_frame_ms": first_frame_ms,
             "last_pts_s": last_pts.as_secs_f64(),
             "stage_timings_ms": {
@@ -905,6 +1149,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "codec": status.codec,
                 "source_rate": status.source_rate,
                 "source_channels": status.source_channels,
+                "tap": {
+                    "sample_rate": tap_info.sample_rate,
+                    "channels": tap_info.channels,
+                    "dropped": tap_info.dropped,
+                },
             },
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "frames_imported_zero_copy": zero_copy_frames,
@@ -919,6 +1168,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     })
 }
 
+#[cfg(feature = "device-audio")]
 pub fn measure_audio(
     seconds_per_size: u64,
     history_file: Option<&std::path::Path>,
@@ -948,6 +1198,14 @@ pub fn measure_audio(
             "saved": history_file.is_some(),
         }),
     })
+}
+
+#[cfg(not(feature = "device-audio"))]
+pub fn measure_audio(
+    _seconds_per_size: u64,
+    _history_file: Option<&std::path::Path>,
+) -> Result<Report, String> {
+    Err("measure-audio needs the device-audio feature".into())
 }
 
 fn percentiles(samples: &[f64]) -> Value {

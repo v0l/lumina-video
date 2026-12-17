@@ -806,6 +806,7 @@ pub struct AudioThread {
     stop_flag: Arc<AtomicBool>,
     /// Audio handle for volume/mute control (shared with UI)
     audio_handle: crate::audio::AudioHandle,
+    prepared: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -886,6 +887,72 @@ impl AudioThread {
         passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     ) -> Option<Self> {
+        Self::spawn(url, video, media, caps, passthrough, buffer_policy, None)
+    }
+
+    pub fn prepare(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+        variant_height: Option<u32>,
+    ) -> Option<Self> {
+        Self::spawn(
+            url,
+            video,
+            media,
+            caps,
+            None,
+            buffer_policy,
+            Some((Arc::new(AtomicBool::new(false)), variant_height)),
+        )
+    }
+
+    pub fn is_prepared(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|ready| ready.load(Ordering::Acquire))
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn wait_prepared(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.is_prepared() {
+                return Ok(());
+            }
+            if self.is_finished() {
+                return Err(self
+                    .audio_handle
+                    .status()
+                    .error
+                    .unwrap_or_else(|| "the audio thread ended before it was prepared".into()));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("not prepared within {timeout:?}"));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn start(&self) {
+        self.audio_handle.start_playback_epoch();
+        self.play();
+    }
+
+    fn spawn(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+        prepared: Option<(Arc<AtomicBool>, Option<u32>)>,
+    ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_handle = crate::audio::AudioHandle::new();
@@ -898,8 +965,18 @@ impl AudioThread {
         let stop = Arc::clone(&stop_flag);
         let handle_clone = audio_handle.clone();
         let url_owned = url.to_string();
+        let (prepared, variant_height) = match prepared {
+            Some((ready, height)) => (Some(ready), Some(height)),
+            None => (None, None),
+        };
+        let thread_prepared = prepared.clone();
 
         let handle = thread::spawn(move || {
+            let url_owned = match variant_height {
+                Some(height) => crate::hls_open::resolve(&url_owned, height)
+                    .map_or(url_owned, |resolved| resolved.url),
+                None => url_owned,
+            };
             let resume = match passthrough {
                 Some(output) => match run_passthrough(
                     &url_owned,
@@ -933,6 +1010,7 @@ impl AudioThread {
                 PcmOutput {
                     caps,
                     buffer_policy,
+                    prepared: thread_prepared,
                 },
                 resume,
             );
@@ -943,6 +1021,7 @@ impl AudioThread {
             command_tx,
             stop_flag,
             audio_handle,
+            prepared,
         })
     }
 
@@ -1398,6 +1477,45 @@ fn run_passthrough(
 struct PcmOutput {
     caps: crate::audio_passthrough::AudioOutputCaps,
     buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+    prepared: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn decode_prefill(
+    decoder: &mut AudioDecoder,
+    feed: &mut crate::ring_feed::RingFeed,
+    handle: &crate::audio::AudioHandle,
+    stop_flag: &AtomicBool,
+    prefill: usize,
+) {
+    let mut empty = 0;
+    while !stop_flag.load(Ordering::Acquire)
+        && feed.fill_level() + feed.pending_samples() < prefill
+    {
+        match decoder.decode_next() {
+            Ok(Some(samples)) => {
+                feed.write(&samples);
+                handle.feed_meter(&samples.data, samples.channels);
+            }
+            Ok(None) => {
+                empty += 1;
+                if decoder.is_eof() || empty >= MAX_EMPTY_DECODES_NORMAL {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Audio prefill decode error: {e}");
+                break;
+            }
+        }
+    }
 }
 
 #[cfg(all(
@@ -1420,6 +1538,7 @@ fn audio_thread_main(
     let PcmOutput {
         caps,
         buffer_policy,
+        prepared,
     } = output;
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
@@ -1476,6 +1595,9 @@ fn audio_thread_main(
         s.bitrate = m.bit_rate;
     });
     let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
+    let prefill = ring_config
+        .prefill_samples
+        .min(ring_config.capacity_samples / 2);
     let channels = if null_output { 2 } else { channels };
     let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) = if null_output {
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
@@ -1543,6 +1665,11 @@ fn audio_thread_main(
             );
             state.apply(result);
         }
+    }
+
+    if let Some(ready) = &prepared {
+        decode_prefill(&mut decoder, &mut feed, &handle, &stop_flag, prefill);
+        ready.store(true, Ordering::Release);
     }
 
     loop {

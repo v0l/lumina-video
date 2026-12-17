@@ -276,6 +276,18 @@ pub fn variant_map(info: &ContainerInfo) -> VariantMap {
     }
 }
 
+pub fn opening_video_stream(info: &ContainerInfo) -> Option<&StreamInfo> {
+    let map = variant_map(info);
+    match AbrController::new(&map.variants) {
+        Some(abr) => map
+            .program_of
+            .get(abr.current())
+            .and_then(|&p| program_video_stream(info, p))
+            .and_then(|i| info.streams.get(i)),
+        None => info.best(StreamKind::Video),
+    }
+}
+
 fn program_video_stream(info: &ContainerInfo, program: usize) -> Option<usize> {
     info.programs
         .get(program)?
@@ -370,17 +382,7 @@ impl MediaVideoDecoder {
                 active,
             }
         });
-        let video = match &adaptive {
-            Some(a) => a
-                .map
-                .program_of
-                .get(a.active)
-                .and_then(|&p| program_video_stream(&info, p))
-                .and_then(|i| info.streams.get(i))
-                .cloned(),
-            None => info.best(StreamKind::Video).cloned(),
-        }
-        .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
+        let video = opening_video_stream(&info).cloned().ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
@@ -568,6 +570,9 @@ impl MediaVideoDecoder {
         );
         self.metadata.width = self.video.width;
         self.metadata.height = self.video.height;
+        if let Some(fps) = self.video.frame_rate {
+            self.metadata.frame_rate = fps;
+        }
         self.eof_sent = false;
         self.discard_until = self.last_pts;
         let applied = self
@@ -1020,6 +1025,9 @@ pub struct MediaAudioDecoder {
     seeking: bool,
     empty_after_seek: u32,
     read_error: Option<String>,
+    url: String,
+    last_pts: Option<Duration>,
+    reopened_at: Option<Duration>,
 }
 
 const MAX_EMPTY_AFTER_SEEK: u32 = 100;
@@ -1062,6 +1070,9 @@ impl MediaAudioDecoder {
         demuxer.set_active_streams(&[stream.index])?;
         Ok(Self {
             providers,
+            url: url.to_string(),
+            last_pts: None,
+            reopened_at: None,
             demuxer,
             decoder,
             stream,
@@ -1149,6 +1160,7 @@ impl MediaAudioDecoder {
                     if self.relative {
                         samples.pts = samples.pts.saturating_sub(self.origin);
                     }
+                    self.last_pts = Some(samples.pts);
                     return Ok(Some(samples));
                 }
                 Receive::Finished => {
@@ -1180,8 +1192,10 @@ impl MediaAudioDecoder {
                             self.eof_sent = true;
                         }
                         Err(e) => {
-                            self.read_error = Some(e.to_string());
-                            return Err(e);
+                            if let Err(e) = self.reopen_after(e) {
+                                self.read_error = Some(e.to_string());
+                                return Err(e);
+                            }
                         }
                     }
                 }
@@ -1191,6 +1205,21 @@ impl MediaAudioDecoder {
 
     pub fn is_eof(&self) -> bool {
         self.eof
+    }
+
+    fn reopen_after(&mut self, error: MediaError) -> Result<(), MediaError> {
+        let at = self.last_pts.unwrap_or(Duration::ZERO);
+        if !matches!(error, MediaError::Decode(_)) || self.reopened_at == Some(at) {
+            return Err(error);
+        }
+        self.reopened_at = Some(at);
+        let mut fresh = self.providers.demuxer.open(&self.url)?;
+        fresh.set_active_streams(&[self.stream.index])?;
+        fresh.seek(at.saturating_add(self.origin))?;
+        self.demuxer = fresh;
+        self.decoder.flush();
+        self.eof_sent = false;
+        Ok(())
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<(), MediaError> {

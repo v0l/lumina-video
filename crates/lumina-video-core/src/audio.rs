@@ -126,6 +126,8 @@ struct AudioHandleInner {
     output_name: std::sync::Mutex<Option<String>>,
     status: std::sync::Mutex<AudioStatus>,
     played_tap: std::sync::Mutex<Option<PlayedTap>>,
+    sample_tap: std::sync::Mutex<Option<Arc<crate::audio_tap::TapShared>>>,
+    sample_tap_generation: AtomicU64,
     flushes_applied: AtomicU64,
 }
 
@@ -213,6 +215,8 @@ impl AudioHandle {
                 output_name: std::sync::Mutex::new(None),
                 status: std::sync::Mutex::new(AudioStatus::default()),
                 played_tap: std::sync::Mutex::new(None),
+                sample_tap: std::sync::Mutex::new(None),
+                sample_tap_generation: AtomicU64::new(0),
                 flushes_applied: AtomicU64::new(0),
             }),
         }
@@ -338,6 +342,37 @@ impl AudioHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub fn audio_tap(&self, capacity_frames: usize) -> crate::audio_tap::AudioTap {
+        let shared = Arc::new(crate::audio_tap::TapShared::new(capacity_frames));
+        *self
+            .inner
+            .sample_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(shared.clone());
+        self.inner
+            .sample_tap_generation
+            .fetch_add(1, Ordering::Release);
+        crate::audio_tap::AudioTap::new(shared)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
+    pub(crate) fn tap_generation(&self) -> u64 {
+        self.inner.sample_tap_generation.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
+    pub(crate) fn attached_tap(&self) -> Option<Arc<crate::audio_tap::TapShared>> {
+        self.inner
+            .sample_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate.load(Ordering::Relaxed)
     }
 
     pub fn note_flush_applied(&self) {

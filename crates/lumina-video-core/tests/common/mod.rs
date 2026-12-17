@@ -4,8 +4,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub fn build_hls(dir: &Path) -> bool {
@@ -62,6 +62,22 @@ pub fn serve_logged(
         stop,
         Arc::new(AtomicUsize::new(0)),
         Some(Arc::clone(&log)),
+        false,
+    );
+    (port, log)
+}
+
+pub fn serve_logged_cutting_first_segment(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = serve_inner(
+        root,
+        stop,
+        Arc::new(AtomicUsize::new(0)),
+        Some(Arc::clone(&log)),
+        true,
     );
     (port, log)
 }
@@ -71,7 +87,7 @@ pub fn serve_with_rate(
     stop: Arc<AtomicBool>,
     bytes_per_second: Arc<AtomicUsize>,
 ) -> u16 {
-    serve_inner(root, stop, bytes_per_second, None)
+    serve_inner(root, stop, bytes_per_second, None, false)
 }
 
 pub fn serve_ranged(
@@ -80,6 +96,17 @@ pub fn serve_ranged(
     starts: Arc<std::sync::Mutex<Vec<usize>>>,
     sent: Arc<AtomicUsize>,
 ) -> u16 {
+    serve_ranged_dropping(path, stop, starts, sent, None)
+}
+
+pub fn serve_ranged_dropping(
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    starts: Arc<std::sync::Mutex<Vec<usize>>>,
+    sent: Arc<AtomicUsize>,
+    drop_first_after_bytes: Option<usize>,
+) -> u16 {
+    let first_taken = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -93,6 +120,7 @@ pub fn serve_ranged(
             let body = Arc::clone(&body);
             let starts = Arc::clone(&starts);
             let sent = Arc::clone(&sent);
+            let first_taken = Arc::clone(&first_taken);
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 4096];
@@ -123,10 +151,18 @@ pub fn serve_ranged(
                 if stream.write_all(head.as_bytes()).is_err() {
                     return;
                 }
+                let cut_at = drop_first_after_bytes
+                    .filter(|_| !first_taken.swap(true, Ordering::Relaxed))
+                    .map(|limit| start + limit);
+                let mut at = start;
                 for part in body.get(start..).unwrap_or(&[]).chunks(16 * 1024) {
+                    if cut_at.is_some_and(|cut| at >= cut) {
+                        return;
+                    }
                     if stream.write_all(part).is_err() {
                         break;
                     }
+                    at += part.len();
                     sent.fetch_add(part.len(), Ordering::Relaxed);
                 }
             });
@@ -140,7 +176,9 @@ fn serve_inner(
     stop: Arc<AtomicBool>,
     bytes_per_second: Arc<AtomicUsize>,
     log: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    cut_first_segment: bool,
 ) -> u16 {
+    let cut_done = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -153,6 +191,7 @@ fn serve_inner(
             let root = root.clone();
             let rate = Arc::clone(&bytes_per_second);
             let log = log.clone();
+            let cut_done = Arc::clone(&cut_done);
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 2048];
@@ -185,6 +224,13 @@ fn serve_inner(
                         );
                         let _ = stream.write_all(head.as_bytes());
                         let limit = rate.load(Ordering::Relaxed);
+                        if cut_first_segment
+                            && path.ends_with(".ts")
+                            && !cut_done.swap(true, Ordering::Relaxed)
+                        {
+                            let _ = stream.write_all(&body[..body.len() / 2]);
+                            return;
+                        }
                         if limit == 0 || path.ends_with(".m3u8") {
                             let _ = stream.write_all(&body);
                         } else {
@@ -207,6 +253,203 @@ fn serve_inner(
         }
     });
     port
+}
+
+pub struct IdleServerStats {
+    pub connections: std::sync::atomic::AtomicUsize,
+    pub bytes_sent: std::sync::atomic::AtomicUsize,
+    pub idle_closes: std::sync::atomic::AtomicUsize,
+}
+
+pub struct IdleServer {
+    pub port: u16,
+    pub stats: Arc<IdleServerStats>,
+    stop: Arc<AtomicBool>,
+}
+
+impl IdleServer {
+    pub fn url(&self, name: &str) -> String {
+        format!("http://127.0.0.1:{}/{name}", self.port)
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn serve_idle(
+    root: PathBuf,
+    idle: Duration,
+    expire_after: Option<Duration>,
+) -> (IdleServer, Arc<AtomicBool>) {
+    serve_idle_dropping(root, idle, expire_after, None)
+}
+
+pub fn serve_idle_dropping(
+    root: PathBuf,
+    idle: Duration,
+    expire_after: Option<Duration>,
+    drop_after_bytes: Option<usize>,
+) -> (IdleServer, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle server");
+    let port = listener.local_addr().expect("idle server port").port();
+    listener.set_nonblocking(true).expect("idle server nonblocking");
+    let stats = Arc::new(IdleServerStats {
+        connections: std::sync::atomic::AtomicUsize::new(0),
+        bytes_sent: std::sync::atomic::AtomicUsize::new(0),
+        idle_closes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    let s = Arc::clone(&stats);
+    let st = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let root = root.clone();
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .trim_start_matches('/')
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                s.connections.fetch_add(1, Ordering::Relaxed);
+                let drop_limit = drop_after_bytes.filter(|_| s.connections.load(Ordering::Relaxed) == 1);
+                if let Some(at) = expire_after {
+                    if started.elapsed() >= at {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                }
+                let Ok(body) = std::fs::read(root.join(&path)) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                stream.set_nonblocking(true).ok();
+                let mut sent_here = 0usize;
+                for chunk in body.chunks(16 * 1024) {
+                    if drop_limit.is_some_and(|limit| sent_here >= limit) {
+                        return;
+                    }
+                    let mut at = 0usize;
+                    let mut progressed = std::time::Instant::now();
+                    while at < chunk.len() {
+                        match stream.write(&chunk[at..]) {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                at += n;
+                                progressed = std::time::Instant::now();
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if progressed.elapsed() >= idle {
+                                    s.idle_closes.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    s.bytes_sent.fetch_add(chunk.len(), Ordering::Relaxed);
+                    sent_here += chunk.len();
+                }
+                stream.set_nonblocking(false).ok();
+                let mut last = std::time::Instant::now();
+                stream.set_read_timeout(Some(Duration::from_millis(10))).ok();
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if last.elapsed() >= idle {
+                                s.idle_closes.fetch_add(1, Ordering::Relaxed);
+                                let _ = stream.set_read_timeout(None);
+                                let _ = stream.write_all(b"");
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(_) => last = std::time::Instant::now(),
+                        Err(_) => {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (
+        IdleServer {
+            port,
+            stats,
+            stop: Arc::clone(&stop),
+        },
+        stop,
+    )
+}
+
+pub fn build_hls_rates(dir: &Path, seconds: u32) -> bool {
+    let video_source = format!("testsrc=s=640x360:r=30:d={seconds}");
+    let audio_source = format!("sine=frequency=440:sample_rate=48000:duration={seconds}");
+    Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", &video_source])
+        .args(["-f", "lavfi", "-i", &audio_source])
+        .args([
+            "-filter_complex",
+            "[0:v]split=3[a][b][c];[b]scale=320:180,fps=15[s];[c]scale=160:90,fps=10[t]",
+        ])
+        .args(["-map", "[a]", "-map", "[s]", "-map", "[t]", "-map", "1:a"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "30",
+            "-sc_threshold",
+            "0",
+            "-c:a",
+            "aac",
+        ])
+        .args(["-f", "hls", "-hls_time", "2", "-hls_playlist_type", "vod"])
+        .args(["-master_pl_name", "master.m3u8"])
+        .args([
+            "-var_stream_map",
+            "v:0,agroup:aud v:1,agroup:aud v:2,agroup:aud a:0,agroup:aud,default:yes,name:en",
+        ])
+        .arg("-hls_segment_filename")
+        .arg(dir.join("s_%v_%d.ts"))
+        .arg(dir.join("v_%v.m3u8"))
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
 }
 
 pub fn ffmpeg_available() -> bool {
@@ -509,14 +752,19 @@ pub fn scratch_dir(name: &str) -> PathBuf {
 
 pub fn numbered_audio_clip(dir: &Path, name: &str, seconds: u32) -> Option<PathBuf> {
     let out = dir.join(format!("{name}.mkv"));
-    let audio = format!(
-        "aevalsrc=0.3*sin(2*PI*440*t)+0.1*sin(2*PI*4000*t):s=48000:d={seconds}"
-    );
+    let audio = format!("aevalsrc=0.3*sin(2*PI*440*t)+0.1*sin(2*PI*4000*t):s=48000:d={seconds}");
     let ok = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", &format!("testsrc2=s=320x180:r=25:d={seconds}")])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc2=s=320x180:r=25:d={seconds}"),
+        ])
         .args(["-f", "lavfi", "-i", &audio])
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"])
+        .args([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+        ])
         .args(["-shortest"])
         .arg(&out)
         .status()

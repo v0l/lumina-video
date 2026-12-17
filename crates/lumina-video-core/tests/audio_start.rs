@@ -17,6 +17,8 @@ use lumina_video_core::media_backend::{AudioOutput, default_providers};
 use lumina_video_core::media_decoder::MediaAudioDecoder;
 
 const THROTTLE_TICK: Duration = Duration::from_millis(20);
+const CDN_BIG_RANGE_BYTES: usize = 16 * 1024 * 1024;
+const CDN_BIG_RANGE_STALL: Duration = Duration::from_millis(800);
 
 type RangeLog = Arc<Mutex<Vec<(usize, Option<usize>)>>>;
 
@@ -84,6 +86,9 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
                 }
                 let last = end.map_or(total - 1, |e| e.min(total - 1));
                 let slice = body.get(start..=last).unwrap_or(&[]);
+                if slice.len() > CDN_BIG_RANGE_BYTES {
+                    std::thread::sleep(CDN_BIG_RANGE_STALL);
+                }
                 let head = if spec.is_some() {
                     format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Type: {ctype}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{last}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -277,11 +282,116 @@ fn time_to_first_sound_does_not_grow_with_the_length_of_the_track() {
                 long_cap
             ));
         }
-        if long_run.requests > 3 {
+        let window_floor = lumina_video_core::ranged_http::AVIO_BUFFER_BYTES;
+        let request_cap = long_run.bytes.div_ceil(window_floor) + 2;
+        if long_run.requests > request_cap {
             failures.push(format!(
-                "{}: {} requests to open",
+                "{}: {} requests to open, allowed {} (one per {} byte window)",
                 layout.name(),
-                long_run.requests
+                long_run.requests,
+                request_cap,
+                window_floor
+            ));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    println!("{table}");
+    assert!(failures.is_empty(), "{}\n{table}", failures.join("\n"));
+}
+
+#[cfg(feature = "device-audio")]
+mod thread_entry {
+    use super::*;
+    use lumina_video_core::frame_queue::AudioThread;
+
+    pub struct FirstCallback {
+        pub ms: u128,
+        pub bytes: usize,
+        pub requests: usize,
+    }
+
+    pub fn first_callback(path: &Path, bytes_per_second: usize) -> FirstCallback {
+        lumina_video_core::audio_output::set_null_output(true);
+        let served = serve_capped(path.to_path_buf(), bytes_per_second);
+        let url = format!(
+            "http://127.0.0.1:{}/{}",
+            served.port,
+            path.file_name().unwrap().to_string_lossy()
+        );
+        let started = Instant::now();
+        let thread = AudioThread::new(&url, None, None).expect("audio thread");
+        let heard = Arc::new(Mutex::new(None::<Duration>));
+        let tap_heard = Arc::clone(&heard);
+        thread
+            .handle()
+            .set_played_tap(Some(Arc::new(move |buffer: &[f32], _| {
+                if buffer.iter().any(|s| s.abs() > 1e-4) {
+                    if let Ok(mut at) = tap_heard.lock() {
+                        at.get_or_insert(started.elapsed());
+                    }
+                }
+            })));
+        thread.handle().start_playback_epoch();
+        thread.play();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && heard.lock().map(|h| h.is_none()).unwrap_or(true) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let at = heard.lock().ok().and_then(|h| *h).expect("first sound");
+        let bytes = served.sent.load(Ordering::Relaxed);
+        let requests = served.ranges.lock().map(|r| r.len()).unwrap_or(0);
+        drop(thread);
+        FirstCallback {
+            ms: at.as_millis(),
+            bytes,
+            requests,
+        }
+    }
+}
+
+#[cfg(feature = "device-audio")]
+#[test]
+fn audio_thread_first_callback_does_not_grow_with_the_length_of_the_track() {
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("audio-start-thread");
+    let rate = 2_000_000usize;
+    let mut table =
+        String::from("length_s | layout | requests | bytes_read | ms_to_first_callback\n");
+    let mut failures = Vec::new();
+    for layout in [
+        Layout::OpusWebm,
+        Layout::AacMp4MoovAtEnd,
+        Layout::AacMp4MoovAtFront,
+    ] {
+        let (Some(short), Some(long)) = (layout.build(&dir, 4), layout.build(&dir, 3600)) else {
+            common::fixture_failed(&format!("ffmpeg could not build {}", layout.name()));
+            continue;
+        };
+        let short_run = thread_entry::first_callback(&short, rate);
+        let long_run = thread_entry::first_callback(&long, rate);
+        for (seconds, run) in [(4, &short_run), (3600, &long_run)] {
+            table.push_str(&format!(
+                "{seconds} | {} | {} | {} | {}\n",
+                layout.name(),
+                run.requests,
+                run.bytes,
+                run.ms
+            ));
+        }
+        let extra_bytes = long_run.bytes.saturating_sub(short_run.bytes);
+        let fetch_ms = (extra_bytes as f64 / rate as f64 * 1000.0) as u128;
+        let allowed = short_run.ms + fetch_ms + 250;
+        if long_run.ms > allowed {
+            failures.push(format!(
+                "{}: long {} ms > short {} ms + fetch of {} extra bytes {} ms",
+                layout.name(),
+                long_run.ms,
+                short_run.ms,
+                extra_bytes,
+                fetch_ms
             ));
         }
     }

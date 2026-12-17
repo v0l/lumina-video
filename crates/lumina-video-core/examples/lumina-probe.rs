@@ -8,7 +8,7 @@ use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--prepared] [--variant-height PX] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
 
 struct Parsed {
     command: String,
@@ -17,8 +17,11 @@ struct Parsed {
     seconds: f64,
     null_audio: bool,
     software: bool,
+    pause_for: Option<f64>,
+    prepared: bool,
     history: Option<std::path::PathBuf>,
     selection: GpuSelection,
+    variant_height: Option<u32>,
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -37,8 +40,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         seconds: 3.0,
         null_audio: false,
         software: false,
+        pause_for: None,
+        prepared: false,
         history: None,
         selection: GpuSelection::default(),
+        variant_height: None,
     };
     let set_source = |p: &mut Parsed, value: String| {
         if p.source.replace(value).is_some() {
@@ -52,6 +58,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" => p.json = true,
             "--null-audio" => p.null_audio = true,
             "--software" => p.software = true,
+            "--prepared" => p.prepared = true,
+            "--variant-height" => {
+                p.variant_height = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--variant-height needs a number")?,
+                )
+            }
             "--history" => {
                 p.history = Some(it.next().ok_or("--history needs a file")?.into());
             }
@@ -72,6 +86,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     .and_then(|v| v.parse().ok())
                     .filter(|s: &f64| *s > 0.0)
                     .ok_or("--seconds needs a positive number")?
+            }
+            "--pause-for" => {
+                p.pause_for = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|s: &f64| *s > 0.0)
+                        .ok_or("--pause-for needs a positive number of seconds")?,
+                )
             }
             "--gpu-bus" => {
                 p.selection.pci_bus = Some(it.next().ok_or("--gpu-bus needs a value")?.clone())
@@ -162,6 +184,7 @@ fn run(p: Parsed) -> ExitCode {
     let probe = ProbeOptions {
         audio_history: history.clone(),
         selection: p.selection.clone(),
+        variant_height: p.variant_height,
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();
@@ -183,6 +206,8 @@ fn run(p: Parsed) -> ExitCode {
                 seconds: p.seconds,
                 null_audio: p.null_audio,
                 software: p.software,
+                pause_for: p.pause_for,
+                prepared: p.prepared,
             },
         ),
     };

@@ -13,6 +13,8 @@ pub(crate) struct OutputPump {
     device_delay_samples: u64,
     output_channels: usize,
     empty_callback_count: u32,
+    tap: Option<std::sync::Arc<crate::audio_tap::TapShared>>,
+    tap_seen: u64,
 }
 
 impl OutputPump {
@@ -30,6 +32,8 @@ impl OutputPump {
             device_delay_samples: 0,
             output_channels: output_channels.max(1),
             empty_callback_count: 0,
+            tap: None,
+            tap_seen: 0,
         }
     }
 
@@ -66,6 +70,7 @@ impl OutputPump {
         let zero = convert(0.0f32);
         self.handle
             .note_callback_frames(data.len() / self.output_channels);
+        self.refresh_tap();
         if !playing {
             data.fill(zero);
             return;
@@ -92,6 +97,7 @@ impl OutputPump {
                 );
             }
             self.flush_pending();
+            self.publish_tap();
             self.track_stall(any_valid);
             return;
         }
@@ -146,7 +152,30 @@ impl OutputPump {
             }
         }
         self.flush_pending();
+        self.publish_tap();
         self.track_stall(any_valid_in_callback);
+    }
+
+    fn refresh_tap(&mut self) {
+        let generation = self.handle.tap_generation();
+        if generation != self.tap_seen {
+            self.tap = self.handle.attached_tap();
+            self.tap_seen = generation;
+        }
+    }
+
+    fn publish_tap(&self) {
+        if let Some(tap) = &self.tap {
+            let speed = self.handle.speed();
+            let queued = self.handle.output_delay().as_secs_f64() * f64::from(speed);
+            let end = self.handle.position().as_micros() as u64 + (queued * 1e6) as u64;
+            tap.publish(
+                self.handle.sample_rate(),
+                self.handle.channels(),
+                end,
+                speed,
+            );
+        }
     }
 
     fn track_stall(&mut self, any_valid_in_callback: bool) {
@@ -169,10 +198,16 @@ impl OutputPump {
     fn read_source_sample(&mut self) -> Option<f32> {
         match self.consumer.read_sample() {
             ReadSample::Sample(s) => {
+                if let Some(tap) = &self.tap {
+                    tap.push(s);
+                }
                 self.pending += 1;
                 Some(s)
             }
             ReadSample::Flushed => {
+                if let Some(tap) = &self.tap {
+                    tap.restart();
+                }
                 self.pending = 0;
                 self.consumed = 0;
                 self.reported = 0;
@@ -265,7 +300,8 @@ mod tests {
     #[test]
     fn a_sink_that_consumes_in_bursts_never_moves_the_clock_faster_than_wall_time() {
         let mut rig = Rig::new();
-        rig.pump.set_device_delay(Duration::from_millis(14), 14 * 96);
+        rig.pump
+            .set_device_delay(Duration::from_millis(14), 14 * 96);
         for second in 0..120u64 {
             rig.feed_ms(6_000);
             for _ in 0..600 {
@@ -303,9 +339,142 @@ mod tests {
         }
         let position = rig.handle.position();
         let wall = rig.wall_elapsed();
-        assert!(position <= wall + rig.tolerance(), "{position:?} against {wall:?}");
+        assert!(
+            position <= wall + rig.tolerance(),
+            "{position:?} against {wall:?}"
+        );
         assert_eq!(rig.pump.consumer.metrics().stall_count, callbacks);
         assert_eq!(rig.handle.underruns(), callbacks);
+    }
+
+    #[test]
+    fn with_no_tap_attached_the_pump_copies_nothing_and_with_one_it_copies_each_sample_once() {
+        let mut rig = Rig::new();
+        rig.feed_ms(100);
+        rig.callback_ms(50);
+        assert!(rig.pump.tap.is_none());
+        assert!(rig.handle.attached_tap().is_none());
+        let _reader = rig.handle.audio_tap(4096);
+        rig.callback_ms(10);
+        let shared = rig.handle.attached_tap().expect("attached");
+        assert!(rig.pump.tap.is_some());
+        assert_eq!(shared.written_samples(), RATE * CHANNELS / 100);
+    }
+
+    #[test]
+    fn a_stalled_tap_reader_adds_no_work_to_the_callback_beyond_what_a_keeping_reader_adds() {
+        #[derive(Clone, Copy)]
+        enum Reader {
+            Absent,
+            Keeping,
+            Stalled,
+        }
+        struct Work {
+            written: u64,
+            publishes: u64,
+            dropped: u64,
+        }
+        fn run(reader: Reader, callbacks: usize) -> Work {
+            let mut rig = Rig::new();
+            let mut tap = match reader {
+                Reader::Absent => None,
+                _ => Some(rig.handle.audio_tap(RATE as usize / 10)),
+            };
+            let mut window = Vec::new();
+            let mut buffer = vec![0.0f32; (RATE * CHANNELS / 100) as usize];
+            let mut dropped = 0;
+            for _ in 0..callbacks {
+                rig.feed_ms(10);
+                rig.pump.fill_with(&mut buffer, true, |s| s);
+                if let (Reader::Keeping, Some(tap)) = (reader, tap.as_mut()) {
+                    dropped = tap.read_latest(RATE as usize / 100, &mut window).dropped;
+                }
+            }
+            if let (Reader::Stalled, Some(tap)) = (reader, tap.as_mut()) {
+                dropped = tap.read_latest(RATE as usize / 100, &mut window).dropped;
+            }
+            let shared = rig.handle.attached_tap();
+            Work {
+                written: shared.as_ref().map_or(0, |s| s.written_samples()),
+                publishes: shared.as_ref().map_or(0, |s| s.publish_count()),
+                dropped,
+            }
+        }
+        let callbacks = 2_000;
+        let absent = run(Reader::Absent, callbacks);
+        let keeping = run(Reader::Keeping, callbacks);
+        let stalled = run(Reader::Stalled, callbacks);
+        assert_eq!((absent.written, absent.publishes), (0, 0));
+        assert_eq!(keeping.written, callbacks as u64 * RATE * CHANNELS / 100);
+        assert_eq!(keeping.publishes, callbacks as u64);
+        assert_eq!(stalled.written, keeping.written);
+        assert_eq!(stalled.publishes, keeping.publishes);
+        assert_eq!(keeping.dropped, 0);
+        assert!(stalled.dropped > 0);
+    }
+
+    #[test]
+    #[ignore = "timing: run on a quiet host with --ignored"]
+    fn the_callback_time_with_a_stalled_tap_reader_is_within_the_run_to_run_spread_of_no_tap() {
+        const RUN: Duration = Duration::from_secs(20);
+        const PERIOD: Duration = Duration::from_millis(10);
+        const REPEATS: usize = 5;
+        #[derive(Clone, Copy)]
+        enum Reader {
+            Absent,
+            Keeping,
+            Stalled,
+        }
+        fn median_of_run(reader: Reader, callbacks: usize) -> Duration {
+            let mut rig = Rig::new();
+            let mut tap = match reader {
+                Reader::Absent => None,
+                _ => Some(rig.handle.audio_tap(RATE as usize / 10)),
+            };
+            let mut window = Vec::new();
+            let mut times = Vec::with_capacity(callbacks);
+            let mut buffer =
+                vec![0.0f32; (RATE * CHANNELS * PERIOD.as_millis() as u64 / 1000) as usize];
+            for _ in 0..callbacks {
+                rig.feed_ms(PERIOD.as_millis() as u64);
+                let began = std::time::Instant::now();
+                rig.pump.fill_with(&mut buffer, true, |s| s);
+                times.push(began.elapsed());
+                if let (Reader::Keeping, Some(tap)) = (reader, tap.as_mut()) {
+                    tap.read_latest(RATE as usize / 100, &mut window);
+                }
+            }
+            times.sort();
+            times.get(times.len() / 2).copied().unwrap_or_default()
+        }
+        let callbacks = (RUN.as_millis() / PERIOD.as_millis()) as usize;
+        let mut medians: [Vec<Duration>; 3] = Default::default();
+        for _ in 0..REPEATS {
+            for (slot, reader) in [Reader::Absent, Reader::Keeping, Reader::Stalled]
+                .into_iter()
+                .enumerate()
+            {
+                medians[slot].push(median_of_run(reader, callbacks));
+            }
+        }
+        let summary = |m: &Vec<Duration>| {
+            let mut sorted = m.clone();
+            sorted.sort();
+            let low = sorted.first().copied().unwrap_or_default();
+            let high = sorted.last().copied().unwrap_or_default();
+            (
+                sorted.get(sorted.len() / 2).copied().unwrap_or_default(),
+                high - low,
+            )
+        };
+        let (none, spread) = summary(&medians[0]);
+        let (keeping, keeping_spread) = summary(&medians[1]);
+        let (stalled, stalled_spread) = summary(&medians[2]);
+        let message = format!(
+            "{callbacks} callbacks x {REPEATS} repeats, null-sink style pump: no tap median {none:?} spread {spread:?}; keeping up {keeping:?} spread {keeping_spread:?}; stalled {stalled:?} spread {stalled_spread:?}"
+        );
+        println!("{message}");
+        assert!(stalled <= none + spread.max(stalled_spread), "{message}");
     }
 
     #[test]

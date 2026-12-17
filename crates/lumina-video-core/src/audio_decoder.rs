@@ -9,12 +9,17 @@ pub enum AudioError {
     DecoderInit(String),
     DecodeFailed(String),
     StreamRead(String),
+    Expired(String),
     SeekFailed(String),
 }
 
 impl AudioError {
     pub fn is_stream_read(&self) -> bool {
         matches!(self, Self::StreamRead(_))
+    }
+
+    pub fn is_expired(&self) -> bool {
+        matches!(self, Self::Expired(_))
     }
 }
 
@@ -26,6 +31,7 @@ impl std::fmt::Display for AudioError {
             Self::DecoderInit(s) => write!(f, "Decoder init failed: {s}"),
             Self::DecodeFailed(s) => write!(f, "Decode failed: {s}"),
             Self::StreamRead(s) => write!(f, "Stream read failed: {s}"),
+            Self::Expired(s) => write!(f, "Stream expired: {s}"),
             Self::SeekFailed(s) => write!(f, "Seek failed: {s}"),
         }
     }
@@ -125,16 +131,16 @@ mod imp {
         }
 
         pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, AudioError> {
-            match self.inner.decode_next() {
-                Ok(value) => Ok(value),
-                Err(e) => {
-                    if self.inner.read_error().is_some() {
-                        Err(AudioError::StreamRead(e.to_string()))
-                    } else {
-                        Err(AudioError::DecodeFailed(e.to_string()))
-                    }
+            self.inner.decode_next().map_err(|e| {
+                let text = e.to_string();
+                if text.contains("403") || text.contains("Forbidden") {
+                    AudioError::Expired(text)
+                } else if self.inner.read_error().is_some() {
+                    AudioError::StreamRead(text)
+                } else {
+                    AudioError::DecodeFailed(text)
                 }
-            }
+            })
         }
 
         pub fn is_eof(&self) -> bool {
