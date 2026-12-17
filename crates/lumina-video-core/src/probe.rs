@@ -688,6 +688,14 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     });
     let mut meter = VideoPresentMeter::default();
     meter.set_source_fps(player.frame_rate());
+    if let Some(mhz) = planned
+        .video
+        .as_ref()
+        .and_then(|v| v.as_ref().ok())
+        .and_then(|v| v.refresh_mhz)
+    {
+        meter.set_refresh_hz(mhz as f32 / 1000.0);
+    }
     let limit = Duration::from_secs_f64(options.seconds);
     if options.probe.start_secs > 0.0 {
         player.seek(Duration::from_secs_f64(options.probe.start_secs));
@@ -778,7 +786,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                     },
                 );
                 queue.submit([enc.finish()]);
-                meter.drawn(player.scheduler().frame_serial(), play_start.elapsed().as_secs_f64());
+                meter.drawn_frame(
+                    player.scheduler().frame_serial(),
+                    play_start.elapsed().as_secs_f64(),
+                    Some((frame.pts.as_secs_f64(), player.position().as_secs_f64())),
+                );
                 centre = read_centre(&device, &readback);
                 render_ms.push(render_started.elapsed().as_secs_f64() * 1000.0);
                 reuse = Some(tex);
@@ -818,6 +830,15 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "frames_shown": s.shown,
                 "frames_never_shown": s.unseen,
                 "frames_held": s.held,
+                "expected_held": s.expected_held,
+                "unexpected_held": s.unexpected_held,
+                "refresh_hz": s.refresh_hz,
+                "held": meter.held_frames.iter().map(|h| json!({
+                    "pts_s": h.pts_s,
+                    "shown_at_s": h.shown_at_s,
+                    "interval_ms": h.interval_ms,
+                    "late_ms": h.late_ms,
+                })).collect::<Vec<_>>(),
                 "shown_fps": s.shown_fps,
                 "interval_p50_ms": s.interval_p50_ms,
                 "interval_p95_ms": s.interval_p95_ms,

@@ -28,6 +28,45 @@ fn hdr10_clip(tag: &str) -> Option<std::path::PathBuf> {
     ok.then_some(path)
 }
 
+fn av_clip(tag: &str, seconds: u32) -> Option<std::path::PathBuf> {
+    let path = std::env::temp_dir().join(format!("lumina-probe-av-{tag}-{}.mkv", std::process::id()));
+    let ok = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=s=320x180:r=24000/1001:d={seconds}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("sine=frequency=440:sample_rate=48000:duration={seconds}"))
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2"])
+        .arg(&path)
+        .status()
+        .ok()?
+        .success();
+    ok.then_some(path)
+}
+
+#[test]
+fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns() {
+    lavapipe();
+    let Some(clip) = av_clip("clean", 20) else {
+        return;
+    };
+    let report = check(
+        clip.to_str().unwrap(),
+        &CheckOptions {
+            probe: masked(),
+            seconds: 25.0,
+            null_audio: true,
+            software: true,
+        },
+    )
+    .expect("check");
+    let j = &report.json;
+    assert_eq!(j["audio"]["underruns"], 0, "{j}");
+    assert!(j["video"]["expected_held"].is_u64(), "{j}");
+    assert!(j["video"]["unexpected_held"].is_u64(), "{j}");
+    assert!(j["video"]["held"].is_array(), "{j}");
+    let _ = std::fs::remove_file(clip);
+}
+
 fn masked() -> ProbeOptions {
     ProbeOptions {
         selection: GpuSelection {

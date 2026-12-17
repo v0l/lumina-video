@@ -40,6 +40,37 @@ pub struct ShownReading {
     pub held: u64,
     pub source_fps: Option<f32>,
     pub refresh_hz: Option<f32>,
+    pub expected_held: u64,
+    pub unexpected_held: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeldFrame {
+    pub pts_s: f64,
+    pub shown_at_s: f64,
+    pub interval_ms: f32,
+    pub late_ms: f64,
+}
+
+pub fn expected_held(source_fps: f32, refresh_hz: f32, frames: u64) -> u64 {
+    if source_fps <= 1.0 || refresh_hz <= 1.0 {
+        return 0;
+    }
+    let period = 1.0 / source_fps as f64;
+    let vsync = 1.0 / refresh_hz as f64;
+    let mut previous: Option<f64> = None;
+    let mut held = 0;
+    for i in 0..frames {
+        let due = i as f64 * period;
+        let shown = (due / vsync - 1e-6).ceil() * vsync;
+        if let Some(prev) = previous {
+            if shown - prev > 1.5 * period {
+                held += 1;
+            }
+        }
+        previous = Some(shown);
+    }
+    held
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +81,7 @@ pub struct VideoPresentMeter {
     pub shown: u64,
     pub unseen: u64,
     pub held: u64,
+    pub held_frames: Vec<HeldFrame>,
     source_fps: Option<f32>,
     refresh_hz: Option<f32>,
 }
@@ -73,6 +105,10 @@ impl VideoPresentMeter {
     }
 
     pub fn drawn(&mut self, serial: u64, now: f64) {
+        self.drawn_frame(serial, now, None);
+    }
+
+    pub fn drawn_frame(&mut self, serial: u64, now: f64, due: Option<(f64, f64)>) {
         if self.last_serial == Some(serial) {
             return;
         }
@@ -83,6 +119,14 @@ impl VideoPresentMeter {
             let ms = ((now - t) * 1000.0) as f32;
             if self.source_fps.is_some_and(|src| ms > 1500.0 / src) {
                 self.held += 1;
+                if let Some((pts_s, clock_s)) = due {
+                    self.held_frames.push(HeldFrame {
+                        pts_s,
+                        shown_at_s: now,
+                        interval_ms: ms,
+                        late_ms: (clock_s - pts_s) * 1000.0,
+                    });
+                }
             }
             self.intervals.push_back((now, ms));
         }
@@ -104,6 +148,10 @@ impl VideoPresentMeter {
         }
         let ms: Vec<f32> = self.intervals.iter().map(|(_, v)| *v).collect();
         let stats = (!ms.is_empty()).then(|| wait_stats(&ms));
+        let expected = match (self.source_fps, self.refresh_hz) {
+            (Some(src), Some(hz)) => expected_held(src, hz, self.shown),
+            _ => 0,
+        };
         let span: f64 = ms.iter().map(|v| *v as f64).sum::<f64>() / 1000.0;
         Some(ShownReading {
             shown_fps: if span > 0.0 {
@@ -120,6 +168,8 @@ impl VideoPresentMeter {
             held: self.held,
             source_fps: self.source_fps,
             refresh_hz: self.refresh_hz,
+            expected_held: expected.min(self.held),
+            unexpected_held: self.held.saturating_sub(expected),
         })
     }
 }
@@ -156,6 +206,62 @@ mod tests {
         assert!((r.interval_p50_ms - 40.0).abs() < 0.5, "{r:?}");
         assert_eq!(r.source_fps, Some(25.0));
         assert_eq!(r.refresh_hz, Some(120.0));
+    }
+
+    #[test]
+    fn a_perfectly_timed_23_976_stream_on_a_60_hz_sink_has_no_unexpected_held_frames() {
+        let (fps, hz) = (24000.0f32 / 1001.0, 60.0f32);
+        let mut m = VideoPresentMeter::default();
+        m.set_source_fps(Some(fps));
+        m.set_refresh_hz(hz);
+        let (period, vsync) = (1001.0 / 24000.0, 1.0 / 60.0);
+        for i in 0..1440u64 {
+            let due = i as f64 * period;
+            let shown = (due / vsync - 1e-6).ceil() * vsync;
+            m.drawn_frame(i + 1, shown, Some((due, shown)));
+        }
+        let r = m.reading(1440).unwrap();
+        assert_eq!(r.unexpected_held, 0, "{r:?}");
+        assert_eq!(r.held, r.expected_held, "{r:?}");
+    }
+
+    #[test]
+    fn a_stream_slower_than_the_refresh_allows_holds_the_meter_expects() {
+        let (fps, hz) = (24000.0f32 / 1001.0, 30.0f32);
+        let mut m = VideoPresentMeter::default();
+        m.set_source_fps(Some(fps));
+        m.set_refresh_hz(hz);
+        let (period, vsync) = (1001.0 / 24000.0, 1.0 / 30.0);
+        for i in 0..480u64 {
+            let due = i as f64 * period;
+            let shown = (due / vsync - 1e-6).ceil() * vsync;
+            m.drawn_frame(i + 1, shown, Some((due, shown)));
+        }
+        let r = m.reading(480).unwrap();
+        assert!(r.expected_held > 0, "{r:?}");
+        assert_eq!(r.unexpected_held, 0, "{r:?}");
+    }
+
+    #[test]
+    fn a_late_frame_is_unexpected_and_reports_how_late_it_was() {
+        let mut m = VideoPresentMeter::default();
+        m.set_source_fps(Some(25.0));
+        m.set_refresh_hz(50.0);
+        for i in 0..10u64 {
+            m.drawn_frame(
+                i + 1,
+                i as f64 * 0.04,
+                Some((i as f64 * 0.04, i as f64 * 0.04)),
+            );
+        }
+        m.drawn_frame(11, 0.4 + 0.1, Some((0.4, 0.5)));
+        let r = m.reading(11).unwrap();
+        assert_eq!((r.held, r.unexpected_held), (1, 1), "{r:?}");
+        let h = m.held_frames[0];
+        assert!(
+            (h.late_ms - 100.0).abs() < 0.1 && (h.pts_s - 0.4).abs() < 1e-9,
+            "{h:?}"
+        );
     }
 
     #[test]

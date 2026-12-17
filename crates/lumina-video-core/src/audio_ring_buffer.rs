@@ -77,6 +77,7 @@ struct RingBufferShared {
     underrun_count: AtomicU64,
     /// Whether the producer is still alive.
     alive: AtomicBool,
+    ended: AtomicBool,
     /// Flush generation counter — incremented by producer on seek/flush.
     flush_generation: AtomicU64,
     seen_generation: AtomicU64,
@@ -173,6 +174,7 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
         overflow_count: AtomicU64::new(0),
         underrun_count: AtomicU64::new(0),
         alive: AtomicBool::new(true),
+        ended: AtomicBool::new(false),
         flush_generation: AtomicU64::new(0),
         seen_generation: AtomicU64::new(0),
         applied_generation: AtomicU64::new(0),
@@ -204,6 +206,7 @@ impl RingBufferProducer {
     pub fn request_flush(&self) {
         let s = &self.shared;
         s.prefilled.store(false, Ordering::Relaxed);
+        s.ended.store(false, Ordering::Relaxed);
         s.flush_pos
             .store(s.write_pos.load(Ordering::Relaxed), Ordering::Relaxed);
         // Generation increment is the Release point — consumer's Acquire sees prefilled=false
@@ -220,6 +223,11 @@ impl RingBufferProducer {
 
     pub fn release_prefill(&self) {
         self.shared.prefilled.store(true, Ordering::Release);
+    }
+
+    pub fn end_stream(&self) {
+        self.shared.ended.store(true, Ordering::Release);
+        self.release_prefill();
     }
 
     pub fn flush_applied(&self) -> bool {
@@ -391,7 +399,10 @@ impl RingBufferConsumer {
 
         // Buffer empty
         if rp == wp {
-            if !self.starved {
+            if !self.starved
+                && s.alive.load(Ordering::Acquire)
+                && !s.ended.load(Ordering::Acquire)
+            {
                 self.starved = true;
                 s.underrun_count.fetch_add(1, Ordering::Relaxed);
             }
@@ -464,6 +475,56 @@ impl RingBufferConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draining_after_the_stream_ended_is_not_an_underrun() {
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1024,
+            prefill_samples: 2,
+        });
+        producer.write(&[1.0, 2.0]);
+        producer.end_stream();
+        for _ in 0..2 {
+            let _ = consumer.read_sample();
+        }
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
+        assert_eq!(consumer.metrics().stall_count, 0);
+        producer.request_flush();
+        producer.release_prefill();
+        assert_eq!(consumer.read_sample(), ReadSample::Flushed);
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
+        assert_eq!(consumer.metrics().stall_count, 1);
+    }
+
+    #[test]
+    fn draining_after_the_producer_dropped_is_not_an_underrun() {
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1024,
+            prefill_samples: 2,
+        });
+        producer.write(&[1.0, 2.0, 3.0, 4.0]);
+        drop(producer);
+        for _ in 0..4 {
+            assert!(matches!(consumer.read_sample(), ReadSample::Sample(_)));
+        }
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
+        assert_eq!(consumer.metrics().stall_count, 0);
+    }
+
+    #[test]
+    fn running_dry_while_the_producer_lives_is_one_underrun() {
+        let (producer, mut consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1024,
+            prefill_samples: 2,
+        });
+        producer.write(&[1.0, 2.0]);
+        for _ in 0..2 {
+            let _ = consumer.read_sample();
+        }
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
+        assert_eq!(consumer.read_sample(), ReadSample::Empty);
+        assert_eq!(consumer.metrics().stall_count, 1);
+    }
 
     #[test]
     fn a_successor_consumer_carries_on_where_the_old_one_stopped_and_keeps_the_queued_samples() {
