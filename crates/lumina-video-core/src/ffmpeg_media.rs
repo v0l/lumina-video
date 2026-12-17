@@ -307,6 +307,57 @@ fn percent_decode(path: &str) -> String {
 }
 
 const NETWORK_READ_TIMEOUT_US: &str = "15000000";
+const NETWORK_READ_TIMEOUT: Duration = Duration::from_micros(15_000_000);
+
+fn is_plain_http_location(location: &str) -> bool {
+    location.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) && !is_live_tuner_location(location)
+        && !crate::media_info::is_adaptive_url(location)
+}
+
+fn open_ranged(
+    location: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Option<Result<ffmpeg::format::context::Input, MediaError>> {
+    if !is_plain_http_location(location) {
+        return None;
+    }
+    let reader = match crate::ranged_http::RangedHttp::open(
+        location,
+        NETWORK_READ_TIMEOUT,
+        Arc::clone(cancel),
+    ) {
+        Ok(reader) => reader,
+        Err(crate::ranged_http::RangedOpenError::Unsupported(why)) => {
+            tracing::debug!("ranged open not used: {why}");
+            return None;
+        }
+        Err(crate::ranged_http::RangedOpenError::Failed(why)) => {
+            tracing::debug!("ranged open failed, using the FFmpeg client: {why}");
+            return None;
+        }
+    };
+    let io = match ffmpeg::format::context::StreamIo::from_read_seek_with_capacity(
+        reader,
+        crate::ranged_http::AVIO_BUFFER_BYTES,
+    ) {
+        Ok(io) => io,
+        Err(e) => return Some(Err(MediaError::Open(format!("stream io: {e}")))),
+    };
+    let cancel = Arc::clone(cancel);
+    Some(
+        ffmpeg::format::input_from_stream_with_interrupt(io, Some(location), None, move || {
+            cancel.load(Ordering::Acquire)
+        })
+        .map_err(|e| {
+            MediaError::Open(format!(
+                "Failed to open {}: {e}",
+                crate::media_info::redact_credentials(location)
+            ))
+        }),
+    )
+}
 
 fn is_network_location(location: &str) -> bool {
     location
@@ -371,6 +422,11 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         if is_live_tuner_location(location) {
             options.set("analyzeduration", &live_analyze_us().to_string());
             options.set("probesize", &live_probe_bytes().to_string());
+        }
+        if let Some(input) = open_ranged(location, &cancel) {
+            let input = input?;
+            let info = container_info(&input);
+            return Ok(Box::new(FfmpegDemuxer { input, info }));
         }
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
