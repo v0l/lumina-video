@@ -13,6 +13,8 @@ pub(crate) struct OutputPump {
     device_delay_samples: u64,
     output_channels: usize,
     empty_callback_count: u32,
+    tap: Option<std::sync::Arc<crate::audio_tap::TapShared>>,
+    tap_seen: u64,
 }
 
 impl OutputPump {
@@ -30,6 +32,8 @@ impl OutputPump {
             device_delay_samples: 0,
             output_channels: output_channels.max(1),
             empty_callback_count: 0,
+            tap: None,
+            tap_seen: 0,
         }
     }
 
@@ -66,6 +70,7 @@ impl OutputPump {
         let zero = convert(0.0f32);
         self.handle
             .note_callback_frames(data.len() / self.output_channels);
+        self.refresh_tap();
         if !playing {
             data.fill(zero);
             return;
@@ -92,6 +97,7 @@ impl OutputPump {
                 );
             }
             self.flush_pending();
+            self.publish_tap();
             self.track_stall(any_valid);
             return;
         }
@@ -146,7 +152,30 @@ impl OutputPump {
             }
         }
         self.flush_pending();
+        self.publish_tap();
         self.track_stall(any_valid_in_callback);
+    }
+
+    fn refresh_tap(&mut self) {
+        let generation = self.handle.tap_generation();
+        if generation != self.tap_seen {
+            self.tap = self.handle.attached_tap();
+            self.tap_seen = generation;
+        }
+    }
+
+    fn publish_tap(&self) {
+        if let Some(tap) = &self.tap {
+            let speed = self.handle.speed();
+            let queued = self.handle.output_delay().as_secs_f64() * f64::from(speed);
+            let end = self.handle.position().as_micros() as u64 + (queued * 1e6) as u64;
+            tap.publish(
+                self.handle.sample_rate(),
+                self.handle.channels(),
+                end,
+                speed,
+            );
+        }
     }
 
     fn track_stall(&mut self, any_valid_in_callback: bool) {
@@ -169,10 +198,16 @@ impl OutputPump {
     fn read_source_sample(&mut self) -> Option<f32> {
         match self.consumer.read_sample() {
             ReadSample::Sample(s) => {
+                if let Some(tap) = &self.tap {
+                    tap.push(s);
+                }
                 self.pending += 1;
                 Some(s)
             }
             ReadSample::Flushed => {
+                if let Some(tap) = &self.tap {
+                    tap.restart();
+                }
                 self.pending = 0;
                 self.consumed = 0;
                 self.reported = 0;
@@ -306,6 +341,37 @@ mod tests {
         assert!(position <= wall + rig.tolerance(), "{position:?} against {wall:?}");
         assert_eq!(rig.pump.consumer.metrics().stall_count, callbacks);
         assert_eq!(rig.handle.underruns(), callbacks);
+    }
+
+    #[test]
+    fn a_stalled_tap_reader_leaves_the_callback_time_inside_the_unattached_spread() {
+        fn timings(rig: &mut Rig, callbacks: usize) -> Vec<Duration> {
+            let mut times = Vec::with_capacity(callbacks);
+            let mut buffer = vec![0.0f32; (RATE * CHANNELS / 100) as usize];
+            for _ in 0..callbacks {
+                rig.feed_ms(10);
+                let began = std::time::Instant::now();
+                rig.pump.fill_with(&mut buffer, true, |s| s);
+                times.push(began.elapsed());
+            }
+            times.sort();
+            times
+        }
+        let callbacks = 2_000;
+        let mut bare = Rig::new();
+        let unattached = timings(&mut bare, callbacks);
+        let mut tapped = Rig::new();
+        let _stalled = tapped.handle.audio_tap(256);
+        let attached = timings(&mut tapped, callbacks);
+        let at = |t: &[Duration], q: usize| t.get(t.len() * q / 100).copied().unwrap_or_default();
+        let spread = at(&unattached, 95).saturating_sub(at(&unattached, 5));
+        assert!(
+            at(&attached, 50) <= at(&unattached, 50) + spread.max(Duration::from_micros(50)),
+            "median {:?} with a stalled reader against {:?} without, spread {:?}",
+            at(&attached, 50),
+            at(&unattached, 50),
+            spread
+        );
     }
 
     #[test]

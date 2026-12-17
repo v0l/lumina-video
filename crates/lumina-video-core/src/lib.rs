@@ -20,6 +20,7 @@ pub mod abr;
 pub mod android_media;
 pub mod annexb;
 pub mod audio;
+pub mod audio_tap;
 pub mod numbered_audio;
 pub mod audio_passthrough;
 pub mod audio_policy;

@@ -806,6 +806,10 @@ impl CorePlayer {
         &self.audio_handle
     }
 
+    pub fn audio_tap(&self, capacity_frames: usize) -> crate::audio_tap::AudioTap {
+        self.audio_handle.audio_tap(capacity_frames)
+    }
+
     /// Swaps the audio handle (used by MoQ late-binding in VideoPlayer).
     pub fn set_audio_handle(&mut self, ah: AudioHandle) {
         self.audio_handle = ah;

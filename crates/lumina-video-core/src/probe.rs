@@ -609,6 +609,9 @@ pub fn first_sound(source: &str) -> Result<Option<FirstSound>, String> {
     }
 }
 
+const TAP_WINDOW_FRAMES: usize = 2048;
+const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
+
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let first = first_sound(source).unwrap_or(None);
     use crate::gpu_video::{ColorParams, VideoRenderer};
@@ -713,7 +716,14 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut render_ms: Vec<f64> = Vec::new();
     let mut copied_frames = 0u64;
     let mut last_pts = Duration::ZERO;
+    let mut tap = player.audio_tap(TAP_CAPACITY_FRAMES);
+    let mut tap_window = Vec::new();
+    let mut tap_info = crate::audio_tap::TapInfo::default();
     while play_start.elapsed() < limit && !player.is_eos() {
+        let latest = tap.read_latest(TAP_WINDOW_FRAMES, &mut tap_window);
+        if latest.sample_rate != 0 {
+            tap_info = latest;
+        }
         if Instant::now() > deadline {
             failure = Some("deadline passed before the clip ended".into());
             break;
@@ -868,6 +878,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "codec": status.codec,
                 "source_rate": status.source_rate,
                 "source_channels": status.source_channels,
+                "tap": {
+                    "sample_rate": tap_info.sample_rate,
+                    "channels": tap_info.channels,
+                    "dropped": tap_info.dropped,
+                },
             },
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "frames_imported_zero_copy": zero_copy_frames,

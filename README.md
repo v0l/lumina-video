@@ -431,6 +431,10 @@ Full Unicode support including CJK, Cyrillic, Thai, Arabic. See font configurati
 
 </details>
 
+### Audio sample tap
+
+`VideoPlayer::audio_tap(&self, capacity_frames: usize) -> AudioTap` gives a read only view of the PCM that is playing: interleaved f32 with the sample rate, channel count and the media time of the first returned sample on the playback clock. `AudioTap::read_latest(&mut self, frames, &mut out) -> TapInfo { sample_rate, channels, media_time, dropped }` copies the newest frames (at most the capacity) without blocking the audio thread. `dropped` counts frames that were overwritten before a read. Nothing is copied until a tap exists. There is no default capacity: derive it from the window you analyse, for example the FFT size times the number of windows you want to keep between reads, and read at least once per `capacity_frames / sample_rate` seconds to avoid drops. `lumina-probe check` prints the tap's sample rate and channels under `audio.tap`.
+
 ## MoQ Live Streaming (Experimental)
 
 lumina-video supports live video streaming via [Media over QUIC (MoQ)](https://datatracker.ietf.org/wg/moq/about/) — a next-generation low-latency protocol built on QUIC/WebTransport.
