@@ -609,6 +609,40 @@ pub fn first_sound(source: &str) -> Result<Option<FirstSound>, String> {
     }
 }
 
+fn play_audio_only(source: &str, seconds: f64) -> Value {
+    let Some(thread) = crate::frame_queue::AudioThread::on_timeline(
+        &url_of(source),
+        crate::frame_queue::VideoTimeline {
+            start_time: None,
+            origin: None,
+        },
+        None,
+        Default::default(),
+        None,
+        crate::audio_buffer::AudioBufferPolicy::from_environment(),
+    ) else {
+        return json!({ "error": "the audio thread did not start" });
+    };
+    let handle = thread.handle();
+    handle.enable_playback_epoch();
+    thread.play();
+    let limit = Duration::from_secs_f64(seconds);
+    let started = Instant::now();
+    while started.elapsed() < limit && !thread.exited() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = handle.status();
+    json!({
+        "error": status.error,
+        "stream_end": status.stream_end.map(|e| format!("{e:?}")),
+        "ended": status.ended,
+        "thread_exited": thread.exited(),
+        "codec": status.codec,
+        "source_rate": status.source_rate,
+        "source_channels": status.source_channels,
+    })
+}
+
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let first = first_sound(source).unwrap_or(None);
     use crate::gpu_video::{ColorParams, VideoRenderer};
@@ -616,12 +650,15 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let probed = probe_source(source, &options.probe)?;
     let planned = negotiate(&probed.inputs, &[]);
     if probed.inputs.video.is_none() {
+        crate::audio_output::set_null_output(options.null_audio);
+        let audio = play_audio_only(source, options.seconds);
         return Ok(Report {
             json: json!({
                 "source": redact_credentials(source),
                 "plan": plan_json(&planned),
                 "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
                 "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
+                "audio": audio,
                 "notes": probed.notes,
             }),
         });
