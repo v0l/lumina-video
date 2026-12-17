@@ -276,6 +276,18 @@ pub fn variant_map(info: &ContainerInfo) -> VariantMap {
     }
 }
 
+pub fn opening_video_stream(info: &ContainerInfo) -> Option<&StreamInfo> {
+    let map = variant_map(info);
+    match AbrController::new(&map.variants) {
+        Some(abr) => map
+            .program_of
+            .get(abr.current())
+            .and_then(|&p| program_video_stream(info, p))
+            .and_then(|i| info.streams.get(i)),
+        None => info.best(StreamKind::Video),
+    }
+}
+
 fn program_video_stream(info: &ContainerInfo, program: usize) -> Option<usize> {
     info.programs
         .get(program)?
@@ -370,17 +382,7 @@ impl MediaVideoDecoder {
                 active,
             }
         });
-        let video = match &adaptive {
-            Some(a) => a
-                .map
-                .program_of
-                .get(a.active)
-                .and_then(|&p| program_video_stream(&info, p))
-                .and_then(|i| info.streams.get(i))
-                .cloned(),
-            None => info.best(StreamKind::Video).cloned(),
-        }
-        .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
+        let video = opening_video_stream(&info).cloned().ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
@@ -568,6 +570,9 @@ impl MediaVideoDecoder {
         );
         self.metadata.width = self.video.width;
         self.metadata.height = self.video.height;
+        if let Some(fps) = self.video.frame_rate {
+            self.metadata.frame_rate = fps;
+        }
         self.eof_sent = false;
         self.discard_until = self.last_pts;
         let applied = self

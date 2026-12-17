@@ -287,7 +287,7 @@ pub fn place_video(
     }
 }
 
-fn parse_attributes(line: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_attributes(line: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut rest = line;
     while !rest.is_empty() {
@@ -311,7 +311,7 @@ fn parse_attributes(line: &str) -> Vec<(String, String)> {
     out
 }
 
-fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+pub(crate) fn attribute<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     attrs
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))

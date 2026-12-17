@@ -8,7 +8,7 @@ use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--variant-height PX] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
 
 struct Parsed {
     command: String,
@@ -20,6 +20,7 @@ struct Parsed {
     pause_for: Option<f64>,
     history: Option<std::path::PathBuf>,
     selection: GpuSelection,
+    variant_height: Option<u32>,
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -41,6 +42,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         pause_for: None,
         history: None,
         selection: GpuSelection::default(),
+        variant_height: None,
     };
     let set_source = |p: &mut Parsed, value: String| {
         if p.source.replace(value).is_some() {
@@ -54,6 +56,13 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" => p.json = true,
             "--null-audio" => p.null_audio = true,
             "--software" => p.software = true,
+            "--variant-height" => {
+                p.variant_height = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--variant-height needs a number")?,
+                )
+            }
             "--history" => {
                 p.history = Some(it.next().ok_or("--history needs a file")?.into());
             }
@@ -172,6 +181,7 @@ fn run(p: Parsed) -> ExitCode {
     let probe = ProbeOptions {
         audio_history: history.clone(),
         selection: p.selection.clone(),
+        variant_height: p.variant_height,
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();

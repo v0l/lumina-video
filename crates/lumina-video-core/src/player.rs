@@ -164,6 +164,8 @@ pub struct CorePlayer {
     initialized: bool,
     /// The URL being played
     url: String,
+    variant_height: Option<u32>,
+    opened_url: Arc<Mutex<Option<crate::hls_open::ResolvedHls>>>,
     /// Background thread for async initialization
     init_thread: Option<std::thread::JoinHandle<()>>,
     init_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -219,6 +221,8 @@ impl CorePlayer {
             passthrough: None,
             initialized: false,
             url: url.into(),
+            variant_height: None,
+            opened_url: Arc::default(),
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
@@ -282,6 +286,8 @@ impl CorePlayer {
             passthrough: None,
             initialized: true,
             url: url.into(),
+            variant_height: None,
+            opened_url: Arc::default(),
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
@@ -331,7 +337,7 @@ impl CorePlayer {
         }
         let start_time = self.metadata.as_ref().and_then(|m| m.start_time);
         let Some(audio_thread) = AudioThread::on_timeline(
-            &self.url,
+            &self.audio_url(),
             crate::frame_queue::VideoTimeline {
                 start_time,
                 origin: self.timeline_origin,
@@ -363,6 +369,10 @@ impl CorePlayer {
         }
 
         let url = self.url.clone();
+        let variant_height = self.variant_height;
+        let opened_url = Arc::clone(&self.opened_url);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = (&variant_height, &opened_url);
         let init_cancel = Arc::clone(&self.init_cancel);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = &init_cancel;
@@ -411,6 +421,19 @@ impl CorePlayer {
 
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
+                let url = match crate::hls_open::resolve(&url, variant_height) {
+                    Some(r) => {
+                        tracing::info!(
+                            "HLS master fetched once: {} variants, {} kept, {:.0} ms",
+                            r.variants_in_master,
+                            r.variants_kept,
+                            r.master_fetch_ms
+                        );
+                        *opened_url.lock() = Some(r.clone());
+                        r.url
+                    }
+                    None => url,
+                };
                 match crate::media_backend::default_providers() {
                     Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with_cancel(
                         &url,
@@ -566,7 +589,7 @@ impl CorePlayer {
                 ))]
                 if !uses_native_audio {
                     if let Some(audio_thread) = AudioThread::on_timeline(
-                        &self.url,
+                        &self.audio_url(),
                         crate::frame_queue::VideoTimeline {
                             start_time: metadata.start_time,
                             origin: self.timeline_origin,
@@ -856,6 +879,22 @@ impl CorePlayer {
     /// Returns the URL being played.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    pub fn set_variant_height(&mut self, height: Option<u32>) {
+        self.variant_height = height;
+    }
+
+    fn audio_url(&self) -> String {
+        self.opened_url
+            .lock()
+            .as_ref()
+            .map(|r| r.url.clone())
+            .unwrap_or_else(|| self.url.clone())
+    }
+
+    pub fn hls_open(&self) -> Option<crate::hls_open::ResolvedHls> {
+        self.opened_url.lock().clone()
     }
 
     // =========================================================================

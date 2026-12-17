@@ -1,9 +1,4 @@
-#![cfg(all(
-    feature = "ffmpeg",
-    feature = "device-audio",
-    target_os = "linux",
-    not(feature = "pulse-audio")
-))]
+#![cfg(all(feature = "ffmpeg", feature = "device-audio", target_os = "linux"))]
 
 mod common;
 
@@ -60,6 +55,7 @@ fn a_surround_output_plays_six_channels_through_alsa() {
     let media = surround_file(&dir);
     let raw = dir.join("out.raw");
     std::env::set_var("ALSA_CONFIG_PATH", alsa_config(&dir, &raw));
+    lumina_video_core::audio_output::set_host(Some(cpal::HostId::Alsa));
 
     let caps = AudioOutputCaps {
         pcm_layouts: vec![ChannelLayout::Stereo, ChannelLayout::Surround51],
