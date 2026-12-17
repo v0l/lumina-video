@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::audio_policy::{AudioCodec, OutputPreference, SinkCaps, TrackDesc};
 use crate::capabilities::{
-    gpu_caps, open_gpu, software_decoders, GpuSelection, UNBOUNDED,
+    open_gpu, software_decoders, GpuSelection, UNBOUNDED,
 };
 use crate::colour::{DisplayCaps, DisplayKind};
 use crate::display_probe::{connected_displays, display_caps, ConnectedDisplay, SurfaceHdr};
@@ -266,6 +266,45 @@ fn hardware_json() -> Vec<Value> {
     Vec::new()
 }
 
+#[cfg(all(feature = "hwmedia", target_os = "linux"))]
+pub fn dmabuf_probe(options: &ProbeOptions) -> Result<Report, String> {
+    use hwmedia::wgpu_import::dma_heap::{heap_names, probe_heap};
+    let instance = wgpu::Instance::default();
+    let (adapter, device, _queue) = open_gpu(&instance, None, &options.selection)
+        .map_err(|e| format!("gpu: {e}"))?;
+    let info = adapter.get_info();
+    let heaps: Vec<Value> = heap_names()
+        .iter()
+        .map(|heap| {
+            let probe = probe_heap(&device, heap);
+            json!({
+                "heap": heap,
+                "ok": probe.ok,
+                "refusal": probe.refusal,
+                "detail": probe.detail,
+            })
+        })
+        .collect();
+    let verdict = match crate::capabilities::dmabuf_import(&device) {
+        Ok(()) => json!({ "ok": true }),
+        Err(why) => json!({ "ok": false, "refusal": why }),
+    };
+    Ok(Report {
+        json: json!({
+            "adapter": info.name,
+            "driver": info.driver,
+            "driver_info": info.driver_info,
+            "heaps": heaps,
+            "plan_verdict": verdict,
+        }),
+    })
+}
+
+#[cfg(not(all(feature = "hwmedia", target_os = "linux")))]
+pub fn dmabuf_probe(_options: &ProbeOptions) -> Result<Report, String> {
+    Err("the dmabuf probe needs the hwmedia feature on Linux".into())
+}
+
 pub fn caps(options: &ProbeOptions) -> Report {
     let mut unread: Vec<String> = Vec::new();
     let instance = wgpu::Instance::default();
@@ -418,9 +457,9 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         sample_rate: rate,
     });
     let instance = wgpu::Instance::default();
-    let (adapter, device, _queue) = open_gpu(&instance, None, &options.selection)
+    let (adapter, device, queue) = open_gpu(&instance, None, &options.selection)
         .map_err(|e| format!("gpu: {e}"))?;
-    let gpu = gpu_caps(&adapter, &device);
+    let gpu = crate::capabilities::gpu_caps_measured(&adapter, &device, &queue);
     let display = pick_display(options, video.as_ref(), &mut notes);
     let (mut sink, sink_unread) = match pick_sink(&mut notes) {
         Ok(r) => (r, None),
@@ -515,6 +554,10 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
         json: json!({
             "source": redact_credentials(source),
             "gpu": probed.inputs.gpu.name,
+            "dmabuf_import": match &probed.inputs.gpu.dmabuf_import {
+                Ok(()) => json!({ "ok": true, "detile_ms_per_megapixel": probed.inputs.gpu.detile_ms_per_megapixel }),
+                Err(why) => json!({ "ok": false, "refusal": why }),
+            },
             "plan": plan_json(&result),
             "notes": probed.notes,
         }),
@@ -612,6 +655,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut centre: Option<[u8; 4]> = None;
     let mut reuse = None;
     let mut zero_copy_frames = 0u64;
+    let mut import_ms: Vec<f64> = Vec::new();
+    let mut detile_ms: Vec<f64> = Vec::new();
+    let mut render_ms: Vec<f64> = Vec::new();
     let mut copied_frames = 0u64;
     let mut last_pts = Duration::ZERO;
     while play_start.elapsed() < limit && !player.is_eos() {
@@ -631,8 +677,15 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
         last_pts = frame.pts;
+        let import_started = Instant::now();
         match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
             Ok(tex) => {
+                let imported = import_started.elapsed().as_secs_f64() * 1000.0;
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let detiled = import_started.elapsed().as_secs_f64() * 1000.0;
+                import_ms.push(imported);
+                detile_ms.push(detiled - imported);
+                let render_started = Instant::now();
                 if tex.is_zero_copy() {
                     zero_copy_frames += 1;
                 } else {
@@ -682,6 +735,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 queue.submit([enc.finish()]);
                 meter.drawn(player.scheduler().frame_serial(), play_start.elapsed().as_secs_f64());
                 centre = read_centre(&device, &readback);
+                render_ms.push(render_started.elapsed().as_secs_f64() * 1000.0);
                 reuse = Some(tex);
             }
             Err(e) => {
@@ -707,6 +761,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
             "first_frame_ms": first_frame_ms,
             "last_pts_s": last_pts.as_secs_f64(),
+            "stage_timings_ms": {
+                "import_ms": percentiles(&import_ms),
+                "detile_ms": percentiles(&detile_ms),
+                "render_ms": percentiles(&render_ms),
+            },
             "video": shown.map(|s| json!({
                 "frames_decoded": s.decoded,
                 "frames_shown": s.shown,
@@ -780,6 +839,21 @@ pub fn measure_audio(
             "saved": history_file.is_some(),
         }),
     })
+}
+
+fn percentiles(samples: &[f64]) -> Value {
+    if samples.is_empty() {
+        return Value::Null;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let at = |q: f64| {
+        sorted
+            .get(((sorted.len() - 1) as f64 * q).round() as usize)
+            .copied()
+            .unwrap_or(0.0)
+    };
+    json!({ "p50": at(0.5), "p95": at(0.95), "frames": sorted.len() })
 }
 
 fn read_centre(device: &wgpu::Device, readback: &wgpu::Buffer) -> Option<[u8; 4]> {

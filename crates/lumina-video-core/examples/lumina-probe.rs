@@ -5,10 +5,10 @@ use std::process::ExitCode;
 use lumina_video_core::capabilities::GpuSelection;
 use lumina_video_core::media_info::redact_credentials;
 use lumina_video_core::probe::{
-    caps, check, measure_audio, plan, CheckOptions, ProbeOptions, Report,
+    caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio [--url-env NAME] [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
 
 struct Parsed {
     command: String,
@@ -26,7 +26,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let command = it.next().ok_or(USAGE)?.clone();
     if !matches!(
         command.as_str(),
-        "caps" | "plan" | "check" | "measure-audio"
+        "caps" | "plan" | "check" | "measure-audio" | "dmabuf-probe"
     ) {
         return Err(USAGE.into());
     }
@@ -82,7 +82,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             other => set_source(&mut p, other.to_string())?,
         }
     }
-    if !matches!(p.command.as_str(), "caps" | "measure-audio") && p.source.is_none() {
+    if !matches!(p.command.as_str(), "caps" | "measure-audio" | "dmabuf-probe") && p.source.is_none() {
         return Err(USAGE.into());
     }
     Ok(p)
@@ -175,6 +175,7 @@ fn run(p: Parsed) -> ExitCode {
         "caps" => Ok(caps(&probe)),
         "measure-audio" => measure_audio(p.seconds as u64, history.as_deref()),
         "plan" => plan(&source, &probe),
+        "dmabuf-probe" => dmabuf_probe(&probe),
         _ => check(
             &source,
             &CheckOptions {

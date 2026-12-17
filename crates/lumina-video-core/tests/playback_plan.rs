@@ -6,7 +6,7 @@ use lumina_video_core::colour::{
 use lumina_video_core::display_probe::SurfaceHdr;
 use lumina_video_core::playback_plan::SurfaceOffer;
 use lumina_video_core::playback_plan::{
-    plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, GpuCaps, PlaneFormat,
+    plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, FrameRoute, GpuCaps, PlaneFormat,
     PlaybackInputs, SinkRange, VideoSource,
 };
 
@@ -104,7 +104,8 @@ fn gpus() -> Vec<GpuCaps> {
                     texture_format_16bit_norm: norm16,
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
-                    dmabuf_import: false,
+                    dmabuf_import: Err("no import".into()),
+                    detile_ms_per_megapixel: None,
                 });
             }
         }
@@ -538,4 +539,83 @@ fn a_track_nothing_can_decode_or_pass_through_is_refused_with_a_reason() {
     });
     let r = plan(&inputs, &[]).audio.unwrap().unwrap_err();
     assert_eq!(r.stage, "audio route");
+}
+
+fn dmabuf_decoder() -> DecoderCaps {
+    let mut d = decoder("hw hevc", true, "hevc", &[8, 10], 4096);
+    d.native = vec!["DmaBuf".into()];
+    d
+}
+
+fn hevc10_inputs(import: Result<(), String>) -> PlaybackInputs {
+    let v = sources()
+        .into_iter()
+        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10)
+        .unwrap();
+    let mut inputs = base(Some(VideoSource { width: 1920, height: 1080, ..v }));
+    inputs.video_decoders = vec![dmabuf_decoder()];
+    inputs.gpu.dmabuf_import = import;
+    inputs
+}
+
+#[test]
+fn a_gpu_whose_probe_import_failed_plans_cpu_copy_with_the_vulkan_error() {
+    let inputs = hevc10_inputs(Err("vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE".into()));
+    let planned = plan(&inputs, &[]);
+    let rejected = planned
+        .rejected
+        .iter()
+        .find(|r| r.stage == "frames")
+        .expect("frames rejection");
+    assert_eq!(
+        rejected.reason,
+        "dmabuf import refused: vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE"
+    );
+    assert_eq!(planned.video.unwrap().unwrap().frames, FrameRoute::CpuCopy);
+}
+
+#[test]
+fn a_gpu_whose_probe_import_passed_plans_the_dmabuf_route() {
+    let planned = plan(&hevc10_inputs(Ok(())), &[]);
+    assert!(planned.rejected.iter().all(|r| r.stage != "frames"));
+    assert_eq!(planned.video.unwrap().unwrap().frames, FrameRoute::DmaBuf);
+}
+
+fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> PlaybackInputs {
+    let mut inputs = hevc10_inputs(Ok(()));
+    inputs.gpu.detile_ms_per_megapixel = Some(ms_per_megapixel);
+    inputs.gpu.max_texture_dimension = width.max(height);
+    inputs.video.as_mut().unwrap().width = width;
+    inputs.video.as_mut().unwrap().height = height;
+    inputs.video.as_mut().unwrap().frame_rate = 24.0;
+    inputs.video_decoders.push(decoder("software hevc", false, "hevc", &[8, 10, 12], 8192));
+    inputs
+}
+
+#[test]
+fn a_measured_detile_cost_above_the_frame_interval_plans_software_with_the_numbers() {
+    let planned = plan(&slow_detile_inputs(10.0, 3840, 1604), &[]);
+    let video = planned.video.unwrap().unwrap();
+    assert_eq!(video.decoder.name, "software hevc");
+    let why = planned
+        .rejected
+        .iter()
+        .find(|r| r.option == "hw hevc")
+        .expect("hardware decoder rejection");
+    assert!(why.reason.contains("de-tiling 3840x1604"), "{}", why.reason);
+    assert!(why.reason.contains("frame interval"), "{}", why.reason);
+}
+
+#[test]
+fn a_measured_detile_cost_inside_the_frame_interval_keeps_the_hardware_decoder() {
+    let planned = plan(&slow_detile_inputs(10.0, 1920, 804), &[]);
+    assert_eq!(planned.video.unwrap().unwrap().decoder.name, "hw hevc");
+}
+
+#[test]
+fn a_hardware_decoder_with_no_software_alternative_stays_whatever_the_detile_cost() {
+    let mut inputs = slow_detile_inputs(10.0, 3840, 1604);
+    inputs.video_decoders.truncate(1);
+    let planned = plan(&inputs, &[]);
+    assert_eq!(planned.video.unwrap().unwrap().decoder.name, "hw hevc");
 }

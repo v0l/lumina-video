@@ -333,18 +333,34 @@ impl HwmediaVideoProvider {
     }
 
     fn frame_route(&self, plan: &Plan) -> Result<FrameRoute, String> {
+        let decoder = self.chosen_decoder(plan)?;
+        let gpu = crate::capabilities::opened_gpu()
+            .ok_or("no GPU has been opened yet, so DMABuf import was not read")?;
+        frame_route(&decoder, &gpu)
+    }
+
+    fn chosen_decoder(&self, plan: &Plan) -> Result<crate::playback_plan::DecoderCaps, String> {
         let Some((entry, provider)) = self.chosen_entry(plan) else {
             return Err("no hardware entry fits the stream".into());
         };
         let mut caps = hwmedia::Capabilities::empty(provider);
         caps.entries.push(entry);
-        let decoder = crate::capabilities::hardware_decoders(&caps)
+        crate::capabilities::hardware_decoders(&caps)
             .into_iter()
             .next()
-            .ok_or("the entry is not a hardware video decoder")?;
-        let gpu = crate::capabilities::opened_gpu()
-            .ok_or("no GPU has been opened yet, so DMABuf import was not read")?;
-        frame_route(&decoder, &gpu)
+            .ok_or_else(|| "the entry is not a hardware video decoder".to_string())
+    }
+
+    fn too_slow_for(&self, plan: &Plan, frame_rate: Option<f32>) -> Option<String> {
+        let decoder = self.chosen_decoder(plan).ok()?;
+        let gpu = crate::capabilities::opened_gpu()?;
+        crate::playback_plan::detile_refusal(
+            &decoder,
+            plan.config.width,
+            plan.config.height,
+            frame_rate?,
+            &gpu,
+        )
     }
 }
 
@@ -360,7 +376,12 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
     }
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-        self.capable(&plan_for(stream)?)
+        let plan = plan_for(stream)?;
+        self.capable(&plan)?;
+        match self.too_slow_for(&plan, stream.frame_rate) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {
