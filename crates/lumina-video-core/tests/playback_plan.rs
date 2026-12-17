@@ -6,14 +6,21 @@ use lumina_video_core::colour::{
 use lumina_video_core::display_probe::SurfaceHdr;
 use lumina_video_core::playback_plan::SurfaceOffer;
 use lumina_video_core::playback_plan::{
-    plan, AudioSource, ColourPath, DecoderCaps, DisplayModes, FrameRoute, GpuCaps, PlaneFormat,
-    PlaybackInputs, SinkRange, VideoSource,
+    plan, AudioSource, ColourPath, DecoderCaps, Deinterlace, DeinterlaceCaps, DeinterlaceMethod,
+    DisplayModes, FieldOrder, FrameRoute, GpuCaps, PlaneFormat, PlaybackInputs, SinkRange,
+    VideoSource, FIELD_TEXTURES,
 };
 
 const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
 const DEPTHS: [u8; 3] = [8, 10, 12];
 const SIZES: [(u32, u32); 3] = [(1920, 1080), (3840, 2160), (7680, 4320)];
 const RATES: [f32; 3] = [24.0, 25.0, 59.94];
+const FIELD_ORDERS: [FieldOrder; 4] = [
+    FieldOrder::Unknown,
+    FieldOrder::Progressive,
+    FieldOrder::TopFirst,
+    FieldOrder::BottomFirst,
+];
 
 fn colours(depth: u8) -> Vec<ColourInfo> {
     let sdr = ColourInfo {
@@ -41,7 +48,7 @@ fn sources() -> Vec<VideoSource> {
     for codec in CODECS {
         for depth in DEPTHS {
             for (width, height) in SIZES {
-                for interlaced in [false, true] {
+                for field_order in FIELD_ORDERS {
                     for colour in colours(depth) {
                         for frame_rate in RATES {
                             out.push(VideoSource {
@@ -49,7 +56,7 @@ fn sources() -> Vec<VideoSource> {
                                 width,
                                 height,
                                 frame_rate,
-                                interlaced,
+                                field_order,
                                 colour: colour.clone(),
                             });
                         }
@@ -170,6 +177,10 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
         preferred_language: None,
         buffer_history: Default::default(),
         decoders_not_offered: vec![],
+        deinterlacer: DeinterlaceCaps {
+            sampled_textures_per_stage: FIELD_TEXTURES,
+            adaptive_ms_per_megapixel: None,
+        },
     }
 }
 
@@ -253,7 +264,8 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                             if let Some(m) = p.refresh_mhz {
                                 assert!(display.refresh_mhz.contains(&m));
                             }
-                            assert_eq!(p.deinterlace, v.interlaced);
+                            let want = expected_deinterlace(v.field_order, FIELD_TEXTURES, false).0;
+                            assert_eq!(p.deinterlace, want);
                             assert!(v.width <= gpu.max_texture_dimension);
                         }
                     }
@@ -264,7 +276,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
             }
         }
     }
-    assert_eq!(cells, 5 * 8 * 36 * 486);
+    assert_eq!(cells, 5 * 8 * 36 * 972);
     assert!(refused > 0);
 }
 
@@ -287,7 +299,7 @@ fn a_decoder_that_failed_at_open_is_removed_and_the_next_is_chosen() {
 fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_on_half_float_planes() {
     let v = sources()
         .into_iter()
-        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10 && v.colour.transfer == Transfer::Pq && !v.interlaced && v.width == 3840)
+        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10 && v.colour.transfer == Transfer::Pq && v.field_order == FieldOrder::Progressive && v.width == 3840)
         .unwrap();
     let mut inputs = base(Some(v));
     inputs.video_decoders = software_all();
@@ -618,4 +630,69 @@ fn a_hardware_decoder_with_no_software_alternative_stays_whatever_the_detile_cos
     inputs.video_decoders.truncate(1);
     let planned = plan(&inputs, &[]);
     assert_eq!(planned.video.unwrap().unwrap().decoder.name, "hw hevc");
+}
+
+fn expected_deinterlace(
+    field_order: FieldOrder,
+    textures: u32,
+    over_budget: bool,
+) -> (Deinterlace, Option<&'static str>) {
+    let bottom_first = field_order == FieldOrder::BottomFirst;
+    let fields = |method| Deinterlace::Fields {
+        method,
+        bottom_first,
+    };
+    match field_order {
+        FieldOrder::Progressive => (Deinterlace::None, None),
+        FieldOrder::Unknown => (Deinterlace::None, Some("field order")),
+        _ if textures < FIELD_TEXTURES => (Deinterlace::None, Some("textures per shader stage")),
+        _ if over_budget => (fields(DeinterlaceMethod::Bob), Some("field interval")),
+        _ => (fields(DeinterlaceMethod::MotionAdaptive), None),
+    }
+}
+
+#[test]
+fn the_deinterlace_method_follows_the_field_order_the_texture_limit_and_the_measured_cost() {
+    let field_budget_ms = 1000.0 / (25.0 * 2.0);
+    let megapixels = 1920.0 * 1080.0 / 1_000_000.0;
+    let costs = [
+        None,
+        Some(0.5 * field_budget_ms),
+        Some(2.0 * field_budget_ms),
+    ];
+    for field_order in FIELD_ORDERS {
+        for textures in [0, FIELD_TEXTURES - 1, FIELD_TEXTURES, 16] {
+            for cost in costs {
+                let mut inputs = base(Some(VideoSource {
+                    codec: "h264".into(),
+                    width: 1920,
+                    height: 1080,
+                    frame_rate: 25.0,
+                    field_order,
+                    colour: ColourInfo::default(),
+                }));
+                inputs.video_decoders = software_all();
+                inputs.deinterlacer = DeinterlaceCaps {
+                    sampled_textures_per_stage: textures,
+                    adaptive_ms_per_megapixel: cost.map(|ms| ms / megapixels),
+                };
+                let planned = plan(&inputs, &[]);
+                let got = planned.video.unwrap().unwrap().deinterlace;
+                let reasons: Vec<&str> = planned
+                    .rejected
+                    .iter()
+                    .filter(|r| r.stage == "deinterlace")
+                    .map(|r| r.reason.as_str())
+                    .collect();
+                let over_budget = cost.is_some_and(|c| c > field_budget_ms);
+                let (want, reason) = expected_deinterlace(field_order, textures, over_budget);
+                let case = format!("{field_order:?} {textures} {cost:?}: {got:?} {reasons:?}");
+                assert_eq!(got, want, "{case}");
+                match reason {
+                    Some(r) => assert!(reasons.iter().any(|x| x.contains(r)), "{case}"),
+                    None => assert!(reasons.is_empty(), "{case}"),
+                }
+            }
+        }
+    }
 }

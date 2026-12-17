@@ -4,6 +4,7 @@ set -euo pipefail
 usage() {
     cat >&2 <<EOF
 usage: probe-fixtures.sh make DIR
+       probe-fixtures.sh make-interlaced DIR
        probe-fixtures.sh serve DIR [PORT]
 
 make writes the lumina-probe playback fixtures into DIR:
@@ -13,6 +14,11 @@ make writes the lumina-probe playback fixtures into DIR:
 each with AAC stereo audio. Settings from the environment:
   FIXTURE_SECONDS (20)  FIXTURE_BITRATE (20M)  FIXTURE_PRESET (fast)  FIXTURE_WEIGHTP (0)
 FIXTURE_WEIGHTP=1 adds HEVC weighted prediction, which the stateless V4L2 decoder refuses.
+
+make-interlaced writes a broadcast style pair into DIR, MPEG-TS with H.264 High and MP2 audio:
+  h264_1080i25_tff.ts  1920x1080 interlaced, 25 frames (50 fields) a second, top field first
+  h264_1080p25.ts      the same picture progressive at 25 fps, the A/A reference
+with FIXTURE_SECONDS (20), FIXTURE_BITRATE (20M) and FIXTURE_PRESET (fast) as above.
 
 serve shares DIR over HTTP with byte range requests (busybox httpd), like a Jellyfin direct stream:
   lumina-probe check http://127.0.0.1:PORT/hevc10_hdr10_3840x1604.mkv --seconds 60 --null-audio --json
@@ -62,6 +68,31 @@ make() {
     ls -l "$dir"/*.mkv
 }
 
+broadcast() {
+    local out=$1 filter=$2
+    shift 2
+    ffmpeg -hide_banner -loglevel error -y \
+        -f lavfi -i "testsrc2=s=1920x1080:r=50:d=$seconds,$grain" \
+        -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=$seconds" \
+        -map 0:v -map 1:a -c:a mp2 -ac 2 -b:a 192k -vf "$filter" \
+        -c:v libx264 -profile:v high -pix_fmt yuv420p \
+        -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv \
+        -b:v "$bitrate" -maxrate "$bitrate" -bufsize "$bitrate" -preset "$preset" "$@" -t "$seconds" "$out"
+}
+
+make_interlaced() {
+    local dir=$1
+    command -v ffmpeg >/dev/null || { echo "ffmpeg is not on PATH" >&2; exit 1; }
+    mkdir -p "$dir"
+    broadcast "$dir/h264_1080i25_tff.ts" "tinterlace=mode=interleave_top,setfield=tff" \
+        -flags +ildct+ilme -x264-params "tff=1"
+    broadcast "$dir/h264_1080p25.ts" "fps=25"
+    local clip
+    for clip in "$dir/h264_1080i25_tff.ts" "$dir/h264_1080p25.ts"; do
+        ffprobe -v error -select_streams v -show_entries stream=codec_name,field_order,r_frame_rate -of compact "$clip"
+    done
+}
+
 serve() {
     local dir=$1 port=${2:-8096}
     command -v busybox >/dev/null || { echo "busybox is not on PATH (it serves byte ranges)" >&2; exit 1; }
@@ -71,6 +102,7 @@ serve() {
 
 case ${1:-} in
     make) [ $# -eq 2 ] || usage; make "$2" ;;
+    make-interlaced) [ $# -eq 2 ] || usage; make_interlaced "$2" ;;
     serve) [ $# -ge 2 ] && [ $# -le 3 ] || usage; serve "$2" "${3:-8096}" ;;
     *) usage ;;
 esac

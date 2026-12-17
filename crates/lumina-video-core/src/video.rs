@@ -775,6 +775,11 @@ impl std::fmt::Display for VideoError {
 
 impl std::error::Error for VideoError {}
 
+pub const FIELDS_PER_FRAME: u32 = 2;
+pub const YUV_PLANES: u32 = 3;
+pub const FIELD_PASS_FRAMES: u32 = 2;
+pub const FIELD_TEXTURES: u32 = YUV_PLANES * FIELD_PASS_FRAMES;
+
 /// Pixel format for decoded video frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PixelFormat {

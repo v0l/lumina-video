@@ -3,12 +3,13 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::process::ExitCode;
 
 use lumina_video_core::capabilities::GpuSelection;
+use lumina_video_core::gpu_video::FieldRoute;
 use lumina_video_core::media_info::redact_credentials;
 use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--prepared] [--variant-height PX] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
 
 struct Parsed {
     command: String,
@@ -22,6 +23,8 @@ struct Parsed {
     history: Option<std::path::PathBuf>,
     selection: GpuSelection,
     variant_height: Option<u32>,
+    output_size: Option<(u32, u32)>,
+    field_route: Option<FieldRoute>,
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -45,6 +48,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         history: None,
         selection: GpuSelection::default(),
         variant_height: None,
+        output_size: None,
+        field_route: None,
     };
     let set_source = |p: &mut Parsed, value: String| {
         if p.source.replace(value).is_some() {
@@ -65,6 +70,22 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                         .and_then(|v| v.parse().ok())
                         .ok_or("--variant-height needs a number")?,
                 )
+            }
+            "--output" => {
+                p.output_size = Some(
+                    it.next()
+                        .and_then(|v| v.split_once('x'))
+                        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                        .filter(|(w, h): &(u32, u32)| *w > 0 && *h > 0)
+                        .ok_or("--output needs WIDTHxHEIGHT")?,
+                )
+            }
+            "--field-route" => {
+                p.field_route = Some(match it.next().map(String::as_str) {
+                    Some("direct") => FieldRoute::Direct,
+                    Some("picture") => FieldRoute::Picture,
+                    _ => return Err("--field-route needs direct or picture".into()),
+                })
             }
             "--history" => {
                 p.history = Some(it.next().ok_or("--history needs a file")?.into());
@@ -185,6 +206,8 @@ fn run(p: Parsed) -> ExitCode {
         audio_history: history.clone(),
         selection: p.selection.clone(),
         variant_height: p.variant_height,
+        output_size: p.output_size,
+        field_route: p.field_route,
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();

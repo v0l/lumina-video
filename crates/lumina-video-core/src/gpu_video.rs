@@ -3,6 +3,43 @@ use std::borrow::Cow;
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 const COPY_ALIGN: u32 = 256;
+const FIELD_PARAMS_BYTES: u64 = 32;
+const FIELD_PICTURE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+const FIELD_METHOD_BOB: u32 = 1;
+const FIELD_METHOD_ADAPTIVE: u32 = 2;
+const FIELD_DEPTH_8: u32 = 0;
+const FIELD_DEPTH_10_IN_16: u32 = 1;
+const FIELD_DEPTH_10_HALF_OR_P010: u32 = 2;
+
+pub struct FieldPair {
+    groups: [wgpu::BindGroup; 2],
+    width: u32,
+    height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldRoute {
+    Direct,
+    Picture,
+}
+
+pub const FIELD_TAPS_PER_OUTPUT_PIXEL: u64 = 4;
+
+pub fn field_route(source: (u32, u32), target: (u32, u32)) -> FieldRoute {
+    let source_px = u64::from(source.0) * u64::from(source.1);
+    let target_px = u64::from(target.0) * u64::from(target.1);
+    if target_px * FIELD_TAPS_PER_OUTPUT_PIXEL <= source_px + target_px {
+        FieldRoute::Direct
+    } else {
+        FieldRoute::Picture
+    }
+}
+
+impl FieldPair {
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+}
 
 #[derive(Debug)]
 pub enum GpuVideoError {
@@ -165,6 +202,10 @@ impl VideoTexture {
 pub struct VideoRenderer {
     device: wgpu::Device,
     sixteen_bit_planes: bool,
+    field_layout: wgpu::BindGroupLayout,
+    field_pipeline: wgpu::RenderPipeline,
+    field_picture_pipeline: wgpu::RenderPipeline,
+    field_params: [wgpu::Buffer; 2],
     pipeline_yuv420p: wgpu::RenderPipeline,
     pipeline_nv12: wgpu::RenderPipeline,
     pipeline_yuv420p10: wgpu::RenderPipeline,
@@ -385,6 +426,91 @@ impl VideoRenderer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let field_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("lumina_video_field_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(96),
+                    },
+                    count: None,
+                },
+                tex_entry(1),
+                tex_entry(2),
+                tex_entry(3),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                tex_entry(5),
+                tex_entry(6),
+                tex_entry(7),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(FIELD_PARAMS_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let field_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("lumina_video_field_pipeline_layout"),
+                bind_group_layouts: &[Some(&field_layout)],
+                immediate_size: 0,
+            });
+        let field_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("lumina_video_field_shader"),
+            source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
+                include_str!("video.wgsl"),
+                include_str!("deinterlace.wgsl")
+            ))),
+        });
+        let field_pipeline_for = |format: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("fs_fields"),
+                layout: Some(&field_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &field_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &field_shader,
+                    entry_point: Some("fs_fields"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let field_params = std::array::from_fn(|_| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("lumina_video_field_params"),
+                size: FIELD_PARAMS_BYTES,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
         let make = |entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(entry),
@@ -431,6 +557,10 @@ impl VideoRenderer {
             .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         Ok(Self {
             device: device.clone(),
+            field_pipeline: field_pipeline_for(target_format),
+            field_picture_pipeline: field_pipeline_for(FIELD_PICTURE_FORMAT),
+            field_layout,
+            field_params,
             pipeline_yuv420p: make("fs_yuv420p"),
             pipeline_nv12: make("fs_nv12"),
             pipeline_yuv420p10: make(if sixteen_bit_planes {
@@ -496,6 +626,180 @@ impl VideoRenderer {
                 },
             ],
         })
+    }
+
+    pub fn field_pair(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        current: &VideoTexture,
+        previous: Option<&VideoTexture>,
+        method: crate::playback_plan::DeinterlaceMethod,
+        bottom_first: bool,
+    ) -> Result<FieldPair, GpuVideoError> {
+        let depth = match current.format {
+            PixelFormat::Yuv420p | PixelFormat::Nv12 => FIELD_DEPTH_8,
+            PixelFormat::Yuv420p10 if self.sixteen_bit_planes => FIELD_DEPTH_10_IN_16,
+            PixelFormat::Yuv420p10 | PixelFormat::P010 => FIELD_DEPTH_10_HALF_OR_P010,
+            other => {
+                return Err(GpuVideoError::Unsupported(format!(
+                    "{other:?} frames carry no fields to deinterlace"
+                )))
+            }
+        };
+        let previous = previous
+            .filter(|p| p.format == current.format && p.dimensions() == current.dimensions())
+            .unwrap_or(current);
+        let first_parity = u32::from(bottom_first);
+        let method = match method {
+            crate::playback_plan::DeinterlaceMethod::Bob => FIELD_METHOD_BOB,
+            crate::playback_plan::DeinterlaceMethod::MotionAdaptive => FIELD_METHOD_ADAPTIVE,
+        };
+        let planar = u32::from(current.format.num_planes() == 3);
+        let view = |t: &wgpu::Texture| t.create_view(&wgpu::TextureViewDescriptor::default());
+        let cur: [wgpu::TextureView; 3] = std::array::from_fn(|i| view(&current.planes[i]));
+        let prev: [wgpu::TextureView; 3] = std::array::from_fn(|i| view(&previous.planes[i]));
+        let groups: [wgpu::BindGroup; 2] = std::array::from_fn(|field| {
+            let second = field as u32;
+            let words = [
+                first_parity ^ second,
+                method,
+                0,
+                second,
+                planar,
+                depth,
+                0,
+                0,
+            ];
+            let mut bytes = [0u8; FIELD_PARAMS_BYTES as usize];
+            let (chunks, _) = bytes.as_chunks_mut::<4>();
+            for (chunk, w) in chunks.iter_mut().zip(words) {
+                *chunk = w.to_ne_bytes();
+            }
+            queue.write_buffer(&self.field_params[field], 0, &bytes);
+            fn texture(binding: u32, v: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
+                wgpu::BindGroupEntry {
+                    binding,
+                    resource: wgpu::BindingResource::TextureView(v),
+                }
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("lumina_video_field_bind_group"),
+                layout: &self.field_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.params.as_entire_binding(),
+                    },
+                    texture(1, &cur[0]),
+                    texture(2, &cur[1]),
+                    texture(3, &cur[2]),
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    texture(5, &prev[0]),
+                    texture(6, &prev[1]),
+                    texture(7, &prev[2]),
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: self.field_params[field].as_entire_binding(),
+                    },
+                ],
+            })
+        });
+        let (width, height) = current.dimensions();
+        Ok(FieldPair {
+            groups,
+            width,
+            height,
+        })
+    }
+
+    pub fn draw_field(&self, pass: &mut wgpu::RenderPass<'_>, pair: &FieldPair, second: bool) {
+        pass.set_pipeline(&self.field_pipeline);
+        pass.set_bind_group(0, &pair.groups[usize::from(second)], &[]);
+        pass.draw(0..6, 0..1);
+    }
+
+    pub fn field_picture(&self, device: &wgpu::Device, pair: &FieldPair) -> VideoTexture {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lumina_video_field_picture"),
+            size: wgpu::Extent3d {
+                width: pair.width.max(1),
+                height: pair.height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FIELD_PICTURE_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let planes = [texture, self.dummy.clone(), self.dummy.clone()];
+        self.with_planes(
+            device,
+            planes,
+            pair.width,
+            pair.height,
+            PixelFormat::Rgba,
+            false,
+        )
+    }
+
+    pub fn measure_field_ms(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        method: crate::playback_plan::DeinterlaceMethod,
+    ) -> Result<f64, GpuVideoError> {
+        let frame = self.allocate(device, width, height, PixelFormat::Yuv420p);
+        let pair = self.field_pair(device, queue, &frame, Some(&frame), method, false)?;
+        let picture = self.field_picture(device, &pair);
+        let run = || {
+            let started = std::time::Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            self.render_field_picture(&mut encoder, &pair, false, &picture);
+            queue.submit([encoder.finish()]);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| GpuVideoError::Import(format!("field measure: {e}")))?;
+            Ok::<f64, GpuVideoError>(started.elapsed().as_secs_f64() * 1000.0)
+        };
+        run()?;
+        run()
+    }
+
+    pub fn render_field_picture(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pair: &FieldPair,
+        second: bool,
+        picture: &VideoTexture,
+    ) {
+        let view = picture.planes[0].create_view(&wgpu::TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lumina_video_field_picture_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.field_picture_pipeline);
+        pass.set_bind_group(0, &pair.groups[usize::from(second)], &[]);
+        pass.draw(0..6, 0..1);
     }
 
     fn with_planes(

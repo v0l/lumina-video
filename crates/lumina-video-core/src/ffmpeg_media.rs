@@ -740,6 +740,25 @@ fn stream_codec_id(stream: &StreamInfo) -> Result<ffmpeg::codec::Id, String> {
     Ok(params.id())
 }
 
+pub fn stream_field_order(stream: &StreamInfo) -> crate::playback_plan::FieldOrder {
+    use crate::playback_plan::FieldOrder;
+    let Some(params) = (stream.kind == StreamKind::Video)
+        .then(|| parameters_of(stream).ok())
+        .flatten()
+    else {
+        return FieldOrder::Unknown;
+    };
+    // SAFETY: params owns a valid AVCodecParameters for the duration of this call and
+    // field_order is a plain enum field set by avformat.
+    let order = unsafe { (*params.as_ptr()).field_order };
+    match order {
+        ffi::AVFieldOrder::AV_FIELD_PROGRESSIVE => FieldOrder::Progressive,
+        ffi::AVFieldOrder::AV_FIELD_TT | ffi::AVFieldOrder::AV_FIELD_BT => FieldOrder::TopFirst,
+        ffi::AVFieldOrder::AV_FIELD_BB | ffi::AVFieldOrder::AV_FIELD_TB => FieldOrder::BottomFirst,
+        _ => FieldOrder::Unknown,
+    }
+}
+
 pub fn stream_colour(stream: &StreamInfo) -> Option<crate::colour::ColourInfo> {
     if stream.kind != StreamKind::Video {
         return None;
