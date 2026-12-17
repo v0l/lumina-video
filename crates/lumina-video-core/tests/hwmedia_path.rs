@@ -42,10 +42,27 @@ fn counter_from_luma(luma: impl Fn(u32, u32) -> u8) -> usize {
 }
 
 fn hardware_h264_hevc() -> bool {
-    let caps = hwmedia::default_backend().capabilities();
-    [Codec::H264, Codec::Hevc]
-        .iter()
-        .all(|codec| !caps.find(Media::Video, Direction::Decode, codec).is_empty())
+    ["counter_h264.mkv", "counter_hevc.mkv"].iter().all(|name| {
+        MediaVideoDecoder::open(&fixture(name), providers())
+            .map(|d| matches!(d.decode_path().path, DecodePath::Hardware { .. }))
+            .unwrap_or(false)
+    })
+}
+
+fn scripted_hevc_backend(bit_depths: Vec<u8>) -> Arc<dyn hwmedia::Backend> {
+    use hwmedia::fake::{FakeBackend, Script};
+    use hwmedia::{Capabilities, CodecCaps, Implementation};
+    let mut caps = Capabilities::empty("fake");
+    let mut entry = CodecCaps::new(
+        Media::Video,
+        Direction::Decode,
+        Codec::Hevc,
+        Implementation::Hardware,
+    );
+    entry.provider = "scripted".into();
+    entry.bit_depths = bit_depths;
+    caps.entries.push(entry);
+    FakeBackend::shared(Script::new(caps))
 }
 
 fn providers() -> Arc<MediaProviders> {
@@ -195,17 +212,24 @@ fn no_hardware_in_the_backend_plays_software_and_says_why() {
 }
 
 #[test]
-fn ten_bit_stream_takes_hardware_when_a_ten_bit_decoder_is_offered_and_software_otherwise() {
-    let offered = lumina_video_core::capabilities::hardware_decoders(&hwmedia::default_backend().capabilities())
-        .iter()
-        .any(|d| d.codec == "hevc" && d.bit_depths.contains(&10));
-    let decoder = MediaVideoDecoder::open(&fixture("counter_hevc_10bit.mkv"), providers())
-        .expect("opens");
+fn ten_bit_stream_takes_hardware_when_a_ten_bit_decoder_is_offered() {
+    let decoder = MediaVideoDecoder::open(
+        &fixture("counter_hevc_10bit.mkv"),
+        providers_with_backend(scripted_hevc_backend(vec![8, 10])),
+    )
+    .expect("opens");
     let info = decoder.decode_path();
-    if offered {
-        assert!(matches!(info.path, DecodePath::Hardware { .. }), "{:?}", info.reason);
-        return;
-    }
+    assert!(matches!(info.path, DecodePath::Hardware { .. }), "{:?}", info.reason);
+}
+
+#[test]
+fn ten_bit_stream_plays_software_when_only_eight_bit_is_offered() {
+    let decoder = MediaVideoDecoder::open(
+        &fixture("counter_hevc_10bit.mkv"),
+        providers_with_backend(scripted_hevc_backend(vec![8])),
+    )
+    .expect("opens");
+    let info = decoder.decode_path();
     assert_eq!(info.path, DecodePath::Software);
     assert!(
         matches!(&info.reason, DecodePathReason::CapabilityQuery(why) if why.contains("bit depth 10")),
