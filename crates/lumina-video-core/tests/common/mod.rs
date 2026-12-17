@@ -62,6 +62,22 @@ pub fn serve_logged(
         stop,
         Arc::new(AtomicUsize::new(0)),
         Some(Arc::clone(&log)),
+        false,
+    );
+    (port, log)
+}
+
+pub fn serve_logged_cutting_first_segment(
+    root: PathBuf,
+    stop: Arc<AtomicBool>,
+) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let port = serve_inner(
+        root,
+        stop,
+        Arc::new(AtomicUsize::new(0)),
+        Some(Arc::clone(&log)),
+        true,
     );
     (port, log)
 }
@@ -71,7 +87,7 @@ pub fn serve_with_rate(
     stop: Arc<AtomicBool>,
     bytes_per_second: Arc<AtomicUsize>,
 ) -> u16 {
-    serve_inner(root, stop, bytes_per_second, None)
+    serve_inner(root, stop, bytes_per_second, None, false)
 }
 
 pub fn serve_ranged(
@@ -140,7 +156,9 @@ fn serve_inner(
     stop: Arc<AtomicBool>,
     bytes_per_second: Arc<AtomicUsize>,
     log: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    cut_first_segment: bool,
 ) -> u16 {
+    let cut_done = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -153,6 +171,7 @@ fn serve_inner(
             let root = root.clone();
             let rate = Arc::clone(&bytes_per_second);
             let log = log.clone();
+            let cut_done = Arc::clone(&cut_done);
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 2048];
@@ -185,6 +204,13 @@ fn serve_inner(
                         );
                         let _ = stream.write_all(head.as_bytes());
                         let limit = rate.load(Ordering::Relaxed);
+                        if cut_first_segment
+                            && path.ends_with(".ts")
+                            && !cut_done.swap(true, Ordering::Relaxed)
+                        {
+                            let _ = stream.write_all(&body[..body.len() / 2]);
+                            return;
+                        }
                         if limit == 0 || path.ends_with(".m3u8") {
                             let _ = stream.write_all(&body);
                         } else {

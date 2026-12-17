@@ -1000,11 +1000,17 @@ fn a_forbidden_resume_read_is_reported_as_expired_not_as_a_read_failure() {
         std::fs::remove_dir_all(&dir).ok();
     };
 
+    let setup_started = std::time::Instant::now();
     let mut decoder = AudioDecoder::new(&url, 48_000).expect("audio open");
-    let fill_bound = Duration::from_millis(200) * 10;
+    let setup = setup_started.elapsed();
+    let fill_target = Duration::from_millis(200);
+    let packet_span =
+        Duration::from_nanos(1_000_000_000 / u64::from(decoder.metadata().sample_rate.max(1))) * 1024;
+    let packets_needed = (fill_target.as_nanos() / packet_span.as_nanos().max(1) + 1) as u32;
+    let fill_bound = setup + packet_span * packets_needed * 2;
     let mut last_pts = Duration::ZERO;
     let fill_deadline = std::time::Instant::now() + fill_bound;
-    while last_pts < Duration::from_millis(200) {
+    while last_pts < fill_target {
         if fill_deadline.elapsed() > fill_bound {
             cleanup();
             panic!("the fixture never reached 200 ms of audio");

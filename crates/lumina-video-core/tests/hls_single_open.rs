@@ -88,6 +88,53 @@ fn a_wanted_height_opens_only_that_variant_and_its_audio() {
 }
 
 #[test]
+fn a_reset_mid_segment_of_a_resolved_hls_stream_keeps_playing_without_a_second_master_fetch() {
+    use lumina_video_core::media_backend::{default_providers, AudioOutput};
+    use lumina_video_core::media_decoder::MediaAudioDecoder;
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("hls-reopen");
+    assert!(common::build_hls_rates(&dir, 6), "cannot build hls");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, log) = common::serve_logged_cutting_first_segment(dir.clone(), Arc::clone(&stop));
+    let master = format!("http://127.0.0.1:{port}/master.m3u8");
+    let resolved = lumina_video_core::hls_open::resolve(&master, None).expect("resolve");
+    let mut audio = MediaAudioDecoder::open(
+        &resolved.url,
+        Arc::new(default_providers().expect("ffmpeg backend")),
+        AudioOutput {
+            sample_rate: 48_000,
+            channels: 2,
+        },
+        true,
+    )
+    .expect("open audio");
+    let mut frames = 0usize;
+    let mut last_pts = Duration::ZERO;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        match audio.decode_next() {
+            Ok(Some(s)) => {
+                assert!(s.pts >= last_pts, "pts went backwards {:?} after {last_pts:?}", s.pts);
+                last_pts = s.pts;
+                frames += 1;
+            }
+            Ok(None) => break,
+            Err(e) => panic!("audio decode failed after the cut: {e}"),
+        }
+    }
+    drop(audio);
+    stop.store(true, Ordering::Relaxed);
+    let requests = log.lock().expect("log").clone();
+    std::fs::remove_dir_all(dir).ok();
+    let masters = requests.iter().filter(|p| p.as_str() == "master.m3u8").count();
+    assert!(frames > 0, "no audio decoded");
+    assert_eq!(masters, 1, "the master was fetched again after the open: {requests:?}");
+}
+
+#[test]
 fn the_master_playlist_is_fetched_once_per_play() {
     let played = play_master();
     let masters = played
