@@ -21,6 +21,23 @@ pub struct OutputDevice {
     pub is_default: bool,
 }
 
+static PREFERRED_HOST: Mutex<Option<cpal::HostId>> = Mutex::new(None);
+
+pub fn set_host(id: Option<cpal::HostId>) {
+    *PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()) = id;
+}
+
+fn forced_host() -> Option<cpal::Host> {
+    let id = (*PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()))?;
+    match cpal::host_from_id(id) {
+        Ok(host) => Some(host),
+        Err(e) => {
+            tracing::warn!("requested audio host {} unavailable: {e}", id.name());
+            None
+        }
+    }
+}
+
 pub fn set_preferred_output(id: Option<String>) {
     *PREFERRED.lock().unwrap_or_else(|e| e.into_inner()) = id;
 }
@@ -130,6 +147,9 @@ pub fn dead_end_warning(host: &str, choice: &PulseChoice) -> Option<String> {
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn system_host() -> cpal::Host {
+    if let Some(host) = forced_host() {
+        return host;
+    }
     static CHOSEN: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
     let id = *CHOSEN.get_or_init(|| {
         let candidates: Vec<std::path::PathBuf> =
@@ -176,7 +196,7 @@ pub fn system_host() -> cpal::Host {
 
 #[cfg(not(target_os = "linux"))]
 pub fn system_host() -> cpal::Host {
-    cpal::default_host()
+    forced_host().unwrap_or_else(cpal::default_host)
 }
 
 pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, String> {
@@ -274,6 +294,15 @@ mod tests {
                 Err(format!("{}: no such socket", p.display()))
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requested_host_wins_over_the_pulse_probe() {
+        set_host(Some(cpal::HostId::Alsa));
+        let chosen = system_host().id();
+        set_host(None);
+        assert_eq!(chosen, cpal::HostId::Alsa);
     }
 
     #[test]
