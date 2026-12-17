@@ -1066,7 +1066,6 @@ impl AudioThread {
         let _ = self.command_tx.send(DecodeCommand::Stop);
     }
 
-    /// Returns true once the audio thread's run function has returned.
     pub fn exited(&self) -> bool {
         self.handle
             .as_ref()
