@@ -269,3 +269,9 @@ fn the_audio_thread_and_the_feed_are_the_only_writers_of_played_media() {
         .collect();
     assert_eq!(names, vec!["ring_feed.rs".to_string()]);
 }
+
+#[test]
+#[ignore = "needs the stream retry fix"]
+fn an_http_reset_and_retry_never_offers_media_backwards() {
+    panic!("the stream retry from issue 2761 is not on this branch yet");
+}

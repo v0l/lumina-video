@@ -788,6 +788,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             },
             "audio": {
                 "null_output": options.null_audio,
+                "monotonic": {
+                    "backward_jumps": handle.played_order_violations(),
+                    "worst_jump_us": handle.played_order_worst_us(),
+                },
                 "available": handle.is_available(),
                 "device": output.as_ref().map(|o| o.device.clone()),
                 "underruns": output.as_ref().map(|o| o.underruns).unwrap_or(sync.underrun_count),

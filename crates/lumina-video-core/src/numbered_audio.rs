@@ -114,10 +114,7 @@ impl PlayedOrder {
             run.last = None;
             return;
         }
-        for frame in buffer.chunks_exact(NUMBERED_CHANNELS) {
-            let (Some(&left), Some(&right)) = (frame.first(), frame.get(1)) else {
-                continue;
-            };
+        for [left, right] in buffer.as_chunks::<NUMBERED_CHANNELS>().0.iter().copied() {
             let Some(n) = decode_frame(left, right) else {
                 continue;
             };
