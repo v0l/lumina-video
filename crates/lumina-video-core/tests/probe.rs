@@ -56,6 +56,7 @@ fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns()
             seconds: 25.0,
             null_audio: true,
             software: true,
+            pause_for: None,
         },
     )
     .expect("check");
@@ -125,6 +126,7 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
             seconds: 1.0,
             null_audio: true,
             software: true,
+            pause_for: None,
         },
     )
     .expect("check");

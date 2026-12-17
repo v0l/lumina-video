@@ -209,6 +209,165 @@ fn serve_inner(
     port
 }
 
+pub struct IdleServerStats {
+    pub connections: std::sync::atomic::AtomicUsize,
+    pub bytes_sent: std::sync::atomic::AtomicUsize,
+    pub idle_closes: std::sync::atomic::AtomicUsize,
+}
+
+pub struct IdleServer {
+    pub port: u16,
+    pub stats: Arc<IdleServerStats>,
+    stop: Arc<AtomicBool>,
+}
+
+impl IdleServer {
+    pub fn url(&self, name: &str) -> String {
+        format!("http://127.0.0.1:{}/{name}", self.port)
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn serve_idle(
+    root: PathBuf,
+    idle: Duration,
+    expire_after: Option<Duration>,
+) -> (IdleServer, Arc<AtomicBool>) {
+    serve_idle_dropping(root, idle, expire_after, None)
+}
+
+pub fn serve_idle_dropping(
+    root: PathBuf,
+    idle: Duration,
+    expire_after: Option<Duration>,
+    drop_after_bytes: Option<usize>,
+) -> (IdleServer, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle server");
+    let port = listener.local_addr().expect("idle server port").port();
+    listener.set_nonblocking(true).expect("idle server nonblocking");
+    let stats = Arc::new(IdleServerStats {
+        connections: std::sync::atomic::AtomicUsize::new(0),
+        bytes_sent: std::sync::atomic::AtomicUsize::new(0),
+        idle_closes: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = std::time::Instant::now();
+    let s = Arc::clone(&stats);
+    let st = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !st.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let root = root.clone();
+            let s = Arc::clone(&s);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/")
+                    .trim_start_matches('/')
+                    .split('?')
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                s.connections.fetch_add(1, Ordering::Relaxed);
+                let drop_limit = drop_after_bytes.filter(|_| s.connections.load(Ordering::Relaxed) == 1);
+                if let Some(at) = expire_after {
+                    if started.elapsed() >= at {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        return;
+                    }
+                }
+                let Ok(body) = std::fs::read(root.join(&path)) else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(head.as_bytes()).is_err() {
+                    return;
+                }
+                stream.set_nonblocking(true).ok();
+                let mut sent_here = 0usize;
+                for chunk in body.chunks(16 * 1024) {
+                    if drop_limit.is_some_and(|limit| sent_here >= limit) {
+                        return;
+                    }
+                    let mut at = 0usize;
+                    let mut progressed = std::time::Instant::now();
+                    while at < chunk.len() {
+                        match stream.write(&chunk[at..]) {
+                            Ok(0) => return,
+                            Ok(n) => {
+                                at += n;
+                                progressed = std::time::Instant::now();
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                if progressed.elapsed() >= idle {
+                                    s.idle_closes.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    s.bytes_sent.fetch_add(chunk.len(), Ordering::Relaxed);
+                    sent_here += chunk.len();
+                }
+                stream.set_nonblocking(false).ok();
+                let mut last = std::time::Instant::now();
+                stream.set_read_timeout(Some(Duration::from_millis(10))).ok();
+                loop {
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            return;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if last.elapsed() >= idle {
+                                s.idle_closes.fetch_add(1, Ordering::Relaxed);
+                                let _ = stream.set_read_timeout(None);
+                                let _ = stream.write_all(b"");
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Ok(_) => last = std::time::Instant::now(),
+                        Err(_) => {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (
+        IdleServer {
+            port,
+            stats,
+            stop: Arc::clone(&stop),
+        },
+        stop,
+    )
+}
+
 pub fn ffmpeg_available() -> bool {
     let missing = missing_fixture_encoder();
     if let Some(encoder) = &missing {

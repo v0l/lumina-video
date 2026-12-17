@@ -8,7 +8,7 @@ use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
 
 struct Parsed {
     command: String,
@@ -17,6 +17,7 @@ struct Parsed {
     seconds: f64,
     null_audio: bool,
     software: bool,
+    pause_for: Option<f64>,
     history: Option<std::path::PathBuf>,
     selection: GpuSelection,
 }
@@ -37,6 +38,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         seconds: 3.0,
         null_audio: false,
         software: false,
+        pause_for: None,
         history: None,
         selection: GpuSelection::default(),
     };
@@ -72,6 +74,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     .and_then(|v| v.parse().ok())
                     .filter(|s: &f64| *s > 0.0)
                     .ok_or("--seconds needs a positive number")?
+            }
+            "--pause-for" => {
+                p.pause_for = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|s: &f64| *s > 0.0)
+                        .ok_or("--pause-for needs a positive number of seconds")?,
+                )
             }
             "--gpu-bus" => {
                 p.selection.pci_bus = Some(it.next().ok_or("--gpu-bus needs a value")?.clone())
@@ -183,6 +193,7 @@ fn run(p: Parsed) -> ExitCode {
                 seconds: p.seconds,
                 null_audio: p.null_audio,
                 software: p.software,
+                pause_for: p.pause_for,
             },
         ),
     };

@@ -570,6 +570,102 @@ pub struct CheckOptions {
     pub seconds: f64,
     pub null_audio: bool,
     pub software: bool,
+    pub pause_for: Option<f64>,
+}
+
+enum PausePhase {
+    Playing,
+    Paused(Instant),
+    Resumed(Instant),
+    Done,
+}
+
+struct PauseWalk {
+    pause_for: Option<Duration>,
+    phase: PausePhase,
+    started_at: Option<Instant>,
+    last_pts: Option<Duration>,
+    first_after_resume: bool,
+    gap_after_resume: Option<Duration>,
+    backwards: u32,
+    frames_after_resume: u64,
+}
+
+const PAUSE_AFTER: Duration = Duration::from_secs(1);
+
+impl PauseWalk {
+    fn new(pause_for: Option<f64>) -> Self {
+        Self {
+            pause_for: pause_for.map(Duration::from_secs_f64),
+            phase: PausePhase::Playing,
+            started_at: None,
+            last_pts: None,
+            first_after_resume: false,
+            gap_after_resume: None,
+            backwards: 0,
+            frames_after_resume: 0,
+        }
+    }
+
+    fn total(&self) -> Duration {
+        self.pause_for.unwrap_or(Duration::ZERO)
+    }
+
+    fn holding(&self) -> bool {
+        matches!(self.phase, PausePhase::Paused(_))
+    }
+
+    fn step(&mut self, player: &mut crate::player::CorePlayer, played: Duration) {
+        let Some(pause_for) = self.pause_for else {
+            return;
+        };
+        match self.phase {
+            PausePhase::Playing if played >= PAUSE_AFTER => {
+                player.pause();
+                self.phase = PausePhase::Paused(Instant::now());
+            }
+            PausePhase::Paused(at) if at.elapsed() >= pause_for => {
+                player.play_with_muted(false);
+                let now = Instant::now();
+                self.started_at = Some(now);
+                self.first_after_resume = true;
+                self.phase = PausePhase::Resumed(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(&mut self, pts: Duration) {
+        if self.pause_for.is_none() {
+            return;
+        }
+        if self.last_pts.is_some_and(|last| pts < last) {
+            self.backwards += 1;
+        }
+        self.last_pts = Some(pts);
+        if let (PausePhase::Resumed(at), true) = (&self.phase, self.first_after_resume) {
+            self.gap_after_resume = Some(at.elapsed());
+            self.first_after_resume = false;
+            self.phase = PausePhase::Done;
+        }
+        if matches!(self.phase, PausePhase::Done) {
+            self.frames_after_resume += 1;
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self.pause_for {
+            None => Value::Null,
+            Some(d) => json!({
+                "pause_for_s": d.as_secs_f64(),
+                "resumed": self.started_at.is_some(),
+                "gap_after_resume_ms": self.gap_after_resume.map(|g| g.as_secs_f64() * 1000.0),
+                "monotonic": self.backwards == 0,
+                "backwards_steps": self.backwards,
+                "frames_after_resume": self.frames_after_resume,
+            }),
+        }
+    }
 }
 
 fn display_kind_label(k: DisplayKind) -> String {
@@ -713,7 +809,13 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut render_ms: Vec<f64> = Vec::new();
     let mut copied_frames = 0u64;
     let mut last_pts = Duration::ZERO;
-    while play_start.elapsed() < limit && !player.is_eos() {
+    let mut pause_state = PauseWalk::new(options.pause_for);
+    while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
+        pause_state.step(&mut player, play_start.elapsed());
+        if pause_state.holding() {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
         if Instant::now() > deadline {
             failure = Some("deadline passed before the clip ended".into());
             break;
@@ -729,6 +831,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         if first_frame_ms.is_none() {
             first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
+        pause_state.frame(frame.pts);
         last_pts = frame.pts;
         let import_started = Instant::now();
         match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
@@ -818,6 +921,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "hardware_disabled": hardware_disabled,
             "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
+            "pause": pause_state.json(),
             "first_frame_ms": first_frame_ms,
             "last_pts_s": last_pts.as_secs_f64(),
             "stage_timings_ms": {

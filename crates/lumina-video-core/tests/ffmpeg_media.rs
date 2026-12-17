@@ -298,6 +298,11 @@ fn audio_decoder_resamples_to_stereo_f32_on_mkv_and_mp4() {
     let mp4 = common::rich_mp4(&dir);
     for path in [&mkv, &mp4] {
         let mut a = AudioDecoder::new(path.to_str().unwrap(), 44_100).expect("audio open");
+        println!("metadata: {:?}", a.metadata());
+        match a.decode_next() {
+            Ok(s) => println!("first frame: {:?}", s.map(|s| (s.pts, s.channels, s.sample_rate, s.data.len()))),
+            Err(e) => println!("first frame err: {e}"),
+        }
         assert_eq!(a.metadata().sample_rate, 48_000);
         let mut frames = 0usize;
         let mut total = 0usize;
@@ -796,3 +801,240 @@ fn ten_bit_hevc_is_delivered_without_scaling_to_rgba() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+fn pause_ramp_mka(dir: &std::path::Path, seconds: u32, rate: u32) -> std::path::PathBuf {
+    let out = dir.join("pause-ramp.mka");
+    let source = format!("sine=frequency=440:sample_rate={rate}:duration={seconds}");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", &source])
+        .args(["-ar", rate.to_string().as_str(), "-ac", "2", "-channel_layout", "stereo", "-c:a", "pcm_s16le"])
+        .arg(&out)
+        .status()
+        .expect("ffmpeg to make the pause fixture");
+    assert!(status.success(), "ffmpeg failed to make the pause fixture");
+    let probe = std::process::Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "stream=sample_rate,channels",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&out)
+        .output()
+        .expect("ffprobe the pause fixture");
+    let info = String::from_utf8_lossy(&probe.stdout).trim().to_string();
+    assert!(
+        info.starts_with(&format!("{rate},2")),
+        "the fixture is {info}, expected {rate},2"
+    );
+    out
+}
+
+#[test]
+fn audio_across_a_long_pause_survives_the_servers_idle_close() {
+    use std::sync::atomic::Ordering;
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("pause-idle");
+    let source = pause_ramp_mka(&dir, 600, 48_000);
+    let pause = Duration::from_secs_f64(4.0);
+    let (server, stop) = common::serve_idle(dir.clone(), pause / 2, None);
+    let url = server.url("pause-ramp.mka");
+    let cleanup = || {
+        server.stop();
+        stop.store(true, Ordering::Relaxed);
+        std::fs::remove_dir_all(&dir).ok();
+    };
+
+    let setup_started = std::time::Instant::now();
+    let mut decoder = AudioDecoder::new(&url, 48_000).expect("audio open");
+    let setup = setup_started.elapsed();
+    let rate = decoder.metadata().sample_rate.max(1);
+    let packet_span = Duration::from_nanos(1_000_000_000 / u64::from(rate)) * 1024;
+    let fill_bound = setup + pause * 4;
+
+    let mut last_pts = Duration::ZERO;
+    let fill_deadline = std::time::Instant::now() + fill_bound;
+    while last_pts < pause {
+        if fill_deadline.elapsed() > fill_bound {
+            cleanup();
+            panic!("the fixture never reached {pause:?} of audio before the pause");
+        }
+        match decoder.decode_next() {
+            Ok(Some(s)) => {
+                if s.pts < last_pts {
+                    cleanup();
+                    panic!("the pts went backwards: {:?} after {last_pts:?}", s.pts);
+                }
+                last_pts = s.pts;
+            }
+            Ok(None) => {
+                cleanup();
+                panic!("the fixture ended before {pause:?} of audio");
+            }
+            Err(e) => {
+                let local = AudioDecoder::new(source.to_str().unwrap(), 48_000)
+                    .and_then(|mut d| d.decode_next().map(|s| s.map(|s| (s.pts, s.channels, s.sample_rate, s.data.len()))));
+                cleanup();
+                panic!("the first read failed: {e} at pts {last_pts:?}; the local file reads: {local:?}");
+            }
+        }
+    }
+
+    std::thread::sleep(pause + packet_span);
+
+    let mut played_after_resume = 0u64;
+    let resume_started = std::time::Instant::now();
+    let mut last_sample = resume_started;
+    let mut worst_gap = Duration::ZERO;
+    let mut last_pts_after = last_pts;
+    let sent_before_resume = server.stats.bytes_sent.load(Ordering::Relaxed);
+    let bytes_per_second = 2 * 2 * u64::from(rate);
+    let resume_target = Duration::from_secs(sent_before_resume as u64 / bytes_per_second) + pause;
+    while last_pts_after < resume_target {
+        match decoder.decode_next() {
+            Ok(Some(s)) => {
+                if s.pts < last_pts_after {
+                    cleanup();
+                    panic!("the pts went backwards after resume: {:?} after {last_pts_after:?}", s.pts);
+                }
+                last_pts_after = s.pts;
+                played_after_resume += 1;
+                worst_gap = worst_gap.max(last_sample.elapsed());
+                last_sample = std::time::Instant::now();
+            }
+            Ok(None) => break,
+            Err(e) => {
+                cleanup();
+                panic!(
+                    "the resume read after a {pause:?} pause failed with {e}: the closed idle connection was not recovered"
+                );
+            }
+        }
+    }
+    let rebuffer_bound = setup + packet_span * 8;
+    assert!(
+        worst_gap < rebuffer_bound,
+        "gap after resume {worst_gap:?} exceeds one rebuffer {rebuffer_bound:?}"
+    );
+    let closes = server.stats.idle_closes.load(Ordering::Relaxed);
+    let connections = server.stats.connections.load(Ordering::Relaxed);
+    cleanup();
+    assert!(
+        closes >= 1,
+        "the server never closed an idle connection, so the pause never crossed its timeout (connections {connections}, bytes sent {})",
+        server.stats.bytes_sent.load(Ordering::Relaxed)
+    );
+    assert!(
+        connections >= 2,
+        "the resume read never reopened the connection (connections {connections}, idle closes {closes})"
+    );
+    assert!(played_after_resume > 0, "no audio came after the resume");
+}
+
+#[test]
+fn audio_survives_a_connection_dropped_mid_stream_with_no_idle_time() {
+    use std::sync::atomic::Ordering;
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("drop-midstream");
+    pause_ramp_mka(&dir, 600, 48_000);
+    let drop_after = 1_000_000;
+    let (server, stop) =
+        common::serve_idle_dropping(dir.clone(), Duration::from_secs(600), None, Some(drop_after));
+    let url = server.url("pause-ramp.mka");
+    let cleanup = || {
+        server.stop();
+        stop.store(true, Ordering::Relaxed);
+        std::fs::remove_dir_all(&dir).ok();
+    };
+    let mut decoder = AudioDecoder::new(&url, 48_000).expect("audio open");
+    let target = Duration::from_secs(10);
+    let mut last_pts = Duration::ZERO;
+    while last_pts < target {
+        match decoder.decode_next() {
+            Ok(Some(s)) => {
+                if s.pts < last_pts {
+                    cleanup();
+                    panic!("the pts went backwards: {:?} after {last_pts:?}", s.pts);
+                }
+                last_pts = s.pts;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                cleanup();
+                panic!("the read failed at {last_pts:?} instead of reopening: {e}");
+            }
+        }
+    }
+    let connections = server.stats.connections.load(Ordering::Relaxed);
+    cleanup();
+    assert!(last_pts >= target, "stopped at {last_pts:?}");
+    assert!(connections >= 2, "no reopen happened (connections {connections})");
+}
+
+#[test]
+fn a_forbidden_resume_read_is_reported_as_expired_not_as_a_read_failure() {
+    use std::sync::atomic::Ordering;
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("pause-expired");
+    pause_ramp_mka(&dir, 600, 48_000);
+    let expires_after = Duration::from_secs_f64(1.0);
+    let (server, stop) = common::serve_idle(dir.clone(), expires_after / 2, Some(expires_after));
+    let url = server.url("pause-ramp.mka");
+    let cleanup = || {
+        server.stop();
+        stop.store(true, Ordering::Relaxed);
+        std::fs::remove_dir_all(&dir).ok();
+    };
+
+    let mut decoder = AudioDecoder::new(&url, 48_000).expect("audio open");
+    let fill_bound = Duration::from_millis(200) * 10;
+    let mut last_pts = Duration::ZERO;
+    let fill_deadline = std::time::Instant::now() + fill_bound;
+    while last_pts < Duration::from_millis(200) {
+        if fill_deadline.elapsed() > fill_bound {
+            cleanup();
+            panic!("the fixture never reached 200 ms of audio");
+        }
+        match decoder.decode_next() {
+            Ok(Some(s)) => last_pts = s.pts,
+            Ok(None) => {
+                cleanup();
+                panic!("the fixture ended before 200 ms of audio");
+            }
+            Err(e) => {
+                cleanup();
+                panic!("the first read failed: {e}");
+            }
+        }
+    }
+    std::thread::sleep(expires_after * 2);
+    let result = loop {
+        match decoder.decode_next() {
+            Ok(Some(_)) => continue,
+            other => break other,
+        }
+    };
+    cleanup();
+    match result {
+        Err(e) => assert!(
+            e.is_expired(),
+            "the 403 after the pause was reported as {e:?}, it must be AudioError::Expired so the app can re-resolve the url"
+        ),
+        Ok(sample) => panic!("the 403 after the pause was ignored, decode_next returned {sample:?}"),
+    }
+}
+
