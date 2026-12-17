@@ -347,10 +347,12 @@ impl AudioHandle {
         crate::audio_tap::AudioTap::new(shared)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
     pub(crate) fn tap_generation(&self) -> u64 {
         self.inner.sample_tap_generation.load(Ordering::Acquire)
     }
 
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
     pub(crate) fn attached_tap(&self) -> Option<Arc<crate::audio_tap::TapShared>> {
         self.inner
             .sample_tap

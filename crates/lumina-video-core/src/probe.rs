@@ -851,6 +851,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     if hardware_disabled {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     }
+    #[cfg(feature = "device-audio")]
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
@@ -1130,6 +1131,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     })
 }
 
+#[cfg(feature = "device-audio")]
 pub fn measure_audio(
     seconds_per_size: u64,
     history_file: Option<&std::path::Path>,
@@ -1159,6 +1161,14 @@ pub fn measure_audio(
             "saved": history_file.is_some(),
         }),
     })
+}
+
+#[cfg(not(feature = "device-audio"))]
+pub fn measure_audio(
+    _seconds_per_size: u64,
+    _history_file: Option<&std::path::Path>,
+) -> Result<Report, String> {
+    Err("measure-audio needs the device-audio feature".into())
 }
 
 fn percentiles(samples: &[f64]) -> Value {

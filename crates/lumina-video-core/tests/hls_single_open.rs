@@ -1,6 +1,10 @@
 #![cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 
 mod common;

@@ -889,6 +889,10 @@ impl CorePlayer {
         self.variant_height = height;
     }
 
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    ))]
     fn audio_url(&self) -> String {
         self.opened_url
             .lock()

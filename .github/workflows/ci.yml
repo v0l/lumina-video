@@ -64,6 +64,8 @@ jobs:
       - run: bash scripts/check-ffmpeg-license.sh "$PWD/ffmpeg-lgpl"
       - run: cargo clippy --package lumina-video-core --package lumina-video --package lumina-video-demo --package lumina-video-passthrough --all-targets --all-features -- -D warnings
       - run: cargo clippy --package lumina-video-core --no-default-features -- -D warnings
+      - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features hwmedia,ffmpeg -- -D warnings
+      - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features ffmpeg -- -D warnings
 
   test-linux:
     name: Test (Linux)
