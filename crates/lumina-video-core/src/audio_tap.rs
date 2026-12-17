@@ -20,6 +20,7 @@ pub(crate) struct TapShared {
     mask: usize,
     capacity_frames: usize,
     written: AtomicU64,
+    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
     floor: AtomicU64,
     seq: AtomicU64,
     published: AtomicU64,
@@ -53,6 +54,7 @@ impl TapShared {
             mask: len - 1,
             capacity_frames,
             written: AtomicU64::new(0),
+            #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
             floor: AtomicU64::new(0),
             seq: AtomicU64::new(0),
             published: AtomicU64::new(0),
@@ -66,16 +68,17 @@ impl TapShared {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio"))))]
     pub(crate) fn publish_count(&self) -> u64 {
         self.publishes.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio"))))]
     pub(crate) fn written_samples(&self) -> u64 {
         self.written.load(Ordering::Relaxed)
     }
 
+    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
     #[inline]
     pub(crate) fn push(&self, sample: f32) {
         let at = self.written.load(Ordering::Relaxed);
@@ -85,11 +88,13 @@ impl TapShared {
         self.written.store(at + 1, Ordering::Release);
     }
 
+    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
     pub(crate) fn restart(&self) {
         self.floor
             .store(self.written.load(Ordering::Relaxed), Ordering::Relaxed);
     }
 
+    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
     pub(crate) fn publish(&self, sample_rate: u32, channels: u32, end_media_us: u64, speed: f32) {
         #[cfg(test)]
         self.publishes.fetch_add(1, Ordering::Relaxed);
