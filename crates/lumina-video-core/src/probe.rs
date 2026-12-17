@@ -238,6 +238,16 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "device-audio")]
+fn audio_host_name() -> String {
+    crate::audio_output::system_host().id().name().to_string()
+}
+
+#[cfg(not(feature = "device-audio"))]
+fn audio_host_name() -> String {
+    "none".to_string()
+}
+
 #[cfg(not(feature = "device-audio"))]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
     unread.push("audio sinks: built without device audio".into());
@@ -340,7 +350,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
                 "software": software_json(),
             },
             "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
-            "audio": { "sinks": sinks, "eld": elds },
+            "audio": { "host": audio_host_name(), "sinks": sinks, "eld": elds },
             "unread": unread,
         }),
     }

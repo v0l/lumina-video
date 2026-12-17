@@ -35,7 +35,7 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 # Linux zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
-cpal = { workspace = true, optional = true }
+cpal = { workspace = true, optional = true, features = ["pulseaudio"] }
 libc = { version = "0.2" }
 libloading = "0.8"
 pollster = "0.4"
@@ -123,7 +123,6 @@ tokio = { workspace = true }
 default = ["ffmpeg", "device-audio"]
 ffmpeg = ["dep:ffmpeg-next"]
 device-audio = ["dep:cpal"]
-pulse-audio = ["device-audio", "cpal/pulseaudio"]
 hwmedia = ["dep:hwmedia"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 

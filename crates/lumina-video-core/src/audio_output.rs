@@ -127,7 +127,7 @@ pub fn dead_end_warning(host: &str, choice: &PulseChoice) -> Option<String> {
     None
 }
 
-#[cfg(feature = "pulse-audio")]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn system_host() -> cpal::Host {
     static CHOSEN: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
@@ -144,10 +144,9 @@ pub fn system_host() -> cpal::Host {
             unsafe { std::env::set_var("PULSE_SERVER", format!("unix:{}", path.display())) };
         }
         let hosts = cpal::available_hosts();
-        let pulse_listed = hosts.contains(&cpal::HostId::PulseAudio);
         let mut chosen = cpal::default_host().id();
         let mut rejected: Vec<String> = Vec::new();
-        if pulse_listed {
+        {
             match &choice {
                 PulseChoice::Unavailable(reasons) => {
                     rejected.push(format!("PulseAudio: no server socket ({})", reasons.join("; ")));
@@ -161,8 +160,6 @@ pub fn system_host() -> cpal::Host {
                     }
                 },
             }
-        } else {
-            rejected.push("PulseAudio: not built into this binary".to_string());
         }
         let name = chosen.name();
         tracing::info!("Audio host {name} chosen from {hosts:?}, PulseAudio server {choice:?}");
@@ -177,7 +174,7 @@ pub fn system_host() -> cpal::Host {
     cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
 }
 
-#[cfg(not(feature = "pulse-audio"))]
+#[cfg(not(target_os = "linux"))]
 pub fn system_host() -> cpal::Host {
     cpal::default_host()
 }
