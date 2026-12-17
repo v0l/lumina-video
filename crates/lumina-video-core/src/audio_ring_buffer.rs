@@ -81,6 +81,7 @@ struct RingBufferShared {
     flush_generation: AtomicU64,
     seen_generation: AtomicU64,
     applied_generation: AtomicU64,
+    write_generation: AtomicU64,
     flush_pos: AtomicUsize,
     rate_changes: [AtomicU64; RATE_QUEUE_LEN],
     rate_head: AtomicUsize,
@@ -175,6 +176,7 @@ pub fn audio_ring_buffer(config: RingBufferConfig) -> (RingBufferProducer, RingB
         flush_generation: AtomicU64::new(0),
         seen_generation: AtomicU64::new(0),
         applied_generation: AtomicU64::new(0),
+        write_generation: AtomicU64::new(0),
         flush_pos: AtomicUsize::new(0),
         rate_changes: std::array::from_fn(|_| AtomicU64::new(0)),
         rate_head: AtomicUsize::new(0),
@@ -206,6 +208,14 @@ impl RingBufferProducer {
             .store(s.write_pos.load(Ordering::Relaxed), Ordering::Relaxed);
         // Generation increment is the Release point — consumer's Acquire sees prefilled=false
         s.flush_generation.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn write_generation(&self) -> u64 {
+        self.shared.write_generation.load(Ordering::Acquire)
+    }
+
+    pub fn flush_generation(&self) -> u64 {
+        self.shared.flush_generation.load(Ordering::Acquire)
     }
 
     pub fn release_prefill(&self) {
@@ -250,6 +260,7 @@ impl RingBufferProducer {
         // Snapshot write position (we are the only writer)
         let wp = s.write_pos.load(Ordering::Relaxed);
         let rp = s.read_pos.load(Ordering::Acquire);
+        let started = s.flush_generation.load(Ordering::Acquire);
 
         // Check for overflow (write would pass consumer)
         let fill_after_write = wp.wrapping_add(len).wrapping_sub(rp);
@@ -267,6 +278,7 @@ impl RingBufferProducer {
 
         // Advance write position (makes samples visible to consumer)
         s.write_pos.store(wp.wrapping_add(len), Ordering::Release);
+        s.write_generation.store(started, Ordering::Release);
 
         s.total_written.fetch_add(len as u64, Ordering::Relaxed);
 

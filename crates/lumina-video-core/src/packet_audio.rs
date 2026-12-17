@@ -233,6 +233,7 @@ impl NullOutput {
         let _ = std::thread::Builder::new()
             .name("lumina-null-audio".into())
             .spawn(move || {
+                let tap_handle = handle.clone();
                 let mut pump = crate::audio_pump::OutputPump::new(
                     consumer,
                     handle,
@@ -243,13 +244,20 @@ impl NullOutput {
                 let mut buffer = Vec::new();
                 while !s.load(Ordering::Acquire) {
                     std::thread::sleep(Self::TICK);
+                    if s.load(Ordering::Acquire) {
+                        break;
+                    }
                     let now = std::time::Instant::now();
                     owed += now.duration_since(last).as_secs_f64() * per_sec;
                     last = now;
                     let frames = owed.floor() as usize;
                     owed -= frames as f64;
                     buffer.resize(frames * usize::from(OUTPUT_CHANNELS), 0.0f32);
+                    let flushes_before = tap_handle.flushes_applied();
                     pump.fill_with(&mut buffer, p.load(Ordering::Acquire), |v| v);
+                    if let Some(tap) = tap_handle.played_tap() {
+                        tap(&buffer, tap_handle.flushes_applied() - flushes_before);
+                    }
                 }
             });
         NullOutput { playing, stop }
@@ -412,7 +420,7 @@ mod tests {
             a.handle().audio_base_pts(),
             Some(Duration::from_millis(1500))
         );
-        assert_eq!(a.fill_level(), 2048 * 2);
+        assert_eq!(a.fill_level(), 2032 * 2);
         assert!(a.has_room());
     }
 

@@ -177,6 +177,7 @@ impl OutputPump {
                 self.consumed = 0;
                 self.reported = 0;
                 self.handle.reset_samples_played();
+                self.handle.note_flush_applied();
                 self.consumer.acknowledge_flush();
                 None
             }

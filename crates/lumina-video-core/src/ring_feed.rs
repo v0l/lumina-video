@@ -14,12 +14,14 @@ pub struct RingFeed {
     producer: RingBufferProducer,
     handle: AudioHandle,
     rate: u32,
+    generation: u64,
     awaiting_first: bool,
     overflow_at_epoch: Option<u64>,
     expected_start: Option<Duration>,
     lead_remaining: usize,
     held: VecDeque<AudioSamples>,
     channels: usize,
+    floor: Option<u64>,
 }
 
 impl RingFeed {
@@ -28,12 +30,14 @@ impl RingFeed {
             producer,
             handle,
             rate,
+            generation: 0,
             awaiting_first: true,
             overflow_at_epoch: None,
             expected_start: None,
             lead_remaining: 0,
             held: VecDeque::new(),
             channels: 2,
+            floor: None,
         }
     }
 
@@ -61,19 +65,36 @@ impl RingFeed {
                 let n = n.min(self.lead_remaining);
                 self.producer.write(&vec![0.0f32; n]);
                 self.lead_remaining -= n;
-            } else if let Some(block) = self.held.pop_front() {
-                self.producer.write(&block.data);
+            } else if let Some(block) = self.held.front_mut() {
+                let channels = self.channels.max(1);
+                let whole = room / channels * channels;
+                if whole == 0 {
+                    break;
+                }
+                if block.data.len() <= whole {
+                    self.producer.write(&block.data);
+                    self.held.pop_front();
+                } else {
+                    let rest = block.data.split_off(whole);
+                    self.producer.write(&block.data);
+                    block.data = rest;
+                    break;
+                }
             } else {
                 break;
             }
         }
     }
 
+    fn refused_for_lack_of_room(&self) -> bool {
+        !self.held.is_empty() && self.room() == 0
+    }
+
     pub fn sink_consumed_nothing(&mut self) -> Option<String> {
         self.handle.playback_epoch()?;
         let m = self.producer.metrics();
         let baseline = *self.overflow_at_epoch.get_or_insert(m.overflow_count);
-        (m.total_read == 0 && m.overflow_count > baseline).then(|| {
+        (m.total_read == 0 && (m.overflow_count > baseline || self.refused_for_lack_of_room())).then(|| {
             format!(
                 "the output took no audio while {} samples were offered past a full buffer",
                 m.capacity_samples
@@ -98,8 +119,16 @@ impl RingFeed {
     }
 
     pub fn write(&mut self, samples: &AudioSamples) {
-        let trimmed;
+        let mut trimmed;
         let samples = match self.trim_before_start(samples) {
+            Trim::Drop => return,
+            Trim::Keep => samples,
+            Trim::From(t) => {
+                trimmed = t;
+                &trimmed
+            }
+        };
+        let samples = match self.trim_behind_media(samples) {
             Trim::Drop => return,
             Trim::Keep => samples,
             Trim::From(t) => {
@@ -128,12 +157,47 @@ impl RingFeed {
                 None => self.handle.set_audio_base_pts(samples.pts),
             }
         }
-        if self.lead_remaining > 0 || !self.held.is_empty() {
+        self.handle.note_played(self.generation, samples.media_us());
+        if self.lead_remaining == 0 && self.held.is_empty() && samples.data.len() <= self.room() {
+            self.producer.write(&samples.data);
+        } else {
             self.held.push_back(samples.clone());
             self.service();
-        } else {
-            self.producer.write(&samples.data);
         }
+    }
+
+    fn trim_behind_media(&mut self, samples: &AudioSamples) -> Trim {
+        let seen = samples.media_end_us();
+        let floor = match self.floor {
+            None => {
+                self.floor = Some(seen);
+                return Trim::Keep;
+            }
+            Some(floor) if floor > seen => {
+                self.floor = Some(seen);
+                return Trim::Keep;
+            }
+            Some(floor) => floor,
+        };
+        if samples.media_end_us() < floor {
+            return Trim::Drop;
+        }
+        let start = samples.media_us();
+        if start >= floor {
+            self.floor = Some(samples.media_end_us());
+            return Trim::Keep;
+        }
+        let channels = usize::from(samples.channels).max(1);
+        let seconds_per_sample = 1_000_000.0 / f64::from(samples.sample_rate.max(1));
+        let skip = ((floor - start) as f64 / seconds_per_sample).ceil() as usize * channels;
+        let skip = skip.min(samples.data.len());
+        tracing::debug!("dropping {skip} samples that repeat media already offered");
+        Trim::From(AudioSamples {
+            data: samples.data.get(skip..).map(<[f32]>::to_vec).unwrap_or_default(),
+            sample_rate: samples.sample_rate,
+            channels: samples.channels,
+            pts: samples.pts + Duration::from_micros((skip / channels) as u64 * 1_000_000 / u64::from(samples.sample_rate.max(1))),
+        })
     }
 
     fn trim_before_start(&self, samples: &AudioSamples) -> Trim {
@@ -169,6 +233,8 @@ impl RingFeed {
         self.lead_remaining = 0;
         self.handle.set_audio_lead(Duration::ZERO);
         self.held.clear();
+        self.floor = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn finish(&self) {
@@ -223,6 +289,17 @@ mod tests {
         }
     }
 
+    fn tagged(start_frame: usize, frames: usize) -> AudioSamples {
+        AudioSamples {
+            data: (0..frames * 2)
+                .map(|i| (start_frame * 2 + i) as f32)
+                .collect(),
+            sample_rate: 48_000,
+            channels: 2,
+            pts: Duration::from_nanos(start_frame as u64 * 1_000_000_000 / 48_000),
+        }
+    }
+
     #[test]
     fn a_sink_that_takes_nothing_is_reported_once_the_buffer_overflows() {
         let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
@@ -231,13 +308,16 @@ mod tests {
         });
         let handle = AudioHandle::new();
         let mut f = RingFeed::new(producer, handle.clone(), 48_000);
-        handle.start_playback_epoch();
         f.write(&block(Duration::from_secs(5), 100));
+        handle.start_playback_epoch();
         assert_eq!(f.sink_consumed_nothing(), None);
-        for _ in 0..40 {
-            f.write(&block(Duration::from_secs(5), 100));
+        for n in 0..40u64 {
+            f.write(&block(Duration::from_millis(5000 + n * 100), 100));
         }
-        assert!(f.sink_consumed_nothing().is_some());
+        assert!(
+            f.sink_consumed_nothing().is_some(),
+            "a full ring the output never reads is reported"
+        );
     }
 
     #[test]
@@ -316,5 +396,49 @@ mod tests {
         let f = feed();
         assert_eq!(f.set_speed(2.0), 24_000);
         assert_eq!(f.set_speed(0.5), 96_000);
+    }
+
+    #[test]
+    fn a_block_from_an_earlier_media_time_than_what_was_already_offered_is_dropped() {
+        let mut f = feed();
+        let handle = f.handle().clone();
+        handle.start_playback_epoch();
+        f.write(&tagged(0, 100));
+        f.write(&tagged(200, 100));
+        let offered = f.metrics().total_written;
+        f.write(&tagged(50, 100));
+        assert_eq!(
+            f.metrics().total_written - offered,
+            200,
+            "a repeat on its own timeline plays from its start"
+        );
+        assert_eq!(handle.played_order_violations(), 1);
+    }
+
+    #[test]
+    fn a_block_that_straddles_what_was_already_offered_keeps_only_the_part_after_it() {
+        let mut f = feed();
+        f.write(&tagged(0, 100));
+        f.write(&tagged(150, 200));
+        let offered = f.metrics().total_written;
+        f.write(&tagged(100, 400));
+        assert_eq!(
+            f.metrics().total_written - offered,
+            300,
+            "the part behind the floor is not offered twice"
+        );
+        assert_eq!(f.handle().played_order_violations(), 0);
+    }
+
+    #[test]
+    fn a_flush_starts_the_media_time_floor_again() {
+        let mut f = feed();
+        let handle = AudioHandle::new();
+        handle.start_playback_epoch();
+        f.write(&tagged(200, 100));
+        f.flush();
+        f.write(&tagged(0, 100));
+        assert!(f.metrics().total_written > 0);
+        assert_eq!(handle.played_order_violations(), 0);
     }
 }

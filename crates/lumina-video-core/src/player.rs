@@ -826,6 +826,28 @@ impl CorePlayer {
         &self.frame_queue
     }
 
+    pub fn stop_and_join_threads(&mut self) {
+        if let Some(ref mut thread) = self.decode_thread {
+            thread.stop();
+        }
+        #[cfg(all(
+            feature = "ffmpeg",
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
+        ))]
+        if let Some(mut audio_thread) = self.audio_thread.take() {
+            audio_thread.stop_and_join();
+        }
+        if let Some(handle) = self.init_thread.take() {
+            self.init_cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = handle.join();
+        }
+    }
+
     /// Returns the decode thread if active.
     pub fn decode_thread(&self) -> Option<&DecodeThread> {
         self.decode_thread.as_ref()
@@ -1094,28 +1116,8 @@ impl CorePlayer {
         }
     }
 
-    /// Stops the decode thread and joins the init thread (called during cleanup).
     fn stop(&mut self) {
-        if let Some(ref thread) = self.decode_thread {
-            thread.stop();
-        }
-        #[cfg(all(
-            feature = "ffmpeg",
-            any(
-                all(target_os = "linux", feature = "device-audio"),
-                target_os = "macos",
-                target_os = "windows"
-            )
-        ))]
-        if let Some(ref audio_thread) = self.audio_thread {
-            audio_thread.stop();
-        }
-        // Join init thread if still running to avoid leaking the handle
-        if let Some(handle) = self.init_thread.take() {
-            self.init_cancel
-                .store(true, std::sync::atomic::Ordering::Release);
-            let _ = handle.join();
-        }
+        self.stop_and_join_threads();
     }
 }
 

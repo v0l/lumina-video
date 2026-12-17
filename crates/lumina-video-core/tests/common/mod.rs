@@ -507,6 +507,25 @@ pub fn scratch_dir(name: &str) -> PathBuf {
     dir
 }
 
+pub fn numbered_audio_clip(dir: &Path, name: &str, seconds: u32) -> Option<PathBuf> {
+    let out = dir.join(format!("{name}.mkv"));
+    let audio = format!(
+        "aevalsrc=0.3*sin(2*PI*440*t)+0.1*sin(2*PI*4000*t):s=48000:d={seconds}"
+    );
+    let ok = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", &format!("testsrc2=s=320x180:r=25:d={seconds}")])
+        .args(["-f", "lavfi", "-i", &audio])
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k"])
+        .args(["-shortest"])
+        .arg(&out)
+        .status()
+        .ok()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    ok.then_some(out)
+}
+
 pub fn two_audio_formats_mp4(dir: &Path, languages: [&str; 2]) -> PathBuf {
     let out = dir.join(format!("audio-{}-{}.mp4", languages[0], languages[1]));
     let status = Command::new("ffmpeg")

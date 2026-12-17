@@ -98,6 +98,7 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
     assert!(j["av_sync"]["samples"].is_u64());
     assert!(j["audio"]["underruns"].is_u64());
     assert_eq!(j["audio"]["null_output"], true);
+    assert_eq!(j["audio"]["monotonic"]["backward_jumps"], 0);
     assert_eq!(j["decode_path"], "Some(Software)");
     assert_eq!(j["plan"]["video"]["colour_path"], "TenBitInHalfFloat");
     let _ = std::fs::remove_file(clip);

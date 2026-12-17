@@ -115,12 +115,21 @@ struct AudioHandleInner {
     output_delay_us: AtomicU64,
     user_delay_us: AtomicI64,
     underruns: AtomicU64,
+    played_media_us: AtomicU64,
+    played_generation: AtomicU64,
+    played_order_violations: AtomicU64,
+    played_order_worst_us: AtomicU64,
+    played_first_us: AtomicU64,
     meter_frames: AtomicU64,
     meter_rms_milli: AtomicU32,
     meter_peak_milli: AtomicU32,
     output_name: std::sync::Mutex<Option<String>>,
     status: std::sync::Mutex<AudioStatus>,
+    played_tap: std::sync::Mutex<Option<PlayedTap>>,
+    flushes_applied: AtomicU64,
 }
+
+pub type PlayedTap = Arc<dyn Fn(&[f32], u64) + Send + Sync>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioStatus {
@@ -183,11 +192,18 @@ impl AudioHandle {
                 output_delay_us: AtomicU64::new(0),
                 user_delay_us: AtomicI64::new(0),
                 underruns: AtomicU64::new(0),
+                played_media_us: AtomicU64::new(0),
+                played_generation: AtomicU64::new(0),
+                played_order_violations: AtomicU64::new(0),
+                played_order_worst_us: AtomicU64::new(0),
+                played_first_us: AtomicU64::new(u64::MAX),
                 meter_frames: AtomicU64::new(0),
                 meter_rms_milli: AtomicU32::new(0),
                 meter_peak_milli: AtomicU32::new(0),
                 output_name: std::sync::Mutex::new(None),
                 status: std::sync::Mutex::new(AudioStatus::default()),
+                played_tap: std::sync::Mutex::new(None),
+                flushes_applied: AtomicU64::new(0),
             }),
         }
     }
@@ -298,12 +314,71 @@ impl AudioHandle {
         })
     }
 
+    pub fn set_played_tap(&self, tap: Option<PlayedTap>) {
+        *self
+            .inner
+            .played_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = tap;
+    }
+
+    pub fn played_tap(&self) -> Option<PlayedTap> {
+        self.inner
+            .played_tap
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn note_flush_applied(&self) {
+        self.inner.flushes_applied.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn flushes_applied(&self) -> u64 {
+        self.inner.flushes_applied.load(Ordering::Acquire)
+    }
+
     pub fn underruns(&self) -> u64 {
         self.inner.underruns.load(Ordering::Relaxed)
     }
 
     pub fn set_underruns(&self, count: u64) {
         self.inner.underruns.store(count, Ordering::Relaxed);
+    }
+
+    pub fn note_played(&self, generation: u64, media_us: u64) {
+        if generation != self.inner.played_generation.load(Ordering::Acquire) {
+            self.inner.played_generation.store(generation, Ordering::Release);
+            self.reset_played_order();
+        }
+        let last = self.inner.played_media_us.load(Ordering::Relaxed);
+        if media_us < last {
+            let step = (last - media_us).max(self.inner.played_order_worst_us.load(Ordering::Relaxed));
+            self.inner.played_order_worst_us.store(step, Ordering::Relaxed);
+            self.inner.played_order_violations.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.inner.played_media_us.store(media_us, Ordering::Relaxed);
+        if media_us < self.inner.played_first_us.load(Ordering::Relaxed) {
+            self.inner.played_first_us.store(media_us, Ordering::Relaxed);
+        }
+    }
+
+    pub fn played_first_media_us(&self) -> Option<u64> {
+        let first = self.inner.played_first_us.load(Ordering::Relaxed);
+        (first != u64::MAX).then_some(first)
+    }
+
+    pub fn played_last_media_us(&self) -> u64 {
+        self.inner.played_media_us.load(Ordering::Relaxed)
+    }
+
+    pub fn played_order_violations(&self) -> u64 {
+        self.inner.played_order_violations.load(Ordering::Relaxed)
+    }
+
+    pub fn played_order_worst_us(&self) -> u64 {
+        self.inner.played_order_worst_us.load(Ordering::Relaxed)
     }
 
     pub fn set_output_name(&self, name: Option<String>) {
@@ -489,6 +564,7 @@ impl AudioHandle {
         self.inner
             .audio_base_pts_us_plus1
             .store(us.saturating_add(1), Ordering::Relaxed);
+        self.reset_played_order();
     }
 
     pub fn set_audio_lead(&self, lead: Duration) {
@@ -656,6 +732,7 @@ impl AudioHandle {
     pub fn start_playback_epoch(&self) {
         self.inner.samples_played.store(0, Ordering::Release);
         self.reset_speed_anchor();
+        self.reset_played_order();
 
         let now_us = self.inner.wall.now_us();
         self.inner.fastest_speed_bits.store(self.speed().to_bits(), Ordering::Relaxed);
@@ -700,16 +777,28 @@ impl AudioHandle {
     /// Clears the playback epoch (for seek/stop).
     pub fn clear_playback_epoch(&self) {
         self.inner.playback_epoch_us.store(0, Ordering::Release);
+        self.reset_played_order();
+    }
+
+    fn reset_played_order(&self) {
+        self.inner.played_first_us.store(u64::MAX, Ordering::Release);
+        self.inner.played_media_us.store(0, Ordering::Release);
+        self.inner.played_order_worst_us.store(0, Ordering::Release);
     }
 
     // ========================================================================
     // Sample-based position tracking (callback-accurate)
     // ========================================================================
 
-    /// Sets the audio format for sample-to-time conversion.
     pub fn set_audio_format(&self, sample_rate: u32, channels: u32) {
+        let channels = u32::from(channels.max(1) as u16);
+        let changed = self.inner.sample_rate.load(Ordering::Relaxed) != sample_rate
+            || self.inner.channels.load(Ordering::Relaxed) != channels;
         self.inner.sample_rate.store(sample_rate, Ordering::Relaxed);
         self.inner.channels.store(channels, Ordering::Relaxed);
+        if changed {
+            self.reset_played_order();
+        }
     }
 
     /// Returns the current audio channel count used for sample accounting.
@@ -739,6 +828,7 @@ impl AudioHandle {
     pub fn reset_samples_played(&self) {
         self.inner.samples_played.store(0, Ordering::Relaxed);
         self.reset_speed_anchor();
+        self.reset_played_order();
     }
 
     pub fn samples_played_duration(&self) -> Duration {
@@ -778,6 +868,19 @@ pub struct AudioSamples {
     pub channels: u16,
     /// Presentation timestamp
     pub pts: Duration,
+}
+
+impl AudioSamples {
+    pub fn media_us(&self) -> u64 {
+        self.pts.as_micros() as u64
+    }
+
+    pub fn media_end_us(&self) -> u64 {
+        let channels = usize::from(self.channels).max(1);
+        let rate = f64::from(self.sample_rate.max(1));
+        let frames = self.data.len() / channels;
+        (self.media_us() as f64 + frames as f64 * 1_000_000.0 / rate) as u64
+    }
 }
 
 impl std::fmt::Debug for AudioSamples {
