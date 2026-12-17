@@ -28,6 +28,8 @@ pub(crate) struct TapShared {
     sample_rate: AtomicU32,
     channels: AtomicU32,
     speed_bits: AtomicU32,
+    #[cfg(test)]
+    publishes: AtomicU64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -59,7 +61,14 @@ impl TapShared {
             sample_rate: AtomicU32::new(0),
             channels: AtomicU32::new(0),
             speed_bits: AtomicU32::new(1.0f32.to_bits()),
+            #[cfg(test)]
+            publishes: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn publish_count(&self) -> u64 {
+        self.publishes.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -82,6 +91,8 @@ impl TapShared {
     }
 
     pub(crate) fn publish(&self, sample_rate: u32, channels: u32, end_media_us: u64, speed: f32) {
+        #[cfg(test)]
+        self.publishes.fetch_add(1, Ordering::Relaxed);
         let seq = self.seq.load(Ordering::Relaxed);
         self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
         fence(Ordering::Release);
