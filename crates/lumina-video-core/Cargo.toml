@@ -13,6 +13,7 @@ bytemuck = { version = "1.14", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
+base64 = "0.22"
 hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "4addad640b1147cf48f14c33d01aaa61d800e9f3", optional = true, features = ["wgpu"] }
 
 # Android native decoder + zero-copy
