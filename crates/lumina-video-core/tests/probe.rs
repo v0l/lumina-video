@@ -331,6 +331,99 @@ fn plan_follows_the_modes_and_channel_limit_the_app_hands_it() {
     let _ = std::fs::remove_file(clip);
 }
 
+fn film_rate_clip(tag: &str, seconds: u32, first_pts: u32) -> Option<std::path::PathBuf> {
+    let ext = if first_pts > 0 { "ts" } else { "mkv" };
+    let path = std::env::temp_dir().join(format!(
+        "lumina-probe-film-{tag}-{}.{ext}",
+        std::process::id()
+    ));
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("testsrc2=s=320x180:r=24000/1001:d={seconds}"))
+        .args(["-f", "lavfi", "-i"])
+        .arg(format!("sine=frequency=440:sample_rate=48000:duration={seconds}"))
+        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24"])
+        .args(["-c:a", "ac3", "-ac", "2"]);
+    if first_pts > 0 {
+        cmd.args(["-output_ts_offset", &first_pts.to_string(), "-f", "mpegts"]);
+    }
+    let ok = cmd.arg(&path).status().ok()?.success();
+    ok.then_some(path)
+}
+
+const SINK_CALLBACK_FRAMES: [u32; 3] = [240, 1024, 3072];
+
+fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, frames: u32) {
+    let report = check(
+        clip.to_str().unwrap(),
+        &CheckOptions {
+            probe: ProbeOptions {
+                start_secs,
+                null_audio_frames: Some(frames),
+                ..masked()
+            },
+            seconds: 4.0,
+            null_audio: true,
+            software: true,
+            pause_for: None,
+            prepared: false,
+        },
+    )
+    .expect("check");
+    let j = &report.json;
+    let case = format!("start {start_secs} s, {frames} frame callbacks");
+    let video = &j["video"];
+    let source_fps = video["source_fps"].as_f64().expect("source_fps");
+    let period_ms = 1000.0 / source_fps;
+    let callback_ms = j["audio"]["largest_callback_ms"].as_f64().expect("callback");
+    assert!(
+        callback_ms >= f64::from(frames) * 1000.0 / 48_000.0,
+        "{case}: the sink ran {callback_ms} ms callbacks"
+    );
+    assert_eq!(video["frames_never_shown"], 0, "{case}: {video}");
+    let p50 = video["interval_p50_ms"].as_f64().expect("p50");
+    assert!(
+        (p50 - period_ms).abs() <= period_ms / 4.0,
+        "{case}: frames {period_ms:.1} ms apart are shown {p50:.1} ms apart: {video}"
+    );
+    let shown_fps = video["shown_fps"].as_f64().expect("shown_fps");
+    let shown = video["frames_shown"].as_f64().expect("frames_shown");
+    assert!(
+        (shown_fps - source_fps).abs() <= 2.0 * source_fps / shown,
+        "{case}: shown {shown_fps:.2} fps of a {source_fps:.2} fps source: {video}"
+    );
+    assert!(
+        j["last_pts_s"].as_f64().expect("last pts") >= start_secs,
+        "{case}: {j}"
+    );
+}
+
+#[test]
+fn a_film_rate_stream_whose_first_pts_is_4569_s_is_shown_at_the_source_cadence_on_every_sink_callback_size() {
+    lavapipe();
+    let Some(clip) = film_rate_clip("far", 8, 4569) else {
+        common::fixture_failed("ffmpeg could not make the film rate clip");
+        return;
+    };
+    for frames in SINK_CALLBACK_FRAMES {
+        assert_shown_at_the_source_cadence(&clip, 0.0, frames);
+    }
+    let _ = std::fs::remove_file(clip);
+}
+
+#[test]
+fn a_film_rate_resume_far_into_a_file_is_shown_at_the_source_cadence_on_every_sink_callback_size() {
+    lavapipe();
+    let Some(clip) = film_rate_clip("resume", 40, 0) else {
+        common::fixture_failed("ffmpeg could not make the film rate clip");
+        return;
+    };
+    for frames in SINK_CALLBACK_FRAMES {
+        assert_shown_at_the_source_cadence(&clip, 30.0, frames);
+    }
+    let _ = std::fs::remove_file(clip);
+}
+
 fn probe_binary() -> Option<std::path::PathBuf> {
     if let Some(bin) = std::env::var_os("LUMINA_PROBE_BIN") {
         return Some(bin.into());

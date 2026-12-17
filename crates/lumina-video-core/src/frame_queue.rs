@@ -1626,7 +1626,14 @@ fn audio_thread_main(
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
         handle.set_available(true);
         handle.set_output_name(Some("null".to_string()));
-        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0);
+        let period = match buffer_policy.forced {
+            Some(crate::audio_buffer::BufferChoice::Fixed(frames)) => {
+                Duration::from_secs_f64(f64::from(frames) / f64::from(device_sample_rate))
+            }
+            _ => crate::packet_audio::NULL_OUTPUT_PERIOD,
+        };
+        let output =
+            crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0, period);
         (Box::new(output), producer, 2)
     } else {
         match AudioPlayer::new_ring_buffer_with_channels(

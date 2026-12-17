@@ -37,6 +37,7 @@ pub struct ProbeOptions {
     pub sink_max_channels: Option<u32>,
     pub start_secs: f64,
     pub variant_height: Option<u32>,
+    pub null_audio_frames: Option<u32>,
 }
 
 pub struct Report {
@@ -912,6 +913,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    if let Some(frames) = options.probe.null_audio_frames {
+        player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
+            crate::audio_buffer::BufferChoice::Fixed(frames),
+        ));
+    }
     player.set_variant_height(options.probe.variant_height);
     player.init_decoder();
     let init_deadline = Instant::now() + Duration::from_secs(60);
@@ -1157,6 +1163,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             },
             "audio": {
                 "null_output": options.null_audio,
+                "largest_callback_ms": handle.largest_callback().as_secs_f64() * 1000.0,
                 "monotonic": {
                     "backward_jumps": handle.played_order_violations(),
                     "worst_jump_us": handle.played_order_worst_us(),
