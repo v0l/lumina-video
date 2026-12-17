@@ -6424,8 +6424,6 @@ pub mod windows {
         height: u32,
         format: wgpu::TextureFormat,
     ) -> Result<wgpu::Texture, ZeroCopyError> {
-        use windows::core::Interface;
-
         if shared_handle.is_invalid() {
             return Err(ZeroCopyError::InvalidResource(
                 "Shared handle is invalid".to_string(),

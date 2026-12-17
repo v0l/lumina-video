@@ -1,6 +1,6 @@
 # FFmpeg as the software fallback and the universal demuxer
 
-Status: decision record, slice 1 of issue 2159. Nothing in the code changes with this document.
+Status: decision record, slice 1 of the FFmpeg migration. Slices 2 to 8 implemented it; the results are in sections 11 to 19.
 
 Facts below were read from origin/main at 34ce31c, from the published crates, and from this machine. Anything not read or measured is listed under Unknowns.
 
@@ -136,7 +136,7 @@ pub struct DecodePathInfo {
 }
 ```
 
-`VideoDecoderBackend` gains `fn decode_path(&self) -> DecodePathInfo` with a default of `Hardware` for the platform decoders that only have a hardware path. `VideoPlayer` forwards it and also emits a `DecodePathChanged` event so the app can show it without polling. Software means FFmpeg. The `Software` value carries no codec library name; the reason string carries the detail.
+`VideoDecoderBackend` gains `fn decode_path(&self) -> DecodePathInfo` with a default derived from `hw_accel_type()` (hardware when it names one, software otherwise). `VideoPlayer::decode_path()` forwards it; there is no change event, so an app that wants to show it reads it when it needs it. Software means FFmpeg. The `Software` value carries no codec library name; the reason string carries the detail.
 
 States per stream:
 
@@ -168,7 +168,7 @@ Each is filed as an issue in this repo, goal g1, backlog, in this order.
 
 PR 76 (drop FFmpeg on macOS) and PR 77 (hwmedia) are not touched by this plan. Slice 2 reads PR 77 but does not merge it. The decision about PR 76 belongs to the owner.
 
-## 11. Slice 2 results (issue 2162)
+## 11. Slice 2 results: the FFmpeg media backend
 
 Built from the FFmpeg release tarballs with `--disable-gpl --disable-nonfree --disable-version3 --enable-shared --disable-programs --disable-avdevice --disable-avfilter --disable-postproc --disable-everything` plus the demuxer, decoder, parser and protocol lists of section 4, on this machine (3 jobs).
 
@@ -184,13 +184,13 @@ The `ffmpeg_media` integration tests (8 tests: software decode, tracks, chapters
 Decisions that changed while writing the module:
 
 1. Software frames leave the decoder as planar YUV 4:2:0 or NV12 when FFmpeg produces them, and only other pixel formats go through swscale to RGBA. This avoids a CPU colour conversion in the common case.
-2. HLS variants are read from the libavformat programs (`variant_bitrate` metadata). Selecting a variant only records the choice for now. The bandwidth switcher is slice 2163.
-3. Speed is recorded and validated in the decoder. Applying it to audio (resampling) and the clock is done where the audio thread lives, in slice 2163.
+2. HLS variants are read from the libavformat programs (`variant_bitrate` metadata). Selecting a variant only records the choice for now. The bandwidth switcher is slice 3.
+3. Speed is recorded and validated in the decoder. Applying it to audio (resampling) and the clock is done where the audio thread lives, in slice 3.
 4. `FallbackDecoder` takes the hardware factory and the capability query as inputs, so the hardware backend (hwmedia or a platform decoder) is plugged in by the platform wiring and is not linked by this slice.
 
-Not yet measured: the performance gate of section 8. Slice 2 adds no path that replaces an existing one by default (GStreamer on Linux uses FFmpeg only when it cannot open a file), so there is nothing to compare yet. The first paired numbers are taken in slice 2163, where the default changes.
+Not yet measured: the performance gate of section 8. Slice 2 adds no path that replaces an existing one by default (GStreamer on Linux uses FFmpeg only when it cannot open a file), so there is nothing to compare yet. The first paired numbers are taken in slice 3, where the default changes.
 
-## 12. Slice 3 results (issue 2163): the Linux switch
+## 12. Slice 3 results: the Linux switch
 
 Bases: the diff stat of this slice is 16 files, +1435/-109, against 23c4097 (the trait refactor head). Against 4fd917d (slice 2 head) it is 16 files, +2839/-1049. Against origin/main (34ce31c) the whole branch so far is 20 files, +3996/-491.
 
@@ -207,7 +207,7 @@ Gates on this head: `cargo fmt --all -- --check` clean, `clippy -D warnings` cle
 
 ### Paired measurements
 
-Machine: AMD Ryzen Threadripper 9960X, 48 threads, kernel 6.12, release build of `examples/playback_bench`, two 30 s 1080p30 H.264 files with AAC audio (`testsrc2`, 6 Mb/s, one in MP4 and one in MKV, made with ffmpeg), 12 s per run, muted fake audio sink, no display. `scripts/bench-playback.sh` alternates the backends in the orders GStreamer, FFmpeg, GStreamer and FFmpeg, GStreamer, FFmpeg, so every round holds an A/A pair (the two runs of the same backend) as the spread. The load average (1 minute) is printed beside every run in the raw files; it was 5 to 15 on 48 threads during these runs (the machine was shared; the first single run at load 42 is not used). Rows are medians with the min to max range.
+Machine: AMD Ryzen Threadripper 9960X, 48 threads, kernel 6.12, release build of `examples/playback_bench`, two 30 s 1080p30 H.264 files with AAC audio (`testsrc2`, 6 Mb/s, one in MP4 and one in MKV, made with ffmpeg), 12 s per run, no display and no sound card check (the player opens the real audio device when one exists). `scripts/bench-playback.sh` alternates the backends in the orders GStreamer, FFmpeg, GStreamer and FFmpeg, GStreamer, FFmpeg, so every round holds an A/A pair (the two runs of the same backend) as the spread. The load average (1 minute) is printed beside every run in the raw files; it was 5 to 15 on 48 threads during these runs (the machine was shared; the first single run at load 42 is not used). Rows are medians with the min to max range.
 
 GStreamer here picks the NVIDIA NVDEC decoder by default, the files decode on the GPU and the frames come back to the CPU. To compare software with software the second table sets `GST_PLUGIN_FEATURE_RANK` to zero for the NVIDIA and VA decoders, so GStreamer uses libav software decode. FFmpeg has no hardware path in this slice, so it is software in both tables.
 
@@ -256,9 +256,9 @@ The GStreamer figure leaves out its plugin directory and the avcodec copy inside
 
 One failure mode found while measuring: before frames were paced, FFmpeg ran far ahead of the audio clock and the scheduler held frames back, which showed as media time running at about 2.2 times wall time. The pacing in `MediaVideoDecoder` fixed that. The A/V gap after the fix was not measured with a real audio device.
 
-Open after this slice: hardware decode first on Linux (hwmedia provider, issue 2017 after the user's rebase), the DMABuf path for FFmpeg frames, a real audio device run, the HLS tests were only run against the system FFmpeg 7.1.5 (the 6.1 and 7.1 minimal builds were only run against the `ffmpeg_media` tests), and the removal of the GStreamer path in slice 2168.
+Open after this slice: hardware decode first on Linux (a hwmedia provider, after the hwmedia branch is rebased onto this one), the DMABuf path for FFmpeg frames, a real audio device run, the HLS tests were only run against the system FFmpeg 7.1.5 (the 6.1 and 7.1 minimal builds were only run against the `ffmpeg_media` tests), and the removal of the GStreamer path in slice 8.
 
-## 13. Slice 4 results (issue 2164): macOS and Windows wiring
+## 13. Slice 4 results: macOS and Windows wiring
 
 Bases: the code and docs of this slice are 5ac4327 against d89bc4d (the slice 3 head). Everything runs on one tree; the Mac and the Windows box each got a copy of the final or the previous commit, as stated per run below.
 
@@ -271,7 +271,7 @@ What changed:
 5. `CorePlayer::decode_path()` exposes the `DecodePathInfo` of the chosen decoder, and the bench prints it.
 6. The integration tests `ffmpeg_media` and `hls_adaptive` now run on all three platforms.
 
-Boxes: both were reachable. Mac: M1 Pro, macOS 26, Homebrew FFmpeg 9.1, 10 cores, built with `CARGO_BUILD_JOBS=3`, headless, the build directory is deleted afterwards. Windows: Ryzen 5 3600 with 32 GB, Windows 11 24H2, MSVC, the `rdpuser` account over ssh (its RDP session was left disconnected and untouched), built against the BtbN LGPL shared FFmpeg 9.1 (no GPL, no nonfree; DLLs next to the exe) and LLVM 20.1.8 for bindgen, both installed under `C:\Users\rdpuser\lumina-2159`.
+Boxes: both were reachable. Mac: M1 Pro, macOS 26, Homebrew FFmpeg 9.1, 10 cores, built with `CARGO_BUILD_JOBS=3`, headless, the build directory is deleted afterwards. Windows: Ryzen 5 3600 with 32 GB, Windows 11 24H2, MSVC, over ssh (its RDP session was left disconnected and untouched), built against a prebuilt LGPL shared FFmpeg 9.1 (this one is LGPL version 3, which section 19 explains) and LLVM for bindgen, all installed in a throwaway directory.
 
 Gates, with the host load beside each:
 
@@ -316,9 +316,9 @@ Reading the numbers:
 3. Dropped frames: the Media Foundation run drops 2 (MP4) or 1 (MKV) frames and has a 100 ms largest gap; its output also reports a media span of 24.6 s in 12 s of wall time and 15 fps for the MKV, so that decoder's timestamps do not advance at wall speed in this bench. I did not investigate why; treat the Windows native frame counts, rates and gaps as unverified, and do not read them as a defect or a win for either side.
 4. FFmpeg never ran a hardware decode on either box (the `decode_path` line says `Software` with the reason `no hardware decoder on this platform`), which is correct for this slice: the native decoders are the hardware paths there, and FFmpeg is only the fallback.
 
-Not measured on either box, so unverified: audio output through a real device (the fake sink variable `EGUI_VID_FAKE_AUDIO` is only read by the Linux GStreamer path, so on the Mac and Windows boxes the cpal output was opened for real, but whether sound came out was not checked), seek latency, a forced fallback (Media Foundation or AVFoundation failing mid stream), the FFmpeg path inside the egui demo, and a build of FFmpeg that is LGPL only on macOS (the Mac used the Homebrew build; slice 2166 builds the pinned LGPL one).
+Not measured on either box, so unverified: audio output through a real device (the player opened the cpal output for real on the Mac and Windows boxes, but whether sound came out was not checked), seek latency, a forced fallback (Media Foundation or AVFoundation failing mid stream), the FFmpeg path inside the egui demo, and a build of FFmpeg that is LGPL only on macOS (the Mac used the Homebrew build; slice 6 builds the pinned LGPL one).
 
-## 14. Slice 5 results (issue 2165): MoQ video decode off GStreamer
+## 14. Slice 5 results: MoQ video decode off GStreamer
 
 Bases: the slice is ac4a412 against 330d2be (the slice 4 head).
 
@@ -342,9 +342,9 @@ Not verified:
 3. Linux hardware decode for MoQ: there is no hardware provider yet, so the decode path is software with the reason `no hardware decoder on this platform`. The old GStreamer path never ran either.
 4. Audio on MoQ is unchanged (`moq_audio.rs` already used its own Opus and AAC decoders).
 
-Filed while working: issue 2220, the core test `linux_media::tests::variant_fetch_gives_up_on_silent_server` fails with a rustls provider panic when the `moq` feature is on (also on 330d2be, so not caused by this slice; it passes without `moq`).
+Found while working: the core test `linux_media::tests::variant_fetch_gives_up_on_silent_server` fails with a rustls provider panic when the `moq` feature is on (also on 330d2be, so not caused by this slice; it passes without `moq`).
 
-## 14. Slice 5 results (issue 2165): the MoQ decoder off GStreamer
+## 14. Slice 5 results, second part: the MoQ decoder off GStreamer
 
 Bases: against 330d2be (the slice 4 head), commit ac4a412 on this branch.
 
@@ -357,11 +357,11 @@ What changed:
 
 Tests: `raw_access_units_decode_with_catalog_extradata_and_no_reorder_delay` (core, 50 access units from a real MP4, every unit returns a frame, timestamps 0 to 1960 ms increasing); in `lumina-video` the codec name mapping, the Annex B check, `live_decoder_drops_leading_delta_frames_then_decodes_every_access_unit`, `a_resync_waits_for_the_next_keyframe` and `avc_data_without_parameter_sets_is_not_fed_to_the_decoder`.
 
-Gates: Linux `cargo fmt --all -- --check` clean, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean, `lumina-video-core` suite single threaded 122 unit, 11 ffmpeg_media, 4 hls_adaptive and the rest, 0 failed; `lumina-video` with `--features moq` 61 unit tests passed in the lib (load average 20 on 48 threads). macOS on the committed head: core suite 121 unit, 11 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 0 failed, and `lumina-video --features moq --lib` 56 passed (the live decoder module is not compiled on macOS), load 5.9 to 8.0 on 10 cores. Windows: `ffmpeg_media` 11 passed. The `moq` feature does not compile on Windows at all, before or after this change (the worker module is gated to macOS, Linux and Android), filed as issue 2224, so the live decoder is untested there.
+Gates: Linux `cargo fmt --all -- --check` clean, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean, `lumina-video-core` suite single threaded 122 unit, 11 ffmpeg_media, 4 hls_adaptive and the rest, 0 failed; `lumina-video` with `--features moq` 61 unit tests passed in the lib (load average 20 on 48 threads). macOS on the committed head: core suite 121 unit, 11 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 0 failed, and `lumina-video --features moq --lib` 56 passed (the live decoder module is not compiled on macOS), load 5.9 to 8.0 on 10 cores. Windows: `ffmpeg_media` 11 passed. The `moq` feature does not compile on Windows at all, before or after this change (the worker module is gated to macOS, Linux and Android), so the live decoder is untested there.
 
-Not measured, so unverified: a run against a live MoQ relay (no relay or publisher was available here, so the full path from the network to the screen was not exercised, only the decoder fed real access units), decode latency per frame, CPU use against the GStreamer pipeline, H.265, VP9 and AV1 streams, and hardware decode (no hardware provider exists until the hwmedia work lands). Also found and filed as 2220: a core network test fails when the `moq` feature is on because rustls has two providers; it fails the same way before this change.
+Not measured, so unverified: a run against a live MoQ relay (no relay or publisher was available here, so the full path from the network to the screen was not exercised, only the decoder fed real access units), decode latency per frame, CPU use against the GStreamer pipeline, H.265, VP9 and AV1 streams, and hardware decode (no hardware provider exists until the hwmedia work lands). Also found: a core network test fails when the `moq` feature is on because rustls has two providers; it fails the same way before this change.
 
-## 15. Slice 6 results (issue 2166): CI and release with the LGPL FFmpeg
+## 15. Slice 6 results: CI and release with the LGPL FFmpeg
 
 Bases: dabfff3 against 0f6510e (the slice 5 head): 15 files, +771/-322.
 
@@ -402,11 +402,11 @@ Not run, so unverified:
 4. The flake: `nix` is not installed here, so `flake.nix` was not evaluated.
 5. A real LGPL only FFmpeg on Windows from source: `build-ffmpeg.sh` with `--toolchain=msvc` inside MSYS2 has not been run (the Windows runs used the BtbN LGPL build).
 
-## 16. Slice 7 results (issue 2167): tests off GStreamer
+## 16. Slice 7 results: tests off GStreamer
 
 Bases: ab92373 against 3d3d47b (the slice 6 head).
 
-What was left. After slices 3 and 5 the only test that named a GStreamer type was `tests/split_av_hls.rs` (it opened `ZeroCopyGStreamerDecoder` and skipped itself when the `vapostproc` element was missing, which is every machine without VA-API, including this one: it had not run here). Every other integration test already goes through `CorePlayer`, `MediaVideoDecoder` or the provider traits. A search of `tests`, the examples and the demo for `gstreamer`, `linux_video`, `linux_media`, `ZeroCopyGStreamer` finds nothing else; the remaining users are in `src` and are listed for slice 2168.
+What was left. After slices 3 and 5 the only test that named a GStreamer type was `tests/split_av_hls.rs` (it opened `ZeroCopyGStreamerDecoder` and skipped itself when the `vapostproc` element was missing, which is every machine without VA-API, including this one: it had not run here). Every other integration test already goes through `CorePlayer`, `MediaVideoDecoder` or the provider traits. A search of `tests`, the examples and the demo for `gstreamer`, `linux_video`, `linux_media`, `ZeroCopyGStreamer` finds nothing else; the remaining users are in `src` and are listed for slice 8.
 
 What changed:
 
@@ -420,7 +420,7 @@ Gates, with the load beside each: Linux (load 19 to 34 on 48 threads) fmt clean,
 
 Not verified: the 130 unit tests on Windows were run on the earlier and the final tree of this slice but the full Windows suite (hls_download, hls_offset) is not built there; the Linux only suites `hls_variants` and `media_info` do not run on macOS or Windows.
 
-## 17. Slice 8 results (issue 2168): GStreamer removed
+## 17. Slice 8 results: GStreamer removed
 
 Bases: db5e200 against 41a238f (the slice 7 head). The code half of this slice was committed as 377f1e9 (17 files, +149/-5997 against 41a238f) and the docs and packaging half as db5e200.
 
@@ -448,43 +448,111 @@ The screenshot showed the colour bars at 0:02 of 0:30 with the seek bar. The log
 
 Gates, with the load beside each: Linux (load 40 to 70 on 48 threads, so the timings are not comparable with earlier slices) fmt clean, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo; core suite single threaded 118 unit, 12 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 2 split_av_hls, 0 failed (the 4 unit tests that went were the GStreamer probe tests); `lumina-video` with `moq` 61 unit, 0 failed. macOS (copy of db5e200, load 4 to 8): core suite 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 2 split_av_hls, the 8 `macos_media_info` cases, and `lumina-video` with `moq` 56 unit, 0 failed. The GStreamer removal touches only Linux gated code, `Cargo.toml` and docs, so the Windows suite was not rerun for this slice; the last Windows run is slice 7.
 
-The hwmedia branch (issue 2017). Read only: `git merge-tree` of this branch against `issue-2017-shortest-path-hardware-decode-in-lumina` (merge base 34ce31c) reports conflicts in `Cargo.lock`, both `Cargo.toml`, `lumina-video-core/src/lib.rs`, `player.rs`, `linux_video.rs`, `linux_media.rs` (deleted here, modified there), `split_av_hls.rs`, `media/mod.rs`, `moq_decoder.rs` and `video_player.rs`. They are the files both sides changed; none of them was resolved or tried. What that branch needs from the GStreamer files and what I kept: it gates the GStreamer modules behind a `gstreamer` feature (now removed, so its `cfg(feature = "gstreamer")` lines and the `[features] gstreamer` entry in both manifests become dead and should be deleted when it rebases); it adds `audio_policy` hooks inside `linux_media.rs` (`decoder_present` asks GStreamer element names), which will need an FFmpeg decoder query instead; its `hwmedia_video::HwmediaDecoder` entry and the `hwmedia` feature do not touch the files I deleted, and `CorePlayer::open` there tries hwmedia first, which is compatible with the FFmpeg path here as the fallback. Its tests `frame_pacing`, `hls_offset`, `hls_variants`, `media_info`, `split_av_hls` are gated on `feature = "gstreamer"` and will need the same port as slices 3 and 7. The entry points it exposes (`HwmediaDecoder`, `poll_new_frame`, `Arc<VideoFrame>`) are untouched.
+The hwmedia branch. Read only: `git merge-tree` of this branch against the hwmedia branch (merge base 34ce31c) reports conflicts in `Cargo.lock`, both `Cargo.toml`, `lumina-video-core/src/lib.rs`, `player.rs`, `linux_video.rs`, `linux_media.rs` (deleted here, modified there), `split_av_hls.rs`, `media/mod.rs`, `moq_decoder.rs` and `video_player.rs`. They are the files both sides changed; none of them was resolved or tried. What that branch needs from the GStreamer files and what I kept: it gates the GStreamer modules behind a `gstreamer` feature (now removed, so its `cfg(feature = "gstreamer")` lines and the `[features] gstreamer` entry in both manifests become dead and should be deleted when it rebases); it adds `audio_policy` hooks inside `linux_media.rs` (`decoder_present` asks GStreamer element names), which will need an FFmpeg decoder query instead; its `hwmedia_video::HwmediaDecoder` entry and the `hwmedia` feature do not touch the files I deleted, and `CorePlayer::open` there tries hwmedia first, which is compatible with the FFmpeg path here as the fallback. Its tests `frame_pacing`, `hls_offset`, `hls_variants`, `media_info`, `split_av_hls` are gated on `feature = "gstreamer"` and will need the same port as slices 3 and 7. The entry points it exposes (`HwmediaDecoder`, `poll_new_frame`, `Arc<VideoFrame>`) are untouched.
 
 Not verified: the Windows suite after this slice; the flatpak, deb and rpm builds with the new dependency lists; `nix` evaluation of the flake; the buffer underruns noted above.
 
-## 18. Final report of the series (issues 2159 to 2168, 2220, 2225, 2228)
+## 18. Final report of the series
 
-End state: local `main` equals the branch `issue-2159-ffmpeg-as-the-one-software-fallback-and`. Nothing was pushed, no PR was opened, origin and the hwmedia worktree (issue 2017) were not touched. The user opens the one PR and does the rebase of 2017.
+End state: local `main` equals the migration branch. Nothing was pushed here and the hwmedia branch was not touched. The maintainer opens the pull request and rebases the hwmedia branch.
 
 Bases of every diff stat. Each slice against the head of the previous one, and the whole series against origin/main 34ce31c:
 
-| Slice | Issue | Base | Head | Stat |
-|---|---|---|---|---|
-| 1 decision record | 2159 | 34ce31c | 8983d4c | docs only |
-| 2 `ffmpeg_media`, `DecodePath` | 2162 | 8983d4c | 4fd917d | in section 11 |
-| 3 Linux switch | 2163 | 4fd917d | d89bc4d | main at d89bc4d against 34ce31c: 23 files, +4115/-491 |
-| 4 macOS and Windows | 2164 | d89bc4d | 330d2be | 15 files, +490/-706 |
-| 5 MoQ decode | 2165 | 330d2be | 0f6510e | 8 files, +562/-849 |
-| 6 CI and release | 2166 | 0f6510e | 3d3d47b | 17 files, +849/-322 |
-| 7 tests | 2167 | 3d3d47b | 41a238f | 3 files, +117/-22 |
-| 8 remove GStreamer | 2168 | 41a238f | ef5cccc | 28 files, +235/-6196 |
-| final review fixes | 2159 | ef5cccc | the head of this branch | the files named in the next paragraph |
-| whole series | 2159 | 34ce31c | the head of this branch | see the number printed in the final reply |
+| Slice | Base | Head | Stat |
+|---|---|---|---|
+| 1 decision record | 34ce31c | 8983d4c | docs only |
+| 2 `ffmpeg_media`, `DecodePath` | 8983d4c | 4fd917d | in section 11 |
+| 3 Linux switch | 4fd917d | d89bc4d | main at d89bc4d against 34ce31c: 23 files, +4115/-491 |
+| 4 macOS and Windows | d89bc4d | 330d2be | 15 files, +490/-706 |
+| 5 MoQ decode | 330d2be | 0f6510e | 8 files, +562/-849 |
+| 6 CI and release | 0f6510e | 3d3d47b | 17 files, +849/-322 |
+| 7 tests | 3d3d47b | 41a238f | 3 files, +117/-22 |
+| 8 remove GStreamer | 41a238f | ef5cccc | 28 files, +235/-6196 |
+| final review fixes | ef5cccc | the head of this branch | the files named in the next paragraph |
+| whole series | 34ce31c | the head of this branch | 80 files, +8005/-8554 when the review fixes were recorded |
 
 The final review fixes: the words GStreamer reworded in place in `audio.rs`, `frame_queue.rs`, `sync_metrics.rs`, `video.rs`, `zero_copy.rs`, `moq/worker.rs` and `NATIVE_AV_SYNC.md`; the new test `tests/no_gstreamer.rs` that scans every `crates/*/src` file for the word (it failed first on 28 lines, then passed); four `//` comments that existed on origin/main in the demo and that the formatter had moved were removed along with two doc comments I had added in `video_decoder.rs` and `video_player.rs`.
 
-Final gates on the head of this branch, with load: Linux fmt clean, guard script exit 0, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean. Core suite single threaded: 118 unit, 12 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 1 no_gstreamer, 2 split_av_hls, 0 failed. `lumina-video` with `moq`: 61 unit, 8 and 3 integration, 0 failed. macOS (copy of the head, load 3 to 5 on 10 cores): core suite 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 1 no_gstreamer, 2 split_av_hls and the 8 macos_media_info cases, 0 failed; `lumina-video` with `moq` 56 unit, 0 failed. Windows (BtbN LGPL FFmpeg 9.1, CPU load 11 to 48 percent, the RDP session stayed disconnected): `cargo test -p lumina-video-core --features windows-native-video` all test targets pass (130 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 no_gstreamer, 2 split_av_hls, 9 windows_media_info) and one doctest fails: `video::WindowsGpuSurface (line 171)` imports `lumina_video` from the core crate. That doc example is unchanged since origin/main and only compiles on Windows with the feature, so it was never run before; filed as 2228. All the Mac and Windows trees and installers were deleted afterwards.
+Final gates on the head of this branch, with load: Linux fmt clean, guard script exit 0, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean. Core suite single threaded: 118 unit, 12 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 1 no_gstreamer, 2 split_av_hls, 0 failed. `lumina-video` with `moq`: 61 unit, 8 and 3 integration, 0 failed. macOS (copy of the head, load 3 to 5 on 10 cores): core suite 121 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 iosurface import, 1 no_gstreamer, 2 split_av_hls and the 8 macos_media_info cases, 0 failed; `lumina-video` with `moq` 56 unit, 0 failed. Windows (BtbN LGPL FFmpeg 9.1, CPU load 11 to 48 percent, the RDP session stayed disconnected): `cargo test -p lumina-video-core --features windows-native-video` all test targets pass (130 unit, 12 ffmpeg_media, 4 hls_adaptive, 9 hls_download, 1 hls_offset, 1 no_gstreamer, 2 split_av_hls, 9 windows_media_info) and one doctest fails: `video::WindowsGpuSurface (line 171)` imports `lumina_video` from the core crate. That doc example is unchanged since origin/main and only compiles on Windows with the feature, so it was never run before. All the Mac and Windows trees and installers were deleted afterwards.
 
 Open items, none of which I could do here:
 
 1. Run the GitHub Actions workflows of slice 6 (`ci.yml`, `package-ffmpeg.yml`, `release-linux.yml`, `release-macos.yml`, `release-windows.yml`). Only `actionlint` ran. They need a push.
 2. `scripts/build-ffmpeg.sh` has not run on Windows (MSYS2 with `--toolchain=msvc`, Schannel).
 3. The deb, rpm and flatpak builds, the macOS bundle step, and `nix` evaluation of `flake.nix`.
-4. Issue 2220: a core network test panics in rustls when `moq` is on and both crates are tested in one cargo command.
-5. Issue 2228: the Windows doctest above.
-6. Issue 2225: a second writer resumed after server restarts and committed my working tree several times.
-7. The rebase of the hwmedia branch (issue 2017) onto this branch: 12 conflicting files listed in section 17, the `gstreamer` feature gates and the `audio_policy` hook to move to an FFmpeg query.
+4. A core network test panics in rustls when `moq` is on and both crates are tested in one cargo command.
+5. The Windows doctest above.
+6. The rebase of the hwmedia branch onto this branch: 12 conflicting files listed in section 17, the `gstreamer` feature gates and the `audio_policy` hook to move to an FFmpeg query.
 8. Not measured at any point: audible audio on any platform, seek latency, a live MoQ relay end to end, hardware decode (there is no Linux hardware provider until hwmedia lands), H.265, VP9 and AV1 live streams, and Windows native Media Foundation timestamps in the bench.
+
+## 19. Review fixes (PR 78 review, 17 inline comments and 2 blockers, 13 majors)
+
+Base for every figure here: 4acab0c, the head the review read. The commits after it are `9f5f234` to `7feed63` (31 commits, 37 files, +1766/-197 against 4acab0c). Against origin/main 34ce31c the whole branch is 80 files, +8005/-8554.
+
+Each finding has a test that failed first unless the table says otherwise.
+
+| Finding | Fix | Test (red before, green after) |
+|---|---|---|
+| B1 Android `moq` did not compile | cfg guards of the live decoder now match its module; Android and iOS keep the placeholder path; the CI Android job also checks `--features moq` | `cargo ndk check -p lumina-video --features moq`: 3 errors before, clean after (a cross target build cannot be a host unit test) |
+| B2 drop hangs on a stalled network read | interrupt callback tied to a stop flag, 15 s read timeout for network inputs, `stop()` raises the flag | `tests/stall.rs` (25 s timeout before, 5 s after), `ffmpeg_media` cancel and timeout unit tests |
+| M1 audio clock jumps on speed change | the clock keeps an anchor and scales only samples played after it | 3 unit tests in `audio.rs` |
+| M2 clock at speed squared after a seek | the device rate is recorded, not the resampled rate | `reseed_audio_clock` test: 14 s before, 12 s after |
+| M3 audio demuxer pulls the wrong variant | the audio side opens the cheapest program, the track list follows it, the default track wins inside it | `tests/hls_audio_requests.rs` (counts HTTP requests after open), 3 unit tests |
+| M4 half applied variant switch | state is rolled back and the ABR pinned back when the resume seek is refused; an automatic switch error no longer stops playback | 4 unit tests with fake providers |
+| M5, M6 audio only programs as variants, shared renditions lost | `variant_map` keeps programs with video; one `audio_track_indices` helper | 4 unit tests |
+| M7, M8 no software AV1, no DASH | `--enable-libdav1d --enable-libxml2` in the shared configure line and the flatpak, and the build refuses to finish without `CONFIG_DASH_DEMUXER` and `CONFIG_LIBDAV1D_DECODER`; `supports()` refuses the hardware only `av1` decoder | 3 unit tests, 5 script checks in `scripts/tests/ffmpeg-scripts.sh` |
+| M9 Windows FFmpeg was LGPL v3 | see below | script checks |
+| M10 MSVC not found from MSYS2 | `vcvars64.bat` environment exported before the shell, `binutils` installed, `cl` checked; the GNU `link` is detected by its banner | run for real on the Windows box |
+| M11 no LGPL text in bundles | `COPYING.LGPLv2.1` is installed into the prefix and copied next to `THIRD_PARTY_LICENSES` by every workflow | 4 script checks |
+| M12 gradient fallback reported success | `FfmpegDecoder::new` returns an error without the feature; the pattern is `test_pattern` only | 2 unit tests (no default features) |
+| M13 unsafe without SAFETY, enum transmute | SAFETY comments; the pixel format comes from libavutil's own table | 3 unit tests, one scans the file and was shown to fail when a comment is removed |
+| m1 track published before accepted | the audio thread publishes after `select_track` succeeds | unit test |
+| m3 `playback_bench` on Windows | the Windows helper only compiles with `windows-native-video` | Windows build |
+| m4 bench compares a decoder with itself | the script refuses it on Linux | 2 script checks |
+| m5 guard skips Cargo.toml | it scans `Cargo.toml` and `crates` | script check |
+| m7 unverified source tarball | `build-ffmpeg.sh` always verifies a pinned hash and fails without one | 2 script checks |
+| m8 flatpak commit pin | not fixed: the manifest pins a commit that does not exist, and the right value is the release commit, which does not exist yet | open |
+| m9, m10 stale docs | PLATFORMS, AGENTS, CONTRIBUTING and this record corrected | none (text) |
+| m11 fixture tests skip silently | `LUMINA_REQUIRE_FIXTURES=1` in CI makes a missing encoder a failure | 2 tests in `tests/fixtures_required.rs` |
+| n1 unguarded indexing in `abr.rs` | one checked lookup | unit test |
+| n2 unused `ffmpeg-next` in `lumina-video` | removed | `cargo clippy` of the three crates |
+| n3 host detail in this record | removed | none |
+| m2 Media Foundation plays without sound | not fixed here, an existing known gap | open |
+| m6 per frame allocation in the software path | not changed, a buffer pool is a separate design | open |
+
+The CodeRabbit comment about the Windows exit code was already fixed in `4acab0c`.
+
+### Windows FFmpeg, decision 1 (supervisor)
+
+The prebuilt Windows FFmpeg used so far (the BtbN `lgpl-shared` 9.1 zip) reports `LGPL version 3 or later` and was built with `--enable-version3`. The decision record says 2.1 or later with version3 off, so the release workflow's check rightly rejected it. The rule stays and Windows now builds its own FFmpeg:
+
+1. `scripts/build-ffmpeg-windows.sh` builds FFmpeg 7.1.1 with MSVC inside MSYS2, with dav1d and libxml2 from vcpkg (a pinned vcpkg tag), through the same `build-ffmpeg.sh` as Linux and macOS, so the codec list is one list.
+2. `package-ffmpeg.yml` builds it on `windows-latest`, runs `check-ffmpeg-license.sh` on the DLLs and uploads `ffmpeg-lgpl-windows-x86_64`. `release-windows.yml` calls that workflow and installs only that artifact. A script check fails if any release or packaging workflow names a prebuilt FFmpeg download.
+3. The prebuilt v3 build stays in `ci.yml` for tests only (the step says so) and its `ffmpeg.exe` is deleted. The GPL `ffmpeg.exe` that makes test fixtures stays out of the build and is first on PATH only in the test step.
+
+Run for real on the Windows test PC (this is the first time the MSYS2 build ran; the CI job has still not run on GitHub):
+
+| Check | Result |
+|---|---|
+| build | FFmpeg 7.1.1 with MSVC toolset 14.44, about 6 minutes, exit 0 |
+| `check-ffmpeg-license.sh` | exit 0; `avcodec-61`, `avformat-61`, `avutil-59`, `swresample-5`, `swscale-8` each report `LGPL version 2.1 or later` |
+| size | 14.5 MB of DLLs (Linux build 8 MB; the extra is dav1d and libxml2) |
+| `cargo test -p lumina-video-core --features windows-native-video` against it | unit 149, ffmpeg_media 12, hls_adaptive 4, hls_download 9, hls_offset 1, no_gstreamer 1, split_av_hls 2, stall 1, windows_media_info 9, all passed; one doctest fails (unchanged since origin/main) |
+| libraries the test process loaded | all five from the new prefix (read from the live process module list) |
+| `ffmpeg -version` | does not exist: `--disable-programs` builds no program; the DLL licence banners above are the equivalent |
+
+Problems the box found in the script, all fixed: the GNU `link` shadowing the MSVC linker, a path doubling in vcpkg, a stale vcpkg tag, dav1d needing the dynamic CRT (`-MD`), the libxml2 include directory, import libraries landing in `bin` instead of `lib`. This box also has a Visual Studio toolset (14.50) that has `cl` but no `link`, so the run pinned 14.44 through `VCPKG_MSVC_TOOLSET`; the CI runner image does not need that pin.
+
+### Found while verifying
+
+1. With the default backend order on Windows (Media Foundation first) a stalled http read still hangs the drop; forced onto FFmpeg it drops in about 5 s. `tests/stall.rs` forces FFmpeg on Windows and macOS until that hang is fixed.
+2. The B2 fix does not reach the Media Foundation path, so the first Windows run of `tests/stall.rs` failed there until the test was made to force FFmpeg; the Windows run is what showed it.
+
+### Gates on the head of this branch
+
+Linux (load 20 to 40 on 48 threads): fmt clean, clippy `-D warnings` for core, lumina-video (with `moq`) and the demo clean, guard script exit 0, `scripts/tests/ffmpeg-scripts.sh` all passed, actionlint no errors. Core suite single threaded: 141 unit, 12 ffmpeg_media, 4 gpu_video, 4 hls_adaptive, 1 hls_audio_requests, 9 hls_download, 1 hls_offset, 1 hls_variants, 5 media_info, 1 no_gstreamer, 2 split_av_hls, 1 stall, 3 fixtures_required; `lumina-video` with `moq` 61 unit, 8 and 3 integration, 0 failed. macOS (load 2 to 5 on 10 cores): core 144 unit and every integration suite, `lumina-video` with `moq` 56 unit, 0 failed. Windows as in the table (the last full run was on `dbcd812`; the later commits changed no Windows code except the audio track publish, the HLS audio program choice and the bench helper, which the Linux and macOS suites cover; that is not a Windows run).
+
+Open items, none doable here: run the changed workflows on GitHub Actions (the Windows packaging job in particular has only run by hand on one box); the flatpak commit pin (m8); `nix` evaluation of the flake; deb, rpm and flatpak builds; the known failures listed above; audible audio on any platform; a live MoQ relay end to end.
 
 ## 10. Unknowns
 

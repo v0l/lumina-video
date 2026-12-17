@@ -1,0 +1,244 @@
+use std::io::{BufRead, Write};
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::process::ExitCode;
+
+use lumina_video_core::capabilities::GpuSelection;
+use lumina_video_core::media_info::redact_credentials;
+use lumina_video_core::probe::{
+    caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
+};
+
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--prepared] [--variant-height PX] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+
+struct Parsed {
+    command: String,
+    source: Option<String>,
+    json: bool,
+    seconds: f64,
+    null_audio: bool,
+    software: bool,
+    pause_for: Option<f64>,
+    prepared: bool,
+    history: Option<std::path::PathBuf>,
+    selection: GpuSelection,
+    variant_height: Option<u32>,
+}
+
+fn parse(args: &[String]) -> Result<Parsed, String> {
+    let mut it = args.iter();
+    let command = it.next().ok_or(USAGE)?.clone();
+    if !matches!(
+        command.as_str(),
+        "caps" | "plan" | "check" | "measure-audio" | "dmabuf-probe"
+    ) {
+        return Err(USAGE.into());
+    }
+    let mut p = Parsed {
+        command,
+        source: None,
+        json: false,
+        seconds: 3.0,
+        null_audio: false,
+        software: false,
+        pause_for: None,
+        prepared: false,
+        history: None,
+        selection: GpuSelection::default(),
+        variant_height: None,
+    };
+    let set_source = |p: &mut Parsed, value: String| {
+        if p.source.replace(value).is_some() {
+            Err(format!("more than one SOURCE\n{USAGE}"))
+        } else {
+            Ok(())
+        }
+    };
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--json" => p.json = true,
+            "--null-audio" => p.null_audio = true,
+            "--software" => p.software = true,
+            "--prepared" => p.prepared = true,
+            "--variant-height" => {
+                p.variant_height = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--variant-height needs a number")?,
+                )
+            }
+            "--history" => {
+                p.history = Some(it.next().ok_or("--history needs a file")?.into());
+            }
+            "--url-env" => {
+                let name = it.next().ok_or("--url-env needs a variable name")?;
+                let value = std::env::var(name)
+                    .ok()
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| {
+                        format!("--url-env: the environment variable {name} is not set")
+                    })?;
+                set_source(&mut p, value)?;
+            }
+            "--mask-16bit" => p.selection.masked |= wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            "--seconds" => {
+                p.seconds = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|s: &f64| *s > 0.0)
+                    .ok_or("--seconds needs a positive number")?
+            }
+            "--pause-for" => {
+                p.pause_for = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|s: &f64| *s > 0.0)
+                        .ok_or("--pause-for needs a positive number of seconds")?,
+                )
+            }
+            "--gpu-bus" => {
+                p.selection.pci_bus = Some(it.next().ok_or("--gpu-bus needs a value")?.clone())
+            }
+            other if other.starts_with("--") => {
+                return Err(format!("unknown option {other}\n{USAGE}"))
+            }
+            other => set_source(&mut p, other.to_string())?,
+        }
+    }
+    if !matches!(p.command.as_str(), "caps" | "measure-audio" | "dmabuf-probe") && p.source.is_none() {
+        return Err(USAGE.into());
+    }
+    Ok(p)
+}
+
+fn print(report: &Report, json: bool) {
+    let out = if json {
+        serde_json::to_string_pretty(&report.json).unwrap_or_default() + "\n"
+    } else {
+        report.text()
+    };
+    print!("{}", redact_credentials(&out));
+}
+
+struct RedactedStderr {
+    saved: OwnedFd,
+    pump: std::thread::JoinHandle<()>,
+}
+
+const STDERR: RawFd = 2;
+
+fn redact_stderr() -> Option<RedactedStderr> {
+    let mut fds: [RawFd; 2] = [-1; 2];
+    // SAFETY: fds is a valid array of two descriptors for pipe to fill.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    // SAFETY: pipe2 succeeded, so both descriptors are open and owned by nobody else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    // SAFETY: STDERR is open for the life of the process; dup returns a new descriptor we own.
+    let saved = unsafe { libc::dup(STDERR) };
+    if saved < 0 {
+        return None;
+    }
+    // SAFETY: dup returned a fresh open descriptor that nothing else owns.
+    let saved = unsafe { OwnedFd::from_raw_fd(saved) };
+    let mut sink = std::fs::File::from(saved.try_clone().ok()?);
+    // SAFETY: write is an open pipe end; dup2 points STDERR at it and leaves write owned here.
+    if unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&write), STDERR) } < 0 {
+        return None;
+    }
+    drop(write);
+    let pump = std::thread::spawn(move || {
+        let reader = std::io::BufReader::new(std::fs::File::from(read));
+        for line in reader.split(b'\n').map_while(Result::ok) {
+            let line = redact_credentials(&String::from_utf8_lossy(&line));
+            let _ = writeln!(sink, "{line}");
+        }
+    });
+    Some(RedactedStderr { saved, pump })
+}
+
+impl RedactedStderr {
+    fn finish(self) {
+        let _ = std::io::stderr().flush();
+        // SAFETY: saved is an open descriptor of the original stderr; dup2 restores it and closes the pipe's write end.
+        unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&self.saved), STDERR) };
+        let _ = self.pump.join();
+    }
+}
+
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .try_init();
+}
+
+fn run(p: Parsed) -> ExitCode {
+    let history = p
+        .history
+        .clone()
+        .or_else(|| std::env::var_os("LUMINA_AUDIO_HISTORY").map(Into::into));
+    let probe = ProbeOptions {
+        audio_history: history.clone(),
+        selection: p.selection.clone(),
+        variant_height: p.variant_height,
+        ..ProbeOptions::default()
+    };
+    let source = p.source.clone().unwrap_or_default();
+    tracing::info!(
+        "lumina-probe {} {} {}",
+        env!("CARGO_PKG_VERSION"),
+        p.command,
+        redact_credentials(&source)
+    );
+    let result = match p.command.as_str() {
+        "caps" => Ok(caps(&probe)),
+        "measure-audio" => measure_audio(p.seconds as u64, history.as_deref()),
+        "plan" => plan(&source, &probe),
+        "dmabuf-probe" => dmabuf_probe(&probe),
+        _ => check(
+            &source,
+            &CheckOptions {
+                probe,
+                seconds: p.seconds,
+                null_audio: p.null_audio,
+                software: p.software,
+                pause_for: p.pause_for,
+                prepared: p.prepared,
+            },
+        ),
+    };
+    match result {
+        Ok(r) => {
+            print(&r, p.json);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            let e = redact_credentials(&e);
+            tracing::error!("{e}");
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let redacted = redact_stderr();
+    init_logging();
+    let code = match parse(&args) {
+        Ok(p) => run(p),
+        Err(e) => {
+            eprintln!("{}", redact_credentials(&e));
+            ExitCode::from(2)
+        }
+    };
+    let _ = std::io::stdout().flush();
+    if let Some(r) = redacted {
+        r.finish();
+    }
+    code
+}

@@ -53,7 +53,7 @@ jobs:
           sudo apt-get install -y \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
-            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev
+            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev libdav1d-dev libxml2-dev
 
       - name: Build LGPL FFmpeg
         run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-prefix"
@@ -73,7 +73,7 @@ jobs:
           cp -a ffmpeg-prefix/lib/*.so* "$BUNDLE/lib/"
           cp ffmpeg-prefix/CONFIGURE_LINE.txt ffmpeg-prefix/SOURCE_URL.txt ffmpeg-prefix/FFMPEG_VERSION.txt "$BUNDLE/"
           cp LICENSE-MIT LICENSE-APACHE "$BUNDLE/"
-          bash scripts/write-third-party-licenses.sh ffmpeg-prefix > "$BUNDLE/THIRD_PARTY_LICENSES"
+          bash scripts/write-third-party-licenses.sh ffmpeg-prefix "$BUNDLE" > "$BUNDLE/THIRD_PARTY_LICENSES"
           bash scripts/check-ffmpeg-license.sh ffmpeg-prefix
           if env -u LD_LIBRARY_PATH ldd "$BUNDLE/lumina-video-demo" | grep -E 'libav|libsw' | grep -v "$PWD/$BUNDLE/lib/"; then
             echo "an FFmpeg library resolves outside the bundle"
@@ -113,7 +113,7 @@ jobs:
           mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/opt/lumina-video-demo/lib" "${PKG_DIR}/usr/bin" "${PKG_DIR}/usr/share/doc/${PKG_NAME}"
           cp "$SRC/lumina-video-demo" "${PKG_DIR}/opt/lumina-video-demo/"
           cp -a "$SRC"/lib/*.so* "${PKG_DIR}/opt/lumina-video-demo/lib/"
-          cp "$SRC/THIRD_PARTY_LICENSES" "$SRC/CONFIGURE_LINE.txt" "$SRC/SOURCE_URL.txt" "$SRC/LICENSE-MIT" "$SRC/LICENSE-APACHE" "${PKG_DIR}/usr/share/doc/${PKG_NAME}/"
+          cp "$SRC/THIRD_PARTY_LICENSES" "$SRC/COPYING.LGPLv2.1" "$SRC/CONFIGURE_LINE.txt" "$SRC/SOURCE_URL.txt" "$SRC/LICENSE-MIT" "$SRC/LICENSE-APACHE" "${PKG_DIR}/usr/share/doc/${PKG_NAME}/"
           chmod 755 "${PKG_DIR}/opt/lumina-video-demo/lumina-video-demo"
           ln -s /opt/lumina-video-demo/lumina-video-demo "${PKG_DIR}/usr/bin/lumina-video-demo"
 
@@ -123,7 +123,7 @@ jobs:
             "Section: video" \
             "Priority: optional" \
             "Architecture: amd64" \
-            "Depends: libvulkan1, libasound2t64 | libasound2, libgnutls30t64 | libgnutls30" \
+            "Depends: libvulkan1, libasound2t64 | libasound2, libgnutls30t64 | libgnutls30, libdav1d7 | libdav1d6, libxml2" \
             "Maintainer: alltheseas <alltheseas@users.noreply.github.com>" \
             "Description: Hardware-accelerated video player demo for egui" \
             " lumina-video-demo demonstrates the lumina-video video player library." \
@@ -136,6 +136,7 @@ jobs:
         run: |
           set -euo pipefail
           dpkg-deb -c ./*.deb | grep -q THIRD_PARTY_LICENSES
+          dpkg-deb -c ./*.deb | grep -q COPYING.LGPLv2.1
           dpkg-deb -c ./*.deb | grep -q CONFIGURE_LINE.txt
           dpkg-deb -c ./*.deb | grep -q 'libavcodec'
 
@@ -188,6 +189,8 @@ jobs:
             "Requires:       vulkan-loader" \
             "Requires:       alsa-lib" \
             "Requires:       gnutls" \
+            "Requires:       libdav1d" \
+            "Requires:       libxml2" \
             "" \
             "%description" \
             "lumina-video-demo demonstrates the lumina-video video player library." \
@@ -198,7 +201,7 @@ jobs:
             "install -m 755 %{_sourcedir}/bundle/lumina-video-demo %{buildroot}/opt/lumina-video-demo/lumina-video-demo" \
             "cp -a %{_sourcedir}/bundle/lib/. %{buildroot}/opt/lumina-video-demo/lib/" \
             "ln -s /opt/lumina-video-demo/lumina-video-demo %{buildroot}%{_bindir}/lumina-video-demo" \
-            "install -m 644 %{_sourcedir}/bundle/THIRD_PARTY_LICENSES %{_sourcedir}/bundle/CONFIGURE_LINE.txt %{_sourcedir}/bundle/SOURCE_URL.txt %{_sourcedir}/bundle/LICENSE-MIT %{_sourcedir}/bundle/LICENSE-APACHE %{buildroot}%{_docdir}/lumina-video-demo/" \
+            "install -m 644 %{_sourcedir}/bundle/THIRD_PARTY_LICENSES %{_sourcedir}/bundle/COPYING.LGPLv2.1 %{_sourcedir}/bundle/CONFIGURE_LINE.txt %{_sourcedir}/bundle/SOURCE_URL.txt %{_sourcedir}/bundle/LICENSE-MIT %{_sourcedir}/bundle/LICENSE-APACHE %{buildroot}%{_docdir}/lumina-video-demo/" \
             "" \
             "%files" \
             "/opt/lumina-video-demo" \
@@ -213,6 +216,7 @@ jobs:
         run: |
           set -euo pipefail
           rpm -qlp ./*.rpm | grep -q THIRD_PARTY_LICENSES
+          rpm -qlp ./*.rpm | grep -q COPYING.LGPLv2.1
           rpm -qlp ./*.rpm | grep -q CONFIGURE_LINE.txt
           rpm -qlp ./*.rpm | grep -q libavcodec
 
@@ -271,7 +275,7 @@ jobs:
             "      - install -Dm755 lumina-video-demo /app/bin/lumina-video-demo" \
             "      - install -d /app/bin/lib /app/share/doc/lumina-video-demo" \
             "      - cp -a lib/. /app/bin/lib/" \
-            "      - install -m644 THIRD_PARTY_LICENSES CONFIGURE_LINE.txt SOURCE_URL.txt /app/share/doc/lumina-video-demo/" \
+            "      - install -m644 THIRD_PARTY_LICENSES COPYING.LGPLv2.1 CONFIGURE_LINE.txt SOURCE_URL.txt /app/share/doc/lumina-video-demo/" \
             "    sources:" \
             "      - type: dir" \
             "        path: lumina-video-demo-linux-x86_64" \

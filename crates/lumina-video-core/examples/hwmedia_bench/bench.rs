@@ -67,6 +67,7 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     let mut last_pts = Duration::ZERO;
     let mut bytes = 0usize;
     let mut misses = 0;
+    let decode_only = std::env::var_os("BENCH_DECODE_ONLY").is_some();
     dec.resume().expect("resume");
     while frames < MAX_FRAMES {
         let t = Instant::now();
@@ -80,12 +81,21 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
         decode.push(t.elapsed());
         order_breaks += usize::from(frames > 0 && frame.pts <= last_pts);
         last_pts = frame.pts;
-        if let DecodedFrame::Cpu(cpu) = &frame.frame {
+        if decode_only {
+            bytes = match &frame.frame {
+                DecodedFrame::Cpu(cpu) => cpu.planes.iter().map(|p| p.data.len()).sum(),
+                _ => 0,
+            };
+        } else if let DecodedFrame::Cpu(cpu) = &frame.frame {
             let t = Instant::now();
             let copy: Vec<_> = cpu.planes.to_vec();
             bytes = copy.iter().map(|p| p.data.len()).sum();
             std::hint::black_box(&copy);
             deep_clone.push(t.elapsed());
+        }
+        if decode_only {
+            frames += 1;
+            continue;
         }
         let t = Instant::now();
         let tex = renderer

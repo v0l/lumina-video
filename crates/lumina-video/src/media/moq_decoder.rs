@@ -55,7 +55,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::moq::{AudioTrackInfo, MoqTransportConfig, MoqUrl, VideoTrackInfo};
-#[cfg(any(target_os = "macos", target_os = "android"))]
+#[cfg(any(target_os = "android", target_os = "ios"))]
+use super::video::{CpuFrame, Plane};
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 use super::video::{DecodedFrame, PixelFormat};
 use super::video::{HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata};
 #[cfg(target_os = "macos")]
@@ -393,6 +395,7 @@ pub(crate) struct MoqSharedState {
     /// Decoder sets this when it is starved waiting for an IDR after decode errors.
     /// Worker handles it by re-subscribing the video track.
     pub(crate) request_video_resubscribe: AtomicBool,
+    pub(crate) video_subscription_epoch: AtomicU64,
 }
 
 impl MoqSharedState {
@@ -419,6 +422,7 @@ impl MoqSharedState {
             transport_protocol: Mutex::new("unknown".to_string()),
             audio,
             request_video_resubscribe: AtomicBool::new(false),
+            video_subscription_epoch: AtomicU64::new(0),
         }
     }
 
@@ -475,8 +479,12 @@ pub struct MoqDecoder {
     /// Start time for PTS calculation
     #[allow(dead_code)]
     start_time: std::time::Instant,
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     live: Option<super::moq_live_decode::LiveVideoDecoder>,
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+    live_tail: Option<std::collections::VecDeque<VideoFrame>>,
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+    subscription_epoch: u64,
     /// macOS VTDecompressionSession for hardware decoding (zero-copy)
     #[cfg(target_os = "macos")]
     vt_decoder: Option<macos_vt::VTDecoder>,
@@ -599,7 +607,10 @@ impl MoqDecoder {
 
     /// Creates a new MoQ decoder with explicit configuration.
     pub fn new_with_config(url: &str, mut config: MoqDecoderConfig) -> Result<Self, VideoError> {
-        tracing::info!("MoqDecoder::new_with_config: creating decoder for {}", url);
+        tracing::info!(
+            "MoqDecoder::new_with_config: creating decoder for {}",
+            lumina_video_core::media_info::redact_credentials(url)
+        );
 
         // Parse the MoQ URL
         let moq_url = MoqUrl::parse(url).map_err(|e| {
@@ -678,8 +689,12 @@ impl MoqDecoder {
             },
             last_frame_time: None,
             start_time: std::time::Instant::now(),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
             live: None,
+            #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+            live_tail: None,
+            #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+            subscription_epoch: 0,
             #[cfg(target_os = "macos")]
             vt_decoder: None,
             #[cfg(target_os = "macos")]
@@ -1694,7 +1709,7 @@ impl MoqDecoder {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     fn decode_frame(&mut self, moq_frame: &MoqVideoFrame) -> Result<VideoFrame, VideoError> {
         if self.live.is_none() {
             let (codec_name, width, height) = {
@@ -1724,25 +1739,83 @@ impl MoqDecoder {
             self.live = Some(live);
         }
         let has_description = self.shared.codec_description.lock().is_some();
+        let subscription_epoch = self.shared.video_subscription_epoch.load(Ordering::Acquire);
         let Some(live) = self.live.as_mut() else {
             return Err(VideoError::DecoderInit("live decoder missing".to_string()));
         };
+        if self.subscription_epoch != subscription_epoch {
+            self.subscription_epoch = subscription_epoch;
+            live.resync();
+        }
         match live.decode(
             &moq_frame.data,
             moq_frame.timestamp_us,
             moq_frame.is_keyframe,
             has_description,
         ) {
-            Ok(Some(frame)) => Ok(frame),
+            Ok(Some(frame)) => {
+                self.shared
+                    .frame_stats
+                    .decoded
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(frame)
+            }
             Ok(None) => Err(VideoError::DecodeFailed("no frame decoded".to_string())),
             Err(e) => {
                 if !matches!(&e, VideoError::DecodeFailed(m) if m.contains("Waiting for keyframe"))
                 {
                     live.resync();
                 }
+                if live.recovery_overdue()
+                    && self
+                        .shared
+                        .request_video_resubscribe
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    tracing::warn!(
+                        "MoQ: no keyframe within {:?} frames of recovery, requesting video re-subscribe",
+                        live.keyframe_interval()
+                    );
+                    live.note_recovery_requested();
+                }
                 Err(e)
             }
         }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn decode_frame(&mut self, moq_frame: &MoqVideoFrame) -> Result<VideoFrame, VideoError> {
+        let metadata = self.shared.metadata.lock();
+        let width = metadata.width as usize;
+        let height = metadata.height as usize;
+
+        let y_size = width * height;
+        let uv_size = (width / 2) * (height / 2);
+
+        let cpu_frame = CpuFrame {
+            format: PixelFormat::Yuv420p,
+            width: metadata.width,
+            height: metadata.height,
+            planes: vec![
+                Plane {
+                    data: vec![128u8; y_size],
+                    stride: width,
+                },
+                Plane {
+                    data: vec![128u8; uv_size],
+                    stride: width / 2,
+                },
+                Plane {
+                    data: vec![128u8; uv_size],
+                    stride: width / 2,
+                },
+            ],
+        };
+
+        let pts = Duration::from_micros(moq_frame.timestamp_us);
+
+        Ok(VideoFrame::new(pts, DecodedFrame::Cpu(cpu_frame)))
     }
 
     /// Parses an avcC box (H.264 decoder configuration record) to extract SPS and PPS.
@@ -1939,6 +2012,22 @@ impl Drop for MoqDecoder {
     }
 }
 
+impl MoqDecoder {
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+    fn next_tail_frame(&mut self) -> Option<VideoFrame> {
+        if self.live_tail.is_none() {
+            let tail = self.live.as_mut().map(|l| l.drain()).unwrap_or_default();
+            self.live_tail = Some(tail.into());
+        }
+        self.live_tail.as_mut().and_then(|t| t.pop_front())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+    fn next_tail_frame(&mut self) -> Option<VideoFrame> {
+        None
+    }
+}
+
 impl VideoDecoderBackend for MoqDecoder {
     fn open(url: &str) -> Result<Self, VideoError>
     where
@@ -1948,9 +2037,8 @@ impl VideoDecoderBackend for MoqDecoder {
     }
 
     fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
-        // Check if we've reached EOF
         if self.shared.eof_reached.load(Ordering::Relaxed) {
-            return Ok(None);
+            return Ok(self.next_tail_frame());
         }
 
         // Check for errors
@@ -2029,7 +2117,7 @@ impl VideoDecoderBackend for MoqDecoder {
                     "MoQ: frame_tx sender dropped (worker ended or shutdown), setting eof"
                 );
                 self.shared.eof_reached.store(true, Ordering::Relaxed);
-                Ok(None)
+                Ok(self.next_tail_frame())
             }
         }
     }
@@ -3984,6 +4072,93 @@ mod tests {
         shared.set_error("Test error".to_string());
         assert_eq!(*shared.state.lock(), MoqDecoderState::Error);
         assert!(shared.eof_reached.load(Ordering::Relaxed));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+    mod live_path {
+        use super::super::*;
+        use crate::media::moq_live_decode::tests::{h264_access_units, h264_access_units_with};
+
+        fn decoder_with_catalog(extradata: &bytes::Bytes) -> MoqDecoder {
+            let decoder = MoqDecoder::new("moq://127.0.0.1:1/live/test").expect("decoder");
+            {
+                let mut m = decoder.shared.metadata.lock();
+                m.width = 320;
+                m.height = 240;
+                m.codec = "avc1.640028".to_string();
+            }
+            *decoder.shared.codec_description.lock() = Some(extradata.clone());
+            decoder
+        }
+
+        fn frame(data: &[u8], key: bool, n: u64) -> MoqVideoFrame {
+            MoqVideoFrame {
+                timestamp_us: n * 40_000,
+                data: bytes::Bytes::copy_from_slice(data),
+                is_keyframe: key,
+            }
+        }
+
+        #[test]
+        fn pictures_held_for_reordering_are_delivered_after_the_stream_ends() {
+            let Some((extradata, units)) = h264_access_units_with(2) else {
+                return;
+            };
+            let mut decoder = decoder_with_catalog(&extradata);
+            let mut got = 0;
+            for (n, (data, key)) in units.iter().enumerate() {
+                if decoder.decode_frame(&frame(data, *key, n as u64)).is_ok() {
+                    got += 1;
+                }
+            }
+            decoder.shared.eof_reached.store(true, Ordering::Relaxed);
+            while let Ok(Some(_)) = decoder.decode_next() {
+                got += 1;
+            }
+            assert_eq!(got, units.len());
+        }
+
+        #[test]
+        fn decoded_frames_are_counted_on_the_live_path() {
+            let Some((extradata, units)) = h264_access_units() else {
+                return;
+            };
+            let mut decoder = decoder_with_catalog(&extradata);
+            for (n, (data, key)) in units.iter().take(10).enumerate() {
+                decoder
+                    .decode_frame(&frame(data, *key, n as u64))
+                    .expect("decode");
+            }
+            let stats = decoder.shared.frame_stats.snapshot();
+            assert_eq!(stats.decoded, 10);
+        }
+
+        #[test]
+        fn a_replaced_subscription_drops_pictures_held_from_the_old_one() {
+            let Some((extradata, units)) = h264_access_units() else {
+                return;
+            };
+            let mut decoder = decoder_with_catalog(&extradata);
+            for (n, (data, key)) in units.iter().take(5).enumerate() {
+                decoder
+                    .decode_frame(&frame(data, *key, n as u64))
+                    .expect("decode");
+            }
+            decoder
+                .shared
+                .video_subscription_epoch
+                .fetch_add(1, Ordering::AcqRel);
+            let delta = units.iter().find(|(_, key)| !key).expect("delta");
+            let err = decoder.decode_frame(&frame(&delta.0, false, 6));
+            assert!(
+                matches!(&err, Err(VideoError::DecodeFailed(m)) if m.contains("Waiting for keyframe")),
+                "{err:?}"
+            );
+            let (key_data, _) = &units[0];
+            decoder
+                .decode_frame(&frame(key_data, true, 7))
+                .expect("decode after the new subscription's keyframe");
+        }
     }
 
     #[cfg(target_os = "android")]

@@ -14,8 +14,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ffmpeg:
+    name: Build the LGPL FFmpeg
+    uses: ./.github/workflows/package-ffmpeg.yml
+
   build-windows:
     name: Build Windows x86_64 zip
+    needs: ffmpeg
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,25 +46,21 @@ jobs:
       - name: Install LLVM
         run: choco install llvm -y
 
-      - name: Download the LGPL shared FFmpeg
-        shell: pwsh
+      - name: Download the FFmpeg built by package-ffmpeg.yml
+        uses: actions/download-artifact@v4
+        with:
+          name: ffmpeg-lgpl-windows-x86_64
+          path: ffmpeg-download
+
+      - name: Unpack it
+        shell: bash
         run: |
-          Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip' -OutFile ffmpeg-lgpl.zip
-          Expand-Archive -Path ffmpeg-lgpl.zip -DestinationPath ffmpeg-x
-          $inner = Get-ChildItem ffmpeg-x -Directory | Select-Object -First 1
-          Move-Item $inner.FullName ffmpeg-lgpl
+          tar xzf ffmpeg-download/ffmpeg-lgpl-windows-x86_64.tar.gz
+          mv ffmpeg-windows-x86_64 ffmpeg-lgpl
 
       - name: Check the FFmpeg licence
         shell: bash
-        run: |
-          for dll in ffmpeg-lgpl/bin/avcodec-*.dll ffmpeg-lgpl/bin/avformat-*.dll; do
-            found=$(strings -n 6 "$dll" | grep -E '^lib(avcodec|avformat) license: ' | head -n 1 || true)
-            echo "$dll: $found"
-            case "$found" in
-              *"license: LGPL version 2.1 or later") ;;
-              *) echo "not LGPL 2.1 or later" >&2; exit 1 ;;
-            esac
-          done
+        run: bash scripts/check-ffmpeg-license.sh ffmpeg-lgpl
 
       - name: Build release binary
         env:
@@ -76,16 +77,9 @@ jobs:
           Copy-Item target\release\lumina-video-demo.exe dist\
           Copy-Item ffmpeg-lgpl\bin\*.dll dist\ -Exclude 'avdevice-*.dll','avfilter-*.dll'
           Copy-Item LICENSE-MIT, LICENSE-APACHE dist\
-          Copy-Item ffmpeg-lgpl\LICENSE.txt dist\FFMPEG_LICENSE.txt -ErrorAction SilentlyContinue
-          @"
-          FFmpeg (LGPL shared build, BtbN FFmpeg-Builds, release n9.1)
-          The DLLs next to the executable are FFmpeg libraries under the GNU
-          Lesser General Public License 2.1 or later. Build scripts and source:
-          https://github.com/FFmpeg-Builds/FFmpeg-Builds and https://ffmpeg.org/releases/
-          Replace them with your own build of the same major versions
-          (avcodec-63, avformat-63, avutil-61, swscale-10, swresample-7); no
-          rebuild of the application is needed.
-          "@ | Out-File -Encoding utf8 dist\THIRD_PARTY_LICENSES
+          Copy-Item ffmpeg-lgpl\COPYING.LGPLv2.1 dist\
+          Copy-Item ffmpeg-lgpl\CONFIGURE_LINE.txt, ffmpeg-lgpl\SOURCE_URL.txt dist\
+          Copy-Item ffmpeg-lgpl\THIRD_PARTY_LICENSES dist\
           Compress-Archive -Path dist\* -DestinationPath "lumina-video-demo-$env:VERSION-windows-x86_64.zip"
 
       - name: Upload zip

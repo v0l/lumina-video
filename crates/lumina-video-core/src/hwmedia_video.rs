@@ -7,10 +7,12 @@ use std::thread;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+use hwmedia::NativeKind;
 use hwmedia::{
     Backend, Chunk, Codec, ConfigInfo, Direction, Event, FlushId, FrameData, Media, NativeFrame,
-    NativeKind, OutputPreference, Packaging, PixelFormat as HwFormat, Plane as HwPlane, SideData,
-    SubmitError, VideoDecoder, VideoDecoderConfig, VideoFrame as HwFrame,
+    OutputPreference, Packaging, PixelFormat as HwFormat, Plane as HwPlane, SideData, SubmitError,
+    VideoDecoder, VideoDecoderConfig, VideoFrame as HwFrame,
 };
 
 use crate::media_backend::{
@@ -19,8 +21,7 @@ use crate::media_backend::{
 };
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::video::MacOSGpuSurface;
-#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
-use crate::video::WindowsGpuSurface;
+use crate::playback_plan::{frame_route, FrameRoute};
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 #[cfg(target_os = "linux")]
 use crate::video::{DmaBufPlane, LinuxGpuSurface};
@@ -33,140 +34,42 @@ const STALL_LIMIT: Duration = Duration::from_secs(5);
 const PENDING_LIMIT: usize = 32;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-const OUTPUT: OutputPreference = OutputPreference::Native;
-#[cfg(all(target_os = "windows", feature = "windows-native-video"))]
-const OUTPUT: OutputPreference = OutputPreference::Native;
-#[cfg(not(any(
-    target_os = "macos",
-    target_os = "ios",
-    all(target_os = "windows", feature = "windows-native-video")
-)))]
-const OUTPUT: OutputPreference = OutputPreference::Cpu(HwFormat::Nv12);
+const MAX_DEPTH: u8 = 8;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+const MAX_DEPTH_LABEL: &str = "8 bit";
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const MAX_DEPTH: u8 = 10;
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+const MAX_DEPTH_LABEL: &str = "8 and 10 bit";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Avc,
-    Hevc,
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn output_for(_bit_depth: u8, _native_frames: bool) -> OutputPreference {
+    OutputPreference::Native
 }
-
-impl Kind {
-    fn of(codec: &str) -> Option<Kind> {
-        match codec {
-            "h264" => Some(Kind::Avc),
-            "hevc" | "h265" => Some(Kind::Hevc),
-            _ => None,
-        }
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn output_for(bit_depth: u8, native_frames: bool) -> OutputPreference {
+    if native_frames {
+        return OutputPreference::Native;
     }
-
-    fn codec(self) -> Codec {
-        match self {
-            Kind::Avc => Codec::H264,
-            Kind::Hevc => Codec::Hevc,
-        }
-    }
-
-    fn is_key(self, nal_header: u8) -> bool {
-        match self {
-            Kind::Avc => nal_header & 0x1f == 5,
-            Kind::Hevc => (16..=23).contains(&((nal_header >> 1) & 0x3f)),
-        }
-    }
-}
-
-struct Headers {
-    sets: Vec<Vec<u8>>,
-    nal_length: usize,
-    bit_depth: u8,
-}
-
-fn be16(data: &[u8], pos: usize) -> Option<usize> {
-    Some(u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize)
-}
-
-fn avcc_headers(private: &[u8]) -> Option<Headers> {
-    let nal_length = (private.get(4)? & 3) as usize + 1;
-    let mut sets = Vec::new();
-    let mut pos = 6;
-    for _ in 0..(private.get(5)? & 0x1f) {
-        let len = be16(private, pos)?;
-        sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
-        pos += 2 + len;
-    }
-    let pps = *private.get(pos)? as usize;
-    pos += 1;
-    for _ in 0..pps {
-        let len = be16(private, pos)?;
-        sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
-        pos += 2 + len;
-    }
-    let high_profile = matches!(private.get(1)?, 100 | 110 | 122 | 144);
-    let bit_depth = match private.get(pos + 1) {
-        Some(b) if high_profile => (b & 7) + 8,
-        _ => 8,
-    };
-    Some(Headers {
-        sets,
-        nal_length,
-        bit_depth,
+    OutputPreference::Cpu(if bit_depth > 8 {
+        HwFormat::P010
+    } else {
+        HwFormat::Nv12
     })
 }
 
-fn hvcc_headers(private: &[u8]) -> Option<Headers> {
-    let nal_length = (private.get(21)? & 3) as usize + 1;
-    let arrays = *private.get(22)? as usize;
-    let mut sets = Vec::new();
-    let mut pos = 23;
-    for _ in 0..arrays {
-        let count = be16(private, pos + 1)?;
-        pos += 3;
-        for _ in 0..count {
-            let len = be16(private, pos)?;
-            sets.push(private.get(pos + 2..pos + 2 + len)?.to_vec());
-            pos += 2 + len;
-        }
-    }
-    let bit_depth = (private.get(17)? & 7) + 8;
-    Some(Headers {
-        sets,
-        nal_length,
-        bit_depth,
-    })
-}
+use crate::annexb::{headers_of, AnnexB, NalCodec as Kind};
 
-fn headers_of(kind: Kind, extradata: &[u8]) -> Option<Headers> {
-    if extradata.first() != Some(&1) {
-        return None;
-    }
+fn hw_codec(kind: Kind) -> Codec {
     match kind {
-        Kind::Avc => avcc_headers(extradata),
-        Kind::Hevc => hvcc_headers(extradata),
+        Kind::Avc => Codec::H264,
+        Kind::Hevc => Codec::Hevc,
     }
-}
-
-fn to_annex_b(data: &[u8], nal_length: usize, kind: Kind) -> Option<(Vec<u8>, bool)> {
-    let mut out = Vec::with_capacity(data.len() + data.len() / 16 + 8);
-    let mut pos = 0;
-    let mut key = false;
-    while pos < data.len() {
-        let mut len = 0usize;
-        for byte in data.get(pos..pos + nal_length)? {
-            len = (len << 8) | *byte as usize;
-        }
-        pos += nal_length;
-        let nal = data.get(pos..pos + len)?;
-        key |= nal.first().is_some_and(|h| kind.is_key(*h));
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(nal);
-        pos += len;
-    }
-    Some((out, key))
 }
 
 struct Plan {
-    kind: Kind,
     config: VideoDecoderConfig,
-    nal_length: Option<usize>,
-    parameter_sets: Vec<u8>,
+    annex_b: AnnexB,
 }
 
 fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
@@ -177,36 +80,31 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         .as_ref()
         .map_or(0, |h| h.bit_depth)
         .max(stream.bit_depth.unwrap_or(8));
-    if depth > 8 {
+    if depth > MAX_DEPTH {
         return Err(format!(
-            "hwmedia route plays 8 bit video, this stream is {depth} bit"
+            "hwmedia route plays {MAX_DEPTH_LABEL} video, this stream is {depth} bit"
         ));
     }
+    let bit_depth = if depth > 8 { 10 } else { 8 };
     let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
-    let parameter_sets = sets
-        .iter()
-        .flat_map(|set| [&[0u8, 0, 0, 1][..], set.as_slice()].concat())
-        .collect();
     let config = VideoDecoderConfig {
-        codec: kind.codec(),
+        codec: hw_codec(kind),
         width: stream.width,
         height: stream.height,
-        bit_depth: 8,
+        bit_depth,
         packaging: Packaging::AnnexB,
         side_data: if sets.is_empty() {
             Vec::new()
         } else {
             vec![SideData::ParameterSets(sets)]
         },
-        output: OUTPUT,
+        output: output_for(bit_depth, false),
         allow_not_hardware: false,
         ..Default::default()
     };
     Ok(Plan {
-        kind,
         config,
-        nal_length: headers.map(|h| h.nal_length),
-        parameter_sets,
+        annex_b: AnnexB::new(kind, headers.as_ref()),
     })
 }
 
@@ -218,6 +116,7 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
             return Ok(DecodedVideo {
                 pts,
                 frame: native_surface(native, width, height)?,
+                side: Default::default(),
             })
         }
         FrameData::Cpu { format, .. } => *format,
@@ -239,13 +138,18 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
                 stride: first.stride,
             }],
         ),
-        HwFormat::Nv12 => {
+        HwFormat::Nv12 | HwFormat::P010 => {
             let (luma, chroma) = match planes.next() {
                 Some(chroma) => (first, chroma),
                 None => split_contiguous(first, frame.height as usize)?,
             };
+            let target = if format == HwFormat::P010 {
+                PixelFormat::P010
+            } else {
+                PixelFormat::Nv12
+            };
             CpuFrame::new(
-                PixelFormat::Nv12,
+                target,
                 frame.width,
                 frame.height,
                 vec![
@@ -269,10 +173,19 @@ fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
     Ok(DecodedVideo {
         pts,
         frame: DecodedFrame::Cpu(cpu),
+        side: Default::default(),
     })
 }
 
-fn drm_pixel_format(fourcc: u32) -> Option<PixelFormat> {
+#[cfg(target_os = "linux")]
+fn drm_pixel_format(fourcc: u32, modifier: u64) -> Option<PixelFormat> {
+    if let Some(sand) = hwmedia::sand::SandLayout::from_drm(fourcc, modifier) {
+        return Some(if sand.wide() {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        });
+    }
     match &fourcc.to_le_bytes() {
         b"NV12" => Some(PixelFormat::Nv12),
         b"YU12" => Some(PixelFormat::Yuv420p),
@@ -290,10 +203,10 @@ fn native_surface(
     match native.kind {
         #[cfg(target_os = "linux")]
         NativeKind::DmaBuf => {
-            let format = drm_pixel_format(native.drm_fourcc).ok_or_else(|| {
+            let format = drm_pixel_format(native.drm_fourcc, native.drm_modifier).ok_or_else(|| {
                 MediaError::Unsupported(format!(
-                    "DMABuf fourcc {:#x} has no lumina pixel format",
-                    native.drm_fourcc
+                    "DMABuf fourcc {:#x} with modifier {:#x} has no lumina pixel format",
+                    native.drm_fourcc, native.drm_modifier
                 ))
             })?;
             let owner = native
@@ -348,22 +261,17 @@ fn native_surface(
             };
             Ok(DecodedFrame::MacOS(surface))
         }
-        #[cfg(all(target_os = "windows", feature = "windows-native-video"))]
-        NativeKind::D3d11SharedHandle => {
-            let owner = native
-                .owner
-                .clone()
-                .ok_or_else(|| MediaError::Decode("native frame without an owner".into()))?;
-            let handle = windows::Win32::Foundation::HANDLE(native.handle as *mut std::ffi::c_void);
-            // SAFETY: the owner keeps the shared texture and its NT handle alive for the surface's lifetime.
-            let surface = unsafe {
-                WindowsGpuSurface::new(handle, width, height, PixelFormat::Nv12, None, owner)
-            };
-            Ok(DecodedFrame::Windows(surface))
-        }
         kind => Err(MediaError::Unsupported(format!(
-            "hwmedia {kind:?} frames are not imported on this platform yet"
+            "hwmedia {kind:?} frames ({width}x{height}) are not imported on this platform yet"
         ))),
+    }
+}
+
+fn media_error(what: &str, e: &hwmedia::Error) -> MediaError {
+    let text = format!("{what}: {e}");
+    match e.kind {
+        hwmedia::ErrorKind::Unsupported => MediaError::Unsupported(text),
+        _ => MediaError::Decode(text),
     }
 }
 
@@ -406,6 +314,54 @@ impl HwmediaVideoProvider {
             .check(Media::Video, Direction::Decode, &plan.config)
             .map_err(|e| format!("hwmedia: {e}"))
     }
+
+    fn chosen_entry(&self, plan: &Plan) -> Option<(hwmedia::CodecCaps, String)> {
+        let caps = self.backend().capabilities();
+        let entry = caps
+            .find(Media::Video, Direction::Decode, plan.config.codec())
+            .into_iter()
+            .find(|e| {
+                e.implementation == hwmedia::Implementation::Hardware && plan.config.fits(e).is_ok()
+            })?
+            .clone();
+        let provider = if entry.provider.is_empty() {
+            caps.backend.clone()
+        } else {
+            entry.provider.clone()
+        };
+        Some((entry, provider))
+    }
+
+    fn frame_route(&self, plan: &Plan) -> Result<FrameRoute, String> {
+        let decoder = self.chosen_decoder(plan)?;
+        let gpu = crate::capabilities::opened_gpu()
+            .ok_or("no GPU has been opened yet, so DMABuf import was not read")?;
+        frame_route(&decoder, &gpu)
+    }
+
+    fn chosen_decoder(&self, plan: &Plan) -> Result<crate::playback_plan::DecoderCaps, String> {
+        let Some((entry, provider)) = self.chosen_entry(plan) else {
+            return Err("no hardware entry fits the stream".into());
+        };
+        let mut caps = hwmedia::Capabilities::empty(provider);
+        caps.entries.push(entry);
+        crate::capabilities::hardware_decoders(&caps)
+            .into_iter()
+            .next()
+            .ok_or_else(|| "the entry is not a hardware video decoder".to_string())
+    }
+
+    fn too_slow_for(&self, plan: &Plan, frame_rate: Option<f32>) -> Option<String> {
+        let decoder = self.chosen_decoder(plan).ok()?;
+        let gpu = crate::capabilities::opened_gpu()?;
+        crate::playback_plan::detile_refusal(
+            &decoder,
+            plan.config.width,
+            plan.config.height,
+            frame_rate?,
+            &gpu,
+        )
+    }
 }
 
 impl Default for HwmediaVideoProvider {
@@ -420,23 +376,17 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
     }
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-        self.capable(&plan_for(stream)?)
+        let plan = plan_for(stream)?;
+        self.capable(&plan)?;
+        match self.too_slow_for(&plan, stream.frame_rate) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {
         let plan = plan_for(stream).ok()?;
-        let caps = self.backend().capabilities();
-        let entry = caps
-            .find(Media::Video, Direction::Decode, plan.config.codec())
-            .into_iter()
-            .find(|e| {
-                e.implementation == hwmedia::Implementation::Hardware && plan.config.fits(e).is_ok()
-            })?;
-        let provider = if entry.provider.is_empty() {
-            caps.backend.clone()
-        } else {
-            entry.provider.clone()
-        };
+        let (_, provider) = self.chosen_entry(&plan)?;
         Some(format!("hwmedia:{provider}"))
     }
 
@@ -455,8 +405,11 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         stream: &StreamInfo,
         _options: DecoderOptions,
     ) -> Result<Box<dyn VideoDecode>, MediaError> {
-        let plan = plan_for(stream).map_err(MediaError::Unsupported)?;
+        let mut plan = plan_for(stream).map_err(MediaError::Unsupported)?;
         self.capable(&plan).map_err(MediaError::Unsupported)?;
+        let route = self.frame_route(&plan);
+        tracing::info!("hwmedia frame route for {}: {route:?}", stream.codec);
+        plan.config.output = output_for(plan.config.bit_depth, route == Ok(FrameRoute::DmaBuf));
         let decoder = self
             .backend()
             .open_video_decoder(plan.config)
@@ -466,9 +419,7 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
             pending: VecDeque::new(),
             flush: None,
             draining: false,
-            kind: plan.kind,
-            nal_length: plan.nal_length,
-            parameter_sets: plan.parameter_sets,
+            annex_b: plan.annex_b,
             time_base: stream.time_base,
         }))
     }
@@ -479,9 +430,7 @@ struct HwmediaVideoDecode {
     pending: VecDeque<Chunk>,
     flush: Option<FlushId>,
     draining: bool,
-    kind: Kind,
-    nal_length: Option<usize>,
-    parameter_sets: Vec<u8>,
+    annex_b: AnnexB,
     time_base: (i32, i32),
 }
 
@@ -490,18 +439,10 @@ impl HwmediaVideoDecode {
         let ticks = packet.pts.or(packet.dts).unwrap_or(0);
         let pts_us = ticks_to_duration(ticks, self.time_base)
             .map_or(0, |d| d.as_micros().min(i64::MAX as u128) as i64);
-        let (data, key) = match self.nal_length {
-            Some(nal_length) => {
-                let (mut data, scanned) = to_annex_b(packet.bytes(), nal_length, self.kind)
-                    .ok_or_else(|| MediaError::Decode("malformed length prefixed sample".into()))?;
-                let key = scanned || packet.keyframe;
-                if key {
-                    data.splice(0..0, self.parameter_sets.iter().copied());
-                }
-                (data, key)
-            }
-            None => (packet.bytes().to_vec(), packet.keyframe),
-        };
+        let (data, key) = self
+            .annex_b
+            .access_unit(packet.bytes(), packet.keyframe)
+            .map_err(MediaError::Decode)?;
         Ok(Chunk::new(data, pts_us, key))
     }
 
@@ -514,7 +455,7 @@ impl HwmediaVideoDecode {
                     return Ok(());
                 }
                 Err(SubmitError::Failed(e, _)) => {
-                    return Err(MediaError::Decode(format!("hwmedia submit: {e}")))
+                    return Err(media_error("hwmedia submit", &e))
                 }
             }
         }
@@ -548,7 +489,7 @@ impl VideoDecode for HwmediaVideoDecode {
             match self.decoder.poll() {
                 Some(Event::Output(frame)) => return Ok(Receive::Item(map_frame(frame)?)),
                 Some(Event::Flushed(id)) if Some(id) == self.flush => return Ok(Receive::Finished),
-                Some(Event::Error(e)) => return Err(MediaError::Decode(format!("hwmedia: {e}"))),
+                Some(Event::Error(e)) => return Err(media_error("hwmedia", &e)),
                 Some(_) => {}
                 None => {
                     #[cfg(target_arch = "wasm32")]

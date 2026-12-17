@@ -379,7 +379,10 @@ impl VideoPlayer {
             let (sender, promise) = Promise::new();
 
             let handle = std::thread::spawn(move || {
-                tracing::info!("Using MoQ decoder for live stream: {}", url);
+                tracing::info!(
+                    "Using MoQ decoder for live stream: {}",
+                    lumina_video_core::media_info::redact_credentials(&url)
+                );
                 let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> =
                     match MoqDecoder::new(&url) {
                         Ok(decoder) => {
@@ -553,6 +556,10 @@ impl VideoPlayer {
         self.core.audio_handle()
     }
 
+    pub fn audio_tap(&self, capacity_frames: usize) -> lumina_video_core::audio_tap::AudioTap {
+        self.core.audio_tap(capacity_frames)
+    }
+
     /// Returns the current volume (0-100).
     pub fn volume(&self) -> u32 {
         self.core.audio_handle().volume()
@@ -617,19 +624,12 @@ impl VideoPlayer {
                 // Use metrics-only mode: wall-clock drives frame pacing, not audio.
                 // MoQ audio arrives late; switching to audio-as-master would cause
                 // a position discontinuity that freezes or jumps video.
-                self.core
-                    .scheduler_mut()
-                    .set_audio_handle_metrics_only(moq_ah.clone());
+                self.core.scheduler_mut().set_audio_handle(moq_ah.clone());
+                moq_ah.enable_playback_epoch();
 
-                // Replace the player-level handle (for UI mute/volume controls only)
                 self.core.set_audio_handle(moq_ah);
 
-                // Don't enable playback epoch here — let the FrameScheduler's
-                // clock rebase enable it, so cpal stays gated until video is ready.
-                // This prevents audio from playing before the A/V clocks are aligned.
-                tracing::info!(
-                    "MoQ audio: late bind (metrics only, wall-clock pacing, epoch deferred)"
-                );
+                tracing::info!("MoQ audio: late bind, clock hands over from wall to device");
 
                 self.moq_audio_bound = true;
                 tracing::info!("MoQ audio handle bound to VideoPlayer + FrameScheduler");

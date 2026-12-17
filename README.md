@@ -315,7 +315,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 
 ## Features
 
-- **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation); Linux decodes with FFmpeg in software until the hwmedia path lands
+- **Hardware acceleration** via native decoders (VideoToolbox, MediaCodec, Media Foundation); Linux decodes with FFmpeg in software by default, and the `hwmedia` feature enables hardware decoding there (NVDEC tested)
 - **Zero-copy GPU rendering** where supported — frames go directly from decoder to GPU texture
 - **Minimal dependencies** — Linux/Android/Web need no FFmpeg; macOS uses FFmpeg for MKV/WebM containers
 - **Subtitles** — SRT and WebVTT with customizable styling
@@ -329,7 +329,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 |----------|---------|-----------|--------|
 | macOS | VideoToolbox + FFmpeg | Yes (IOSurface) | **Tested** |
 | iOS | VideoToolbox (AVPlayer) | Yes (IOSurface → Metal) | **Tested** |
-| Linux | FFmpeg (software) | No, CPU frames uploaded | **Tested** |
+| Linux | FFmpeg software by default, hwmedia hardware decode with the `hwmedia` feature | No, CPU frames uploaded | **Tested** |
 | Android | ExoPlayer | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement | GPU-to-GPU | **Tested** |
 | Windows | Media Foundation | Pending testing | WIP |
@@ -357,7 +357,7 @@ cargo run --package lumina-video-demo --features windows-native-video
 |----------|-----------------|--------------|
 | macOS | VideoToolbox + FFmpeg (MKV/WebM) | None (always-on) |
 | iOS | VideoToolbox (AVPlayer) + Metal | None (always-on) |
-| Linux | FFmpeg (software decode) | None (always-on) |
+| Linux | FFmpeg software by default, hwmedia hardware decode with the `hwmedia` feature | None (always-on) |
 | Android | MediaCodec + Vulkan AHardwareBuffer | None (always-on) |
 | Web | HTMLVideoElement + WebGPU | None (always-on) |
 | Windows | Media Foundation + D3D12 | `windows-native-video` |
@@ -372,6 +372,10 @@ cargo run --package lumina-video-demo --features windows-native-video
 ## FFmpeg and licensing
 
 FFmpeg is the demuxer, the audio decoder and the software video fallback on Linux, macOS and Windows. Release archives ship FFmpeg as shared libraries built from the unmodified FFmpeg sources as **LGPL 2.1 or later only** (`--disable-gpl --disable-nonfree --disable-version3`, no x264, x265 or fdk-aac). The libraries are loaded dynamically, so you can replace them with your own build of the same major versions without rebuilding the application. Each archive carries `THIRD_PARTY_LICENSES`, the exact configure line and the source URL. See `vendor/README.md` for the full plan, how to build the libraries with `scripts/build-ffmpeg.sh`, and the note on codec patents for software H.264, HEVC and AAC decode. If you link FFmpeg statically into your own binary, the LGPL duties for that combined work are yours.
+
+### Migrating from the GStreamer decoders
+
+The GStreamer backends are removed. `lumina_video::media::moq_decoder::MoqGStreamerDecoder` no longer exists: use `MoqDecoder`, which decodes raw MoQ video through FFmpeg (software for now, so it does not keep the old hardware path). The `vendored-runtime` feature and the GStreamer bundle download are gone as well; Linux builds need the FFmpeg development libraries instead.
 
 ## API Overview
 
@@ -426,6 +430,10 @@ player.load_subtitles_srt(srt_content)?;
 Full Unicode support including CJK, Cyrillic, Thai, Arabic. See font configuration in [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 </details>
+
+### Audio sample tap
+
+`VideoPlayer::audio_tap(&self, capacity_frames: usize) -> AudioTap` gives a read only view of the PCM that is playing: interleaved f32 with the sample rate, channel count and the media time of the first returned sample on the playback clock. `AudioTap::read_latest(&mut self, frames, &mut out) -> TapInfo { sample_rate, channels, media_time, dropped }` copies the newest frames (at most the capacity) without blocking the audio thread. `dropped` counts frames that were overwritten before a read. Nothing is copied until a tap exists. There is no default capacity: derive it from the window you analyse, for example the FFT size times the number of windows you want to keep between reads, and read at least once per `capacity_frames / sample_rate` seconds to avoid drops. `lumina-probe check` prints the tap's sample rate and channels under `audio.tap`.
 
 ## MoQ Live Streaming (Experimental)
 

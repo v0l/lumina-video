@@ -7,7 +7,7 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 | Platform | Decoder | HW Decode | Rendering | Status |
 |----------|---------|-----------|-----------|--------|
 | macOS | VideoToolbox | Yes | Zero-copy (MP4); CPU for MKV | **Tested** |
-| Linux | FFmpeg software decode | Yes | CPU frames uploaded (no zero-copy until hwmedia) | **Tested** |
+| Linux | FFmpeg software decode | No | CPU frames uploaded (no zero-copy until hwmedia) | **Tested** |
 | Android | ExoPlayer + MediaCodec | Yes | 1 GPU hop* | **Tested** |
 | Web | HTMLVideoElement + hls.js | Yes (browser) | GPU-to-GPU (WebGPU) | **Tested** |
 | Windows | Media Foundation | Yes | CPU copy to wgpu; zero-copy import untested | **Partial**: playback, audio tracks, speed, HLS variants tested on a Windows 11 box; embedded subtitles and chapters not available |
@@ -22,6 +22,18 @@ Detailed platform requirements, supported codecs, and hardware specifications.
 | Android | Unverified on repeat, see below | MP3 ID3 chapters only | Unverified on repeat, see below | Unverified on repeat, see below |
 
 Android details are in the Android section below.
+
+### Audio output: multichannel PCM and passthrough
+
+| Platform | Multichannel PCM (5.1, 7.1) | Compressed passthrough (AC-3, E-AC-3, DTS, DTS-HD, TrueHD) |
+|----------|-----------------------------|-----------------------------------------------------------|
+| Linux | Yes, FFmpeg path, checked through ALSA | ALSA `hdmi:` and `iec958:` sink; bursts checked on the ALSA `file` device, no receiver tested |
+| Windows | FFmpeg path only, untested on a device | WASAPI exclusive sink built and its capability query run; no receiver tested |
+| macOS | FFmpeg path, decode tests pass; not played to a device | Packing only; no CoreAudio sink |
+| Android, iOS, Web | No | No (iOS cannot pass a bitstream at all) |
+| webOS | Not through lumina | The TV decodes or forwards audio itself through hwmedia; not wired |
+
+The app passes the output capabilities and, for passthrough, a sink. Design, decision tables and what is not possible: [audio-passthrough.md](audio-passthrough.md).
 
 ## macOS
 
@@ -73,12 +85,23 @@ Audio output is not connected on Windows yet: the decoder produces PCM through `
 ## Linux
 
 - **OS**: any distro that provides FFmpeg 6.1 or newer development libraries, or build the pinned LGPL FFmpeg with `scripts/build-ffmpeg.sh`
-- **Decode**: FFmpeg software decode through the provider traits. Hardware decode on Linux is the hwmedia work (issue 2017) and is not part of this build.
+- **Decode**: FFmpeg software decode through the provider traits. Hardware decode on Linux is the hwmedia work and is not part of this build.
 - **Audio**: cpal output (ALSA backend on desktop).
+
+### Linux HDR output on a real display (Hyprland, NVIDIA)
+
+Tested on 12 December 2026 on a Samsung Odyssey G95SD (DisplayPort, EDID: PQ and SDR, no HLG, 400 nit peak) driven by an NVIDIA RTX PRO 6000 Blackwell, driver 595.112.07, Hyprland 0.55.2 with `render:cm_auto_hdr = 1`, Vulkan through wgpu 30. The app is `crates/lumina-video-core/examples/hdr_display.rs`; details and numbers are in [hdr.md](hdr.md).
+
+| Check | Result |
+|---|---|
+| HDR10 chart and HDR10 clip | passed: the link switched to PQ and BT.2020 while the window was fullscreen and back to SDR after, samples within 0.8 codes of the CPU reference, highlights tone mapped to 400 nits |
+| HLG chart and HLG clip | passed: shown as PQ at 400 nits through the HLG OOTF, because the panel does not list HLG |
+| SDR | passed: 8 bit sRGB swapchain, the link stayed SDR, shader output bit identical to before |
+| Compared with mpv 0.40 (gpu-next) | same link state; mpv's curve adapts to the measured scene peak and leaves the mid tones darker than lumina's BT.2390, which keeps levels below its knee unchanged |
 
 ### Linux MoQ live streaming (local relay run)
 
-Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crates/lumina-video/Cargo.toml`, built with `cargo install --locked`), ffmpeg publishing fMP4 through `moq publish ... fmp4` (H.264 640x360 30fps plus 48 kHz mono audio), and `crates/lumina-video-demo/examples/play_url.rs` in a headless sway with a private PipeWire null sink. Pause and resume are driven by `PLAY_URL_PAUSE_AT` and `PLAY_URL_RESUME_AT` (seconds).
+Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crates/lumina-video/Cargo.toml`, built with `cargo install --locked`), ffmpeg publishing fMP4 through `moq publish ... fmp4` (H.264 640x360 30fps plus 48 kHz mono audio), and `crates/lumina-video-demo/examples/play_url.rs` in a headless sway with a private PipeWire null sink and the software Vulkan renderer. Pause and resume are driven by `PLAY_URL_PAUSE_AT` and `PLAY_URL_RESUME_AT` (seconds). One 60 second run per codec, pause at 25 s and resume at 30 s, on one machine over loopback. Not tested on a real network or with jitter or loss.
 
 | Check | AAC | Opus |
 |-------|-----|------|
@@ -87,9 +110,9 @@ Run on Linux with a local `moq-relay` (kixelated/moq at the rev pinned in `crate
 | Audio decode and cpal output (ALSA to PipeWire) | Pass (symphonia) | Pass (libopus) |
 | Pause and resume | Pass, position held, playback resumes | Pass |
 | `audio_stalled` | stays false | stays false |
-| A/V sync | **Fails over time**: video leads audio by 0.5 s at start, 6 to 12 s after about 40 s | **Fails over time**: same pattern |
+| A/V sync over 60 s (video pts minus audio position, logged every 10 s) | Pass: 69 to 93 ms, no underruns, up to 350 ms for under a second right after the resume | Pass: 68 to 97 ms, no underruns |
 
-The A/V drift is the open issue for Linux MoQ: the audio thread logs repeated "inserted Nms silence for PTS gap" lines when the publisher bursts audio and the audio clock falls behind video. Linux MoQ stays **experimental** until that is fixed. A local relay needs the matching `moq-relay`; a newer relay (v0.17) did not accept the pinned client.
+The earlier drift (video 6 to 12 s ahead of audio after about 40 s) came from the audio track being read through `OrderedConsumer` with the 33 ms latency budget from the catalog, which made it skip groups until it delivered no audio at all. The audio consumer now uses a zero budget. In the pinned `hang` crate a zero budget means a group that is not complete when a newer group arrives is dropped and the consumer moves on to the newer group, so audio stays at the live edge and never waits for a late group. On a jittery or lossy network that trades gaps (handled by the PTS gap code: up to 1 s of silence, a clock resync beyond that) for latency. A unit test covers the drop and move on behaviour without a relay. Linux MoQ stays **experimental** until it has been run over a real network. A local relay needs the matching `moq-relay`; a newer relay (v0.17) did not accept the pinned client.
 
 Without a sound server, cpal fails with `snd_pcm_open ... Host is down` and the player runs video only (wall clock pacing).
 
@@ -158,24 +181,21 @@ Run on an x86_64 API 34 emulator (SwiftShader, software H.264 decoder, goldfish 
 | **HW Integration** | Direct API access | Abstraction layer overhead |
 | **Memory Efficiency** | Optimal memory locations | Extra copy through libav buffers |
 | **Power Consumption** | OS-optimized for battery | Higher power draw |
-| **Binary Size** | Uses system libraries (0 MB) | +15-30 MB for FFmpeg libs |
+| **Binary Size** | Uses system libraries (0 MB) | About 14 MB of shared libraries (14.5 MB measured on Windows, 8 MB on Linux) |
 | **Codec Updates** | Automatic via OS updates | Must rebuild/redeploy |
 
 ## FFmpeg Fallback
 
-When the `ffmpeg` feature is enabled, lumina-video automatically falls back to FFmpeg for unsupported containers:
+FFmpeg is built in by default on Linux, macOS and Windows (the `ffmpeg` feature of `lumina-video-core` is on by default). It is the Linux decoder and the fallback elsewhere:
 
-| Platform | FFmpeg Fallback When |
+| Platform | FFmpeg is used when |
 |----------|---------------------|
-| **macOS** | MKV, WebM, OGG containers; unsupported codecs |
-| **Linux** | Always: FFmpeg is the Linux decoder |
-| **Windows** | *(FFmpeg primary currently)* |
-| **Android** | *(No FFmpeg on Android)* |
+| **macOS** | Hardware decode (hwmedia) does not take the stream, or `LUMINA_VIDEO_BACKEND=ffmpeg` turns hardware decode off; FFmpeg always does the demuxing |
+| **Linux** | Always the demuxer and audio; video falls back to it when hwmedia does not take the stream, or when `LUMINA_VIDEO_BACKEND=ffmpeg` |
+| **Windows** | Media Foundation fails to open the file, `LUMINA_VIDEO_BACKEND=ffmpeg`, or the build has no `windows-native-video` feature (then FFmpeg is always used) |
+| **Android** | Never: no FFmpeg on Android |
 
-Enable with:
-```toml
-lumina-video = { git = "https://github.com/lumina-video/lumina-video", features = ["ffmpeg"] }
-```
+To turn it off, depend on `lumina-video-core` with `default-features = false`; the macOS and Windows fallbacks then return an error instead of playing.
 
 ## Packaging Recommendations
 

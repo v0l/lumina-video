@@ -8,7 +8,14 @@ pub enum AudioError {
     NoAudioStream,
     DecoderInit(String),
     DecodeFailed(String),
+    Expired(String),
     SeekFailed(String),
+}
+
+impl AudioError {
+    pub fn is_expired(&self) -> bool {
+        matches!(self, Self::Expired(_))
+    }
 }
 
 impl std::fmt::Display for AudioError {
@@ -18,6 +25,7 @@ impl std::fmt::Display for AudioError {
             Self::NoAudioStream => write!(f, "No audio stream found"),
             Self::DecoderInit(s) => write!(f, "Decoder init failed: {s}"),
             Self::DecodeFailed(s) => write!(f, "Decode failed: {s}"),
+            Self::Expired(s) => write!(f, "Stream expired: {s}"),
             Self::SeekFailed(s) => write!(f, "Seek failed: {s}"),
         }
     }
@@ -32,6 +40,7 @@ pub struct AudioMetadata {
     pub codec: String,
     pub duration: Option<Duration>,
     pub start_time: Option<Duration>,
+    pub bit_rate: Option<u32>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -57,32 +66,50 @@ mod imp {
             Self::open(url, target_sample_rate, true)
         }
 
+        pub fn new_on_video_timeline_cancellable(
+            url: &str,
+            target_sample_rate: u32,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Result<Self, AudioError> {
+            Self::open_cancellable(url, target_sample_rate, true, cancel)
+        }
+
         fn open(url: &str, target_sample_rate: u32, relative: bool) -> Result<Self, AudioError> {
+            Self::open_cancellable(
+                url,
+                target_sample_rate,
+                relative,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            )
+        }
+
+        fn open_cancellable(
+            url: &str,
+            target_sample_rate: u32,
+            relative: bool,
+            cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        ) -> Result<Self, AudioError> {
             let providers = default_providers()
                 .ok_or_else(|| AudioError::DecoderInit("no media backend built".into()))?;
             let output = AudioOutput {
                 sample_rate: target_sample_rate,
                 channels: 2,
             };
-            let inner =
-                MediaAudioDecoder::open(url, std::sync::Arc::new(providers), output, relative)
-                    .map_err(|e| match e {
-                        MediaError::Open(s) if s.contains("No audio stream") => {
-                            AudioError::NoAudioStream
-                        }
-                        MediaError::Open(s) => AudioError::OpenFailed(s),
-                        MediaError::Unsupported(s) => AudioError::DecoderInit(s),
-                        MediaError::Decode(s) => AudioError::DecodeFailed(s),
-                        MediaError::Seek(s) => AudioError::SeekFailed(s),
-                    })?;
-            let stream = inner.stream();
-            let metadata = AudioMetadata {
-                sample_rate: stream.sample_rate,
-                channels: stream.channels as u16,
-                codec: stream.codec.clone(),
-                duration: inner.duration(),
-                start_time: stream.start_time,
-            };
+            let inner = MediaAudioDecoder::open_cancellable(
+                url,
+                std::sync::Arc::new(providers),
+                output,
+                relative,
+                cancel,
+            )
+            .map_err(|e| match e {
+                MediaError::Open(s) if s.contains("No audio stream") => AudioError::NoAudioStream,
+                MediaError::Open(s) => AudioError::OpenFailed(s),
+                MediaError::Unsupported(s) => AudioError::DecoderInit(s),
+                MediaError::Decode(s) => AudioError::DecodeFailed(s),
+                MediaError::Seek(s) => AudioError::SeekFailed(s),
+            })?;
+            let metadata = Self::metadata_of(&inner);
             tracing::info!(
                 "Audio: {}Hz -> {}Hz, {} channels, codec: {}",
                 metadata.sample_rate,
@@ -98,9 +125,18 @@ mod imp {
         }
 
         pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, AudioError> {
-            self.inner
-                .decode_next()
-                .map_err(|e| AudioError::DecodeFailed(e.to_string()))
+            self.inner.decode_next().map_err(|e| {
+                let text = e.to_string();
+                if text.contains("403") || text.contains("Forbidden") {
+                    AudioError::Expired(text)
+                } else {
+                    AudioError::DecodeFailed(text)
+                }
+            })
+        }
+
+        pub fn is_eof(&self) -> bool {
+            self.inner.is_eof()
         }
 
         pub fn seek(&mut self, position: Duration) -> Result<(), AudioError> {
@@ -113,10 +149,36 @@ mod imp {
             self.inner.set_output_rate(sample_rate);
         }
 
+        pub fn adopt_origin(&mut self, origin: Duration) {
+            self.inner.adopt_origin(origin);
+        }
+
+        pub fn set_output_channels(&mut self, channels: u16) {
+            self.inner.set_output_channels(channels);
+        }
+
+        pub fn source(&self) -> crate::audio_passthrough::AudioSource {
+            crate::audio_passthrough::source_of(self.inner.stream())
+        }
+
         pub fn select_track(&mut self, track: u32) -> Result<(), AudioError> {
             self.inner
                 .select_track(track)
-                .map_err(|e| AudioError::DecoderInit(e.to_string()))
+                .map_err(|e| AudioError::DecoderInit(e.to_string()))?;
+            self.metadata = Self::metadata_of(&self.inner);
+            Ok(())
+        }
+
+        fn metadata_of(inner: &MediaAudioDecoder) -> AudioMetadata {
+            let stream = inner.stream();
+            AudioMetadata {
+                sample_rate: stream.sample_rate,
+                channels: stream.channels as u16,
+                codec: stream.codec.clone(),
+                duration: inner.duration(),
+                start_time: stream.start_time,
+                bit_rate: (stream.bit_rate > 0).then_some(stream.bit_rate as u32),
+            }
         }
     }
 }

@@ -24,7 +24,7 @@ targets = [
 
 [dependencies]
 # Core decode + zero-copy pipeline (egui-free)
-lumina-video-core = { path = "../lumina-video-core", default-features = false }
+lumina-video-core = { path = "../lumina-video-core" }
 
 # Core egui
 egui = { workspace = true }
@@ -98,9 +98,6 @@ objc2-metal = { version = "0.3", default-features = false, features = ["std", "M
 wgpu = { version = "30" }
 # Profiling support
 profiling = { version = "1.0" }
-# FFmpeg for MKV/WebM container support (AVFoundation doesn't support these)
-# Requires one-time setup: ./scripts/setup-macos-ffmpeg.sh
-ffmpeg-next = { workspace = true }
 cpal = { workspace = true }
 opus = { workspace = true }
 symphonia-codec-aac = { workspace = true }
@@ -133,7 +130,7 @@ windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Security",
 ], optional = true }
-rodio = { version = "0.21", default-features = false, features = ["playback", "symphonia-all"], optional = true }
+rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"], optional = true }
 
 # Native-only dependencies (not available on wasm32)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -241,7 +238,7 @@ wgpu = { version = "30" }
 #
 #   - macOS: AVFoundation + VideoToolbox + FFmpeg (MKV/WebM)
 #            Requires one-time setup: ./scripts/setup-macos-ffmpeg.sh
-#   - Linux: FFmpeg software decode today; hardware decode through hwmedia is separate work
+#   - Linux: FFmpeg software decode; hardware decode through the `hwmedia` feature
 #   - Android: MediaCodec → AHardwareBuffer → Vulkan → wgpu
 #   - Web: HTMLVideoElement → WebGPU
 #   - Windows: Requires `windows-native-video` feature (opt-in until validated)

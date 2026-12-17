@@ -60,7 +60,7 @@ jobs:
         env:
           FFMPEG_TARGET_OS: macos
         run: |
-          brew install nasm pkg-config
+          brew install nasm pkg-config dav1d libxml2
           sudo mkdir -p /usr/local/lumina-ffmpeg
           sudo chown "$(id -u)" /usr/local/lumina-ffmpeg
           bash scripts/build-ffmpeg.sh /usr/local/lumina-ffmpeg
@@ -131,7 +131,7 @@ jobs:
           # Licence texts and the FFmpeg build line travel with the app
           cp LICENSE-MIT LICENSE-APACHE "${APP_DIR}/Contents/Resources/"
           cp /usr/local/lumina-ffmpeg/CONFIGURE_LINE.txt /usr/local/lumina-ffmpeg/SOURCE_URL.txt "${APP_DIR}/Contents/Resources/"
-          bash scripts/write-third-party-licenses.sh /usr/local/lumina-ffmpeg > "${APP_DIR}/Contents/Resources/THIRD_PARTY_LICENSES"
+          bash scripts/write-third-party-licenses.sh /usr/local/lumina-ffmpeg "${APP_DIR}/Contents/Resources" > "${APP_DIR}/Contents/Resources/THIRD_PARTY_LICENSES"
 
           # Create Info.plist
           cat > "${APP_DIR}/Contents/Info.plist" <<PLIST

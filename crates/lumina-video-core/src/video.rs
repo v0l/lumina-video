@@ -119,6 +119,10 @@ impl MacOSGpuSurface {
             _owner: owner,
         }
     }
+
+    pub fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -631,8 +635,22 @@ impl LinuxGpuSurface {
     ///
     /// For single-plane formats, this is the only fd.
     /// For multi-plane formats, this is the fd for the Y/luma plane.
+    pub(crate) fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
+
     pub fn primary_fd(&self) -> std::os::fd::RawFd {
         self.planes.first().map(|p| p.fd).unwrap_or(-1)
+    }
+
+    #[cfg(feature = "hwmedia")]
+    pub fn sand_layout(&self) -> Option<hwmedia::sand::SandLayout> {
+        let depth = match self.format {
+            PixelFormat::Nv12 => 8,
+            PixelFormat::P010 => 10,
+            _ => return None,
+        };
+        hwmedia::sand::SandLayout::from_drm(hwmedia::sand::drm_fourcc(depth), self.modifier)
     }
 
     /// Returns the primary plane's offset (from plane 0).
@@ -770,21 +788,44 @@ pub enum PixelFormat {
     Rgba,
     /// BGRA 32-bit (common on some platforms)
     Bgra,
+    P010,
+    Yuv420p10,
 }
 
 impl PixelFormat {
     /// Returns the number of planes for this format.
     pub fn num_planes(&self) -> usize {
         match self {
-            PixelFormat::Yuv420p => 3,
-            PixelFormat::Nv12 => 2,
+            PixelFormat::Yuv420p | PixelFormat::Yuv420p10 => 3,
+            PixelFormat::Nv12 | PixelFormat::P010 => 2,
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => 1,
         }
     }
 
     /// Returns true if this is a YUV-based format requiring conversion.
     pub fn is_yuv(&self) -> bool {
-        matches!(self, PixelFormat::Yuv420p | PixelFormat::Nv12)
+        matches!(
+            self,
+            PixelFormat::Yuv420p | PixelFormat::Nv12 | PixelFormat::P010 | PixelFormat::Yuv420p10
+        )
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        match self {
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => 10,
+            _ => 8,
+        }
+    }
+
+    pub fn bytes_per_sample(&self) -> usize {
+        match self {
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => 2,
+            _ => 1,
+        }
+    }
+
+    pub fn is_high_bit_depth(&self) -> bool {
+        self.bit_depth() > 8
     }
 }
 
@@ -1201,6 +1242,18 @@ pub trait VideoDecoderBackend: Send {
         None
     }
 
+    fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        None
+    }
+
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        None
+    }
+
+    fn timeline_origin(&self) -> Option<Duration> {
+        None
+    }
+
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         match self.hw_accel_type() {
             HwAccelType::None => crate::decode_path::DecodePathInfo::software(
@@ -1323,6 +1376,18 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         (**self).decode_path()
+    }
+
+    fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+        (**self).decode_path_handle()
+    }
+
+    fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        (**self).cancel_handle()
+    }
+
+    fn timeline_origin(&self) -> Option<Duration> {
+        (**self).timeline_origin()
     }
 
     fn take_audio_feed(&mut self) -> Option<crate::media_backend::AudioFeed> {
@@ -1469,5 +1534,10 @@ mod tests {
         assert_eq!(PixelFormat::Yuv420p.num_planes(), 3);
         assert_eq!(PixelFormat::Nv12.num_planes(), 2);
         assert_eq!(PixelFormat::Rgba.num_planes(), 1);
+        assert_eq!(PixelFormat::P010.num_planes(), 2);
+        assert_eq!(PixelFormat::Yuv420p10.num_planes(), 3);
+        assert!(PixelFormat::P010.is_yuv() && PixelFormat::Yuv420p10.is_yuv());
+        assert_eq!(PixelFormat::P010.bytes_per_sample(), 2);
+        assert_eq!(PixelFormat::Nv12.bit_depth(), 8);
     }
 }

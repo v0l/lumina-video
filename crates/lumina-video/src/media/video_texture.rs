@@ -99,6 +99,25 @@ fn pad_plane_data(data: &[u8], stride: usize, height: u32) -> (u32, Cow<'_, [u8]
     (aligned_stride, Cow::Owned(padded))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipelineKind {
+    Yuv420p,
+    Nv12,
+    Yuv420p10,
+    P010,
+    Rgb,
+}
+
+pub(crate) fn pipeline_kind_for(format: PixelFormat) -> PipelineKind {
+    match format {
+        PixelFormat::Yuv420p => PipelineKind::Yuv420p,
+        PixelFormat::Nv12 => PipelineKind::Nv12,
+        PixelFormat::Yuv420p10 => PipelineKind::Yuv420p10,
+        PixelFormat::P010 => PipelineKind::P010,
+        PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => PipelineKind::Rgb,
+    }
+}
+
 /// Resources for rendering video frames via wgpu.
 ///
 /// This struct is stored in egui's callback resources and contains
@@ -109,6 +128,8 @@ pub struct VideoRenderResources {
     pipeline_yuv420p: wgpu::RenderPipeline,
     /// The render pipeline for NV12 format
     pipeline_nv12: wgpu::RenderPipeline,
+    pipeline_yuv420p10: wgpu::RenderPipeline,
+    pipeline_p010: wgpu::RenderPipeline,
     /// The render pipeline for RGB passthrough
     pipeline_rgb: wgpu::RenderPipeline,
     /// Bind group layout for video textures
@@ -286,6 +307,8 @@ impl VideoRenderResources {
 
         let pipeline_yuv420p = create_pipeline("fs_main", "video_pipeline_yuv420p");
         let pipeline_nv12 = create_pipeline("fs_main_nv12", "video_pipeline_nv12");
+        let pipeline_yuv420p10 = create_pipeline("fs_main_yuv420p10", "video_pipeline_yuv420p10");
+        let pipeline_p010 = create_pipeline("fs_main_p010", "video_pipeline_p010");
         let pipeline_rgb = create_pipeline("fs_main_rgb", "video_pipeline_rgb");
 
         // Create cached 1x1 dummy texture for zero-copy RGB path (avoids per-frame allocation)
@@ -314,6 +337,8 @@ impl VideoRenderResources {
         Self {
             pipeline_yuv420p,
             pipeline_nv12,
+            pipeline_yuv420p10,
+            pipeline_p010,
             pipeline_rgb,
             bind_group_layout,
             uniform_buffer,
@@ -427,6 +452,8 @@ pub struct VideoTexture {
     /// so we must prevent AHardwareBuffer_release until the texture is dropped.
     #[cfg(target_os = "android")]
     _android_owner: Option<super::android_video::AndroidVideoFrame>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    _surface_owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl VideoTexture {
@@ -443,33 +470,24 @@ impl VideoTexture {
         let chroma_width = width.div_ceil(2);
         let chroma_height = height.div_ceil(2);
         let (y_size, u_size, v_size) = match format {
-            PixelFormat::Yuv420p => (
+            PixelFormat::Yuv420p | PixelFormat::Yuv420p10 => (
                 (width, height),
                 (chroma_width, chroma_height),
                 (chroma_width, chroma_height),
             ),
-            PixelFormat::Nv12 => ((width, height), (chroma_width, chroma_height), (1, 1)),
+            PixelFormat::Nv12 | PixelFormat::P010 => {
+                ((width, height), (chroma_width, chroma_height), (1, 1))
+            }
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => {
                 ((width, height), (1, 1), (1, 1))
             }
         };
 
-        // Determine texture format
-        let y_format = match format {
-            PixelFormat::Yuv420p | PixelFormat::Nv12 => wgpu::TextureFormat::R8Unorm,
-            PixelFormat::Rgb24 => wgpu::TextureFormat::Rgba8Unorm, // Will need conversion
-            PixelFormat::Rgba => wgpu::TextureFormat::Rgba8Unorm,
-            PixelFormat::Bgra => wgpu::TextureFormat::Bgra8Unorm,
-        };
-
-        let u_format = match format {
-            PixelFormat::Yuv420p => wgpu::TextureFormat::R8Unorm,
-            PixelFormat::Nv12 => wgpu::TextureFormat::Rg8Unorm, // Interleaved UV
-            _ => wgpu::TextureFormat::R8Unorm,
-        };
-
-        let v_format = wgpu::TextureFormat::R8Unorm;
-
+        let float_planes = !device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+        let [y_format, u_format, v_format] =
+            lumina_video_core::gpu_video::plane_formats(format, float_planes);
         // Create textures
         let create_texture = |size: (u32, u32), format: wgpu::TextureFormat, label: &str| {
             device.create_texture(&wgpu::TextureDescriptor {
@@ -534,6 +552,8 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _surface_owner: None,
         }
     }
 
@@ -611,6 +631,8 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _surface_owner: None,
         }
     }
 
@@ -743,16 +765,18 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            _surface_owner: None,
         })
     }
 
     /// Uploads a video frame to the GPU textures.
     pub fn upload(&self, queue: &wgpu::Queue, frame: &CpuFrame) {
         match frame.format {
-            PixelFormat::Yuv420p => {
+            PixelFormat::Yuv420p | PixelFormat::Yuv420p10 => {
                 self.upload_yuv420p(queue, frame);
             }
-            PixelFormat::Nv12 => {
+            PixelFormat::Nv12 | PixelFormat::P010 => {
                 self.upload_nv12(queue, frame);
             }
             PixelFormat::Rgba | PixelFormat::Bgra => {
@@ -1136,7 +1160,8 @@ mod native_render_callback {
                         })
                     };
                     match imported {
-                        Ok(video_texture) => {
+                        Ok(mut video_texture) => {
+                            video_texture._surface_owner = Some(surface.owner());
                             *texture_guard = Some(video_texture);
                             imported_ok = true;
                             tracing::trace!(
@@ -1769,10 +1794,11 @@ mod native_render_callback {
                         }
 
                         // Unsupported format: RGB24 (3-byte pixels not supported)
-                        PixelFormat::Rgb24 => {
+                        PixelFormat::Rgb24 | PixelFormat::P010 | PixelFormat::Yuv420p10 => {
                             tracing::debug!(
-                            "Linux zero-copy: skipping RGB24 format (3-byte pixels not supported), using CPU path"
-                        );
+                                "Linux zero-copy: skipping {:?} format, using CPU path",
+                                surface.format
+                            );
                         }
                     }
 
@@ -1923,18 +1949,16 @@ mod native_render_callback {
                 clip.height_px.max(0) as u32,
             );
 
-            // Select pipeline based on format
-            let pipeline = match self.format {
-                PixelFormat::Yuv420p => &video_resources.pipeline_yuv420p,
-                PixelFormat::Nv12 => &video_resources.pipeline_nv12,
-                PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => {
-                    &video_resources.pipeline_rgb
-                }
-            };
-
             // Get the video texture
             let texture_guard = self.texture.lock();
             if let Some(ref texture) = *texture_guard {
+                let pipeline = match pipeline_kind_for(texture.format) {
+                    PipelineKind::Yuv420p => &video_resources.pipeline_yuv420p,
+                    PipelineKind::Nv12 => &video_resources.pipeline_nv12,
+                    PipelineKind::Yuv420p10 => &video_resources.pipeline_yuv420p10,
+                    PipelineKind::P010 => &video_resources.pipeline_p010,
+                    PipelineKind::Rgb => &video_resources.pipeline_rgb,
+                };
                 tracing::debug!(
                     "paint: rendering {}x{} texture with format {:?}",
                     texture.width,
@@ -1953,3 +1977,46 @@ mod native_render_callback {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native_render_callback::VideoRenderCallback;
+
+#[cfg(test)]
+mod pipeline_choice_tests {
+    use super::{pipeline_kind_for, PipelineKind};
+    use lumina_video_core::video::PixelFormat;
+
+    #[test]
+    fn every_format_selects_the_pipeline_that_reads_its_planes() {
+        let expected = [
+            (PixelFormat::Yuv420p, PipelineKind::Yuv420p),
+            (PixelFormat::Nv12, PipelineKind::Nv12),
+            (PixelFormat::Yuv420p10, PipelineKind::Yuv420p10),
+            (PixelFormat::P010, PipelineKind::P010),
+            (PixelFormat::Rgb24, PipelineKind::Rgb),
+            (PixelFormat::Rgba, PipelineKind::Rgb),
+            (PixelFormat::Bgra, PipelineKind::Rgb),
+        ];
+        for (format, kind) in expected {
+            assert_eq!(pipeline_kind_for(format), kind, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn paint_selects_from_the_installed_texture_not_the_callback_default() {
+        let source = include_str!("video_texture.rs");
+        let paint = source
+            .split("fn paint(")
+            .nth(1)
+            .expect("the callback has a paint function");
+        let body = paint
+            .split("} // end native_render_callback module")
+            .next()
+            .unwrap_or(paint);
+        assert!(
+            body.contains("pipeline_kind_for(texture.format)"),
+            "the pipeline must follow the installed texture format"
+        );
+        assert!(
+            !body.contains("pipeline_kind_for(self.format)"),
+            "self.format is the callback default and is Yuv420p for a first NV12 frame"
+        );
+    }
+}

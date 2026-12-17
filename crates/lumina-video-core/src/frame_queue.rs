@@ -14,10 +14,13 @@ use parking_lot::{Condvar, Mutex};
 use crate::audio::AudioHandle;
 #[cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 use crate::audio_decoder::AudioDecoder;
-use crate::sync_metrics::{StallType, SyncMetrics};
 use crate::video::{VideoDecoderBackend, VideoFrame};
 
 /// Default number of frames to buffer ahead.
@@ -182,6 +185,10 @@ impl FrameQueue {
         frames.front().map(|f| f.pts)
     }
 
+    pub fn peek_pts_at(&self, index: usize) -> Option<Duration> {
+        self.frames.lock().get(index).map(|f| f.pts)
+    }
+
     /// Returns the number of frames currently in the queue.
     pub fn len(&self) -> usize {
         self.frames.lock().len()
@@ -293,6 +300,7 @@ pub struct DecodeThread {
     /// Shared buffering percentage (0-100, updated by decode thread)
     buffering_percent: Arc<std::sync::atomic::AtomicI32>,
     accepted_speed: Arc<AtomicU32>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl DecodeThread {
@@ -335,6 +343,7 @@ impl DecodeThread {
         let audio = audio_handle.clone();
         let accepted_speed = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let speed_ack = Arc::clone(&accepted_speed);
+        let cancel = decoder.cancel_handle();
 
         let handle = thread::spawn(move || {
             decode_loop(
@@ -352,6 +361,7 @@ impl DecodeThread {
             frame_rate,
             buffering_percent,
             accepted_speed,
+            cancel,
         }
     }
 
@@ -383,6 +393,9 @@ impl DecodeThread {
         // Stop the frame queue first to wake any blocked producers
         self.frame_queue.stop();
         self.stop_flag.store(true, Ordering::Release);
+        if let Some(cancel) = &self.cancel {
+            cancel.store(true, Ordering::Release);
+        }
         let _ = self.command_tx.send(DecodeCommand::Stop);
     }
 
@@ -779,10 +792,13 @@ fn decode_loop<D: VideoDecoderBackend>(
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
 #[cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 pub struct AudioThread {
-    /// Handle to the audio thread
     handle: Option<JoinHandle<()>>,
     /// Channel to send commands to the audio thread
     command_tx: crossbeam_channel::Sender<DecodeCommand>,
@@ -790,11 +806,22 @@ pub struct AudioThread {
     stop_flag: Arc<AtomicBool>,
     /// Audio handle for volume/mute control (shared with UI)
     audio_handle: crate::audio::AudioHandle,
+    prepared: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoTimeline {
+    pub start_time: Option<Duration>,
+    pub origin: Option<Duration>,
 }
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl AudioThread {
     /// Creates and starts a new audio decode thread.
@@ -802,21 +829,191 @@ impl AudioThread {
     /// # Arguments
     /// * `url` - The video URL or file path
     /// * `video_start_time` - The video stream's start time (for PTS offset calculation)
-    pub fn new(url: &str, video_start_time: Option<Duration>) -> Option<Self> {
+    pub fn new(
+        url: &str,
+        video_start_time: Option<Duration>,
+        media: Option<crate::media_info::MediaInfoHandle>,
+    ) -> Option<Self> {
+        Self::with_output(
+            url,
+            video_start_time,
+            media,
+            crate::audio_passthrough::AudioOutputCaps::default(),
+        )
+    }
+
+    pub fn with_output(
+        url: &str,
+        video_start_time: Option<Duration>,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+    ) -> Option<Self> {
+        Self::with_passthrough(
+            url,
+            video_start_time,
+            media,
+            caps,
+            None,
+            crate::audio_buffer::AudioBufferPolicy::from_environment(),
+        )
+    }
+
+    pub fn with_passthrough(
+        url: &str,
+        video_start_time: Option<Duration>,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+    ) -> Option<Self> {
+        Self::on_timeline(
+            url,
+            VideoTimeline {
+                start_time: video_start_time,
+                origin: None,
+            },
+            media,
+            caps,
+            passthrough,
+            buffer_policy,
+        )
+    }
+
+    pub fn on_timeline(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+    ) -> Option<Self> {
+        Self::spawn(url, video, media, caps, passthrough, buffer_policy, None)
+    }
+
+    pub fn prepare(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+        variant_height: Option<u32>,
+    ) -> Option<Self> {
+        Self::spawn(
+            url,
+            video,
+            media,
+            caps,
+            None,
+            buffer_policy,
+            Some((Arc::new(AtomicBool::new(false)), variant_height)),
+        )
+    }
+
+    pub fn is_prepared(&self) -> bool {
+        self.prepared
+            .as_ref()
+            .is_some_and(|ready| ready.load(Ordering::Acquire))
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn wait_prepared(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if self.is_prepared() {
+                return Ok(());
+            }
+            if self.is_finished() {
+                return Err(self
+                    .audio_handle
+                    .status()
+                    .error
+                    .unwrap_or_else(|| "the audio thread ended before it was prepared".into()));
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("not prepared within {timeout:?}"));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    pub fn start(&self) {
+        self.audio_handle.start_playback_epoch();
+        self.play();
+    }
+
+    fn spawn(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        caps: crate::audio_passthrough::AudioOutputCaps,
+        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+        prepared: Option<(Arc<AtomicBool>, Option<u32>)>,
+    ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let audio_handle = crate::audio::AudioHandle::new();
         audio_handle.set_available(true);
 
         // Set video start time BEFORE thread spawn to avoid race with finalize_stream_pts_offset
-        audio_handle.set_video_start_time(video_start_time);
+        audio_handle.set_video_start_time(video.start_time);
+        audio_handle.set_timeline_origin(video.origin);
 
         let stop = Arc::clone(&stop_flag);
         let handle_clone = audio_handle.clone();
         let url_owned = url.to_string();
+        let (prepared, variant_height) = match prepared {
+            Some((ready, height)) => (Some(ready), Some(height)),
+            None => (None, None),
+        };
+        let thread_prepared = prepared.clone();
 
         let handle = thread::spawn(move || {
-            audio_thread_main(url_owned, handle_clone, command_rx, stop);
+            let url_owned = match variant_height {
+                Some(height) => crate::hls_open::resolve(&url_owned, height)
+                    .map_or(url_owned, |resolved| resolved.url),
+                None => url_owned,
+            };
+            let resume = match passthrough {
+                Some(output) => match run_passthrough(
+                    &url_owned,
+                    &handle_clone,
+                    &command_rx,
+                    &stop,
+                    &caps,
+                    output,
+                ) {
+                    crate::audio_passthrough::PassthroughExit::Stop => return,
+                    crate::audio_passthrough::PassthroughExit::Pcm {
+                        track,
+                        position,
+                        speed,
+                        playing,
+                    } => Some(PcmResume {
+                        track,
+                        position,
+                        speed,
+                        playing,
+                    }),
+                },
+                None => None,
+            };
+            audio_thread_main(
+                url_owned,
+                handle_clone,
+                command_rx,
+                stop,
+                media,
+                PcmOutput {
+                    caps,
+                    buffer_policy,
+                    prepared: thread_prepared,
+                },
+                resume,
+            );
         });
 
         Some(Self {
@@ -824,6 +1021,7 @@ impl AudioThread {
             command_tx,
             stop_flag,
             audio_handle,
+            prepared,
         })
     }
 
@@ -855,6 +1053,13 @@ impl AudioThread {
         let _ = self.command_tx.send(DecodeCommand::SetSpeed(speed));
     }
 
+    pub fn stop_and_join(&mut self) {
+        self.stop();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     /// Stops the audio thread.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -864,7 +1069,11 @@ impl AudioThread {
 
 #[cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl Drop for AudioThread {
     fn drop(&mut self) {
@@ -878,17 +1087,241 @@ impl Drop for AudioThread {
 /// Processes a single audio command. Returns the result to apply.
 #[cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
-fn process_audio_command(
+struct AudioCommandContext<'a> {
+    media: &'a Option<crate::media_info::MediaInfoHandle>,
+    player_channels: u16,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+trait AudioSource {
+    fn seek(&mut self, position: Duration) -> Result<(), String>;
+    fn select_track(&mut self, track: u32) -> Result<(), String>;
+    fn set_output_rate(&mut self, sample_rate: u32);
+    fn set_output_channels(&mut self, channels: u16);
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl AudioSource for AudioDecoder {
+    fn seek(&mut self, position: Duration) -> Result<(), String> {
+        AudioDecoder::seek(self, position).map_err(|e| e.to_string())
+    }
+
+    fn select_track(&mut self, track: u32) -> Result<(), String> {
+        AudioDecoder::select_track(self, track).map_err(|e| e.to_string())
+    }
+
+    fn set_output_rate(&mut self, sample_rate: u32) {
+        AudioDecoder::set_output_rate(self, sample_rate)
+    }
+
+    fn set_output_channels(&mut self, channels: u16) {
+        AudioDecoder::set_output_channels(self, channels)
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+trait AudioTransport {
+    fn play(&mut self);
+    fn pause(&mut self);
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl AudioTransport for crate::audio::AudioPlayer {
+    fn play(&mut self) {
+        crate::audio::AudioPlayer::play(self)
+    }
+
+    fn pause(&mut self) {
+        crate::audio::AudioPlayer::pause(self)
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl AudioTransport for Box<dyn AudioTransport> {
+    fn play(&mut self) {
+        (**self).play()
+    }
+
+    fn pause(&mut self) {
+        (**self).pause()
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+))]
+impl AudioTransport for crate::packet_audio::NullOutput {
+    fn play(&mut self) {
+        crate::packet_audio::Transport::play(self)
+    }
+
+    fn pause(&mut self) {
+        crate::packet_audio::Transport::pause(self)
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+))]
+const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+struct AudioWorkerState {
+    resume_at: Option<Duration>,
+    playing: bool,
+    transport_playing: bool,
+    seeking: bool,
+    empty_decode_count: u32,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl AudioWorkerState {
+    fn gave_up_before_first_sample(&self, feed: &crate::ring_feed::RingFeed) -> bool {
+        !self.playing && !self.seeking && feed.awaiting_first()
+    }
+
+    fn new() -> Self {
+        Self {
+            resume_at: None,
+            playing: false,
+            transport_playing: false,
+            seeking: false,
+            empty_decode_count: 0,
+        }
+    }
+
+    fn on_empty_decode(&mut self, terminal: bool) {
+        self.empty_decode_count += 1;
+        let max_empty = if self.seeking {
+            MAX_EMPTY_DECODES_SEEKING
+        } else {
+            MAX_EMPTY_DECODES_NORMAL
+        };
+        if terminal || (!self.seeking && self.empty_decode_count >= max_empty) {
+            self.playing = false;
+            self.seeking = false;
+        } else if self.empty_decode_count == max_empty {
+            tracing::warn!(
+                "Audio: still no frames after {} empty decodes during seek",
+                self.empty_decode_count
+            );
+        }
+    }
+
+    fn apply(&mut self, result: CommandResult) -> bool {
+        match result {
+            CommandResult::Stop => return true,
+            CommandResult::Continue(Some(playing)) => {
+                self.playing = playing;
+                self.transport_playing = playing;
+            }
+            CommandResult::Continue(None) => {}
+            CommandResult::Seeking => {
+                self.playing = self.transport_playing;
+                self.seeking = true;
+                self.empty_decode_count = 0;
+            }
+        }
+        false
+    }
+
+    fn position(&mut self, handle: &crate::audio::AudioHandle, awaiting_first: bool) -> Duration {
+        let clock_valid = !awaiting_first
+            && handle.playback_epoch().is_some()
+            && handle.audio_base_pts().is_some();
+        if clock_valid {
+            self.resume_at = None;
+            handle.position_for_sync()
+        } else {
+            self.resume_at.unwrap_or(Duration::ZERO)
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn process_audio_command<P: AudioTransport, D: AudioSource>(
     cmd: DecodeCommand,
-    player: &mut crate::audio::AudioPlayer,
-    decoder: &mut AudioDecoder,
-    producer: &crate::audio_ring_buffer::RingBufferProducer,
-    first_samples: &mut bool,
+    player: &mut P,
+    decoder: &mut D,
+    feed: &mut crate::ring_feed::RingFeed,
+    state: &mut AudioWorkerState,
     handle: &crate::audio::AudioHandle,
-    base_rate: &u32,
+    context: &AudioCommandContext<'_>,
 ) -> CommandResult {
+    let media = context.media;
     match cmd {
         DecodeCommand::Stop => CommandResult::Stop,
         DecodeCommand::Play => {
@@ -900,8 +1333,10 @@ fn process_audio_command(
             CommandResult::Continue(Some(false))
         }
         DecodeCommand::Seek(position) => {
-            producer.request_flush();
-            *first_samples = true; // Next decoded frame reseeds base PTS
+            handle.update_status(|s| s.ended = false);
+            feed.flush();
+            feed.expect_start(Some(position));
+            state.resume_at = Some(position);
             if let Err(e) = decoder.seek(position) {
                 tracing::error!("Audio seek failed: {}", e);
             }
@@ -913,78 +1348,306 @@ fn process_audio_command(
         | DecodeCommand::SelectSubtitle(_)
         | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
         DecodeCommand::SelectAudio(track) => {
-            *first_samples = true;
-            producer.request_flush();
-            if let Err(e) = decoder.select_track(track) {
+            let resume = state.position(handle, feed.awaiting_first());
+            let selected = decoder.select_track(track);
+            if let Err(e) = &selected {
                 tracing::warn!("Audio track selection failed: {e}");
-            } else if let Err(e) = decoder.seek(handle.position_for_sync()) {
+            }
+            if !publish_accepted_audio_track(selected.is_ok(), media, track) {
+                return CommandResult::Continue(None);
+            }
+            decoder.set_output_channels(context.player_channels);
+            feed.flush();
+            feed.expect_start(Some(resume));
+            state.resume_at = Some(resume);
+            if let Err(e) = decoder.seek(resume) {
                 tracing::debug!("Audio reseek after track change: {e}");
             }
             CommandResult::Seeking
         }
         DecodeCommand::SetSpeed(speed) => {
-            let rate = (*base_rate as f32 / speed).round().max(1.0) as u32;
-            decoder.set_output_rate(rate);
-            handle.set_speed(speed);
+            decoder.set_output_rate(feed.set_speed(speed));
             CommandResult::Continue(None)
         }
     }
 }
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn publish_accepted_audio_track(
+    accepted: bool,
+    media: &Option<crate::media_info::MediaInfoHandle>,
+    track: u32,
+) -> bool {
+    if accepted {
+        if let Some(media) = media {
+            media.update(|m| m.selected_audio = Some(track));
+        }
+    }
+    accepted
+}
+
 /// The main audio thread function - creates player and runs decode loop.
 #[cfg(all(
     feature = "ffmpeg",
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+struct PcmResume {
+    track: Option<u32>,
+    position: Duration,
+    speed: f32,
+    playing: bool,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn run_passthrough(
+    url: &str,
+    handle: &crate::audio::AudioHandle,
+    commands: &crossbeam_channel::Receiver<DecodeCommand>,
+    stop: &Arc<AtomicBool>,
+    caps: &crate::audio_passthrough::AudioOutputCaps,
+    output: crate::audio_passthrough::PassthroughOutput,
+) -> crate::audio_passthrough::PassthroughExit {
+    let Some(providers) = crate::media_backend::default_providers() else {
+        return crate::audio_passthrough::PassthroughExit::Pcm {
+            track: None,
+            position: Duration::ZERO,
+            speed: 1.0,
+            playing: false,
+        };
+    };
+    crate::audio_passthrough::PassthroughThread {
+        url,
+        providers: &providers,
+        caps,
+        handle,
+        commands,
+        stop,
+    }
+    .run(output)
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+struct PcmOutput {
+    caps: crate::audio_passthrough::AudioOutputCaps,
+    buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+    prepared: Option<Arc<AtomicBool>>,
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn decode_prefill(
+    decoder: &mut AudioDecoder,
+    feed: &mut crate::ring_feed::RingFeed,
+    handle: &crate::audio::AudioHandle,
+    stop_flag: &AtomicBool,
+    prefill: usize,
+) {
+    let mut empty = 0;
+    while !stop_flag.load(Ordering::Acquire)
+        && feed.fill_level() + feed.pending_samples() < prefill
+    {
+        match decoder.decode_next() {
+            Ok(Some(samples)) => {
+                feed.write(&samples);
+                handle.feed_meter(&samples.data, samples.channels);
+            }
+            Ok(None) => {
+                empty += 1;
+                if decoder.is_eof() || empty >= MAX_EMPTY_DECODES_NORMAL {
+                    break;
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Audio prefill decode error: {e}");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 fn audio_thread_main(
     url: String,
     handle: crate::audio::AudioHandle,
     command_rx: crossbeam_channel::Receiver<DecodeCommand>,
     stop_flag: Arc<AtomicBool>,
+    media: Option<crate::media_info::MediaInfoHandle>,
+    output: PcmOutput,
+    resume: Option<PcmResume>,
 ) {
+    let PcmOutput {
+        caps,
+        buffer_policy,
+        prepared,
+    } = output;
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
 
     // Query device sample rate first so ring buffer capacity matches actual output rate
-    let device_sample_rate = match AudioPlayer::query_device_sample_rate() {
-        Ok(rate) => rate,
+    let null_output = crate::audio_output::null_output();
+    let device_sample_rate = if null_output {
+        crate::packet_audio::OUTPUT_RATE
+    } else {
+        match AudioPlayer::query_device_sample_rate() {
+            Ok(rate) => rate,
+            Err(e) => {
+                tracing::error!("Failed to query audio device: {}", e);
+                handle.update_status(|s| s.error = Some(e.clone()));
+                handle.set_available(false);
+                return;
+            }
+        }
+    };
+
+    let mut decoder = match AudioDecoder::new_on_video_timeline_cancellable(
+        &url,
+        device_sample_rate,
+        Arc::clone(&stop_flag),
+    ) {
+        Ok(mut d) => {
+            if let Some(origin) = handle.timeline_origin() {
+                d.adopt_origin(origin);
+            }
+            d
+        }
         Err(e) => {
-            tracing::error!("Failed to query audio device: {}", e);
+            tracing::error!("Failed to create audio decoder: {}", e);
+            handle.update_status(|s| s.error = Some(e.to_string()));
             handle.set_available(false);
             return;
         }
     };
 
-    // Create audio player backed by ring buffer sized for the actual device rate
-    let ring_config = RingBufferConfig::for_vod(device_sample_rate, 2);
-    let (mut player, producer) =
-        match AudioPlayer::new_ring_buffer(ring_config, Some(handle.clone()), None) {
-            Ok(pair) => pair,
+    let device_channels = if null_output {
+        crate::packet_audio::OUTPUT_CHANNELS
+    } else {
+        AudioPlayer::device_max_channels().unwrap_or(2)
+    };
+    let channels =
+        crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
+    AudioDecoder::set_output_channels(&mut decoder, channels);
+
+    handle.update_status(|s| {
+        let m = decoder.metadata();
+        s.codec = Some(m.codec.clone());
+        s.source_rate = m.sample_rate;
+        s.source_channels = u32::from(m.channels);
+        s.bitrate = m.bit_rate;
+    });
+    let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
+    let prefill = ring_config
+        .prefill_samples
+        .min(ring_config.capacity_samples / 2);
+    let channels = if null_output { 2 } else { channels };
+    let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) = if null_output {
+        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
+        handle.set_available(true);
+        handle.set_output_name(Some("null".to_string()));
+        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0);
+        (Box::new(output), producer, 2)
+    } else {
+        match AudioPlayer::new_ring_buffer_with_channels(
+            ring_config,
+            Some(handle.clone()),
+            None,
+            channels,
+            &buffer_policy,
+        ) {
+            Ok((player, producer)) => {
+                let player_channels = player.channels();
+                (Box::new(player), producer, player_channels)
+            }
             Err(e) => {
                 tracing::error!("Failed to create audio player: {}", e);
+                handle.update_status(|s| s.error = Some(e.clone()));
                 handle.set_available(false);
                 return;
             }
-        };
-    let mut decoder = match AudioDecoder::new_on_video_timeline(&url, device_sample_rate) {
-        Ok(d) => d,
-        Err(e) => {
-            tracing::error!("Failed to create audio decoder: {}", e);
-            handle.set_available(false);
-            return;
         }
     };
+    if player_channels != channels {
+        AudioDecoder::set_output_channels(&mut decoder, player_channels);
+    }
 
     // Finalize stream PTS offset now that we have audio metadata
     // (video start time was set by video_player before audio thread started)
     handle.finalize_stream_pts_offset(decoder.metadata().start_time);
 
-    let mut playing = false;
-    let mut seeking = false; // True while seeking - tolerate empty decodes
-    let mut empty_decode_count = 0;
-    let mut first_samples = true;
-    const MAX_EMPTY_DECODES_SEEKING: u32 = 100; // Allow ~1s of empty decodes during seek
-    const MAX_EMPTY_DECODES_NORMAL: u32 = 10; // Only ~100ms for normal EOF detection
+    let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), device_sample_rate);
+    feed.expect_start(Some(Duration::ZERO));
+    let mut state = AudioWorkerState::new();
+    if let Some(resume) = resume {
+        let context = AudioCommandContext {
+            media: &media,
+            player_channels,
+        };
+        let mut replay = Vec::new();
+        if let Some(track) = resume.track {
+            replay.push(DecodeCommand::SelectAudio(track));
+        }
+        replay.push(DecodeCommand::Seek(resume.position));
+        if (resume.speed - 1.0).abs() > f32::EPSILON {
+            replay.push(DecodeCommand::SetSpeed(resume.speed));
+        }
+        if resume.playing {
+            replay.push(DecodeCommand::Play);
+        }
+        for cmd in replay {
+            let result = process_audio_command(
+                cmd,
+                &mut player,
+                &mut decoder,
+                &mut feed,
+                &mut state,
+                &handle,
+                &context,
+            );
+            state.apply(result);
+        }
+    }
+
+    if let Some(ready) = &prepared {
+        decode_prefill(&mut decoder, &mut feed, &handle, &stop_flag, prefill);
+        ready.store(true, Ordering::Release);
+    }
 
     loop {
         if stop_flag.load(Ordering::Acquire) {
@@ -993,50 +1656,45 @@ fn audio_thread_main(
 
         // Process commands (non-blocking)
         while let Ok(cmd) = command_rx.try_recv() {
-            match process_audio_command(
+            let result = process_audio_command(
                 cmd,
                 &mut player,
                 &mut decoder,
-                &producer,
-                &mut first_samples,
+                &mut feed,
+                &mut state,
                 &handle,
-                &device_sample_rate,
-            ) {
-                CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
-                CommandResult::Continue(None) => {}
-                CommandResult::Seeking => {
-                    // Seek keeps playing but enters seeking state
-                    seeking = true;
-                    empty_decode_count = 0;
-                    tracing::debug!("Audio: entering seeking state");
-                }
+                &AudioCommandContext {
+                    media: &media,
+                    player_channels,
+                },
+            );
+            if state.apply(result) {
+                return;
             }
         }
 
+        feed.service();
+
         // When paused, wait for commands
-        if !playing {
+        if !state.playing {
             let cmd = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
                 Err(_) => continue,
             };
-            match process_audio_command(
+            let result = process_audio_command(
                 cmd,
                 &mut player,
                 &mut decoder,
-                &producer,
-                &mut first_samples,
+                &mut feed,
+                &mut state,
                 &handle,
-                &device_sample_rate,
-            ) {
-                CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
-                CommandResult::Continue(None) => {}
-                CommandResult::Seeking => {
-                    seeking = true;
-                    empty_decode_count = 0;
-                    tracing::debug!("Audio: entering seeking state (from paused)");
-                }
+                &AudioCommandContext {
+                    media: &media,
+                    player_channels,
+                },
+            );
+            if state.apply(result) {
+                return;
             }
             continue;
         }
@@ -1044,60 +1702,46 @@ fn audio_thread_main(
         // Decode the next audio samples
         let samples = match decoder.decode_next() {
             Ok(Some(samples)) => {
-                if seeking {
+                if state.seeking {
                     tracing::debug!("Audio: got frame after seek, exiting seeking state");
-                    seeking = false;
+                    state.seeking = false;
                 }
-                empty_decode_count = 0;
+                state.empty_decode_count = 0;
                 samples
             }
             Ok(None) => {
-                empty_decode_count += 1;
-                let max_empty = if seeking {
-                    MAX_EMPTY_DECODES_SEEKING
-                } else {
-                    MAX_EMPTY_DECODES_NORMAL
-                };
-
-                if empty_decode_count >= max_empty {
-                    if seeking {
-                        tracing::warn!(
-                            "Audio: still no frames after {} empty decodes during seek",
-                            empty_decode_count
-                        );
-                        // Don't stop - keep trying during seek
-                    } else {
-                        // True EOF - stop playing
-                        tracing::debug!(
-                            "Audio: EOF reached after {} empty decodes",
-                            empty_decode_count
-                        );
-                        playing = false;
-                    }
+                let eof = decoder.is_eof();
+                if eof {
+                    feed.finish();
+                    handle.update_status(|s| s.ended = true);
+                }
+                state.on_empty_decode(eof);
+                if state.gave_up_before_first_sample(&feed) {
+                    handle.report_start_failure("the audio stream produced no samples");
                 }
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
             Err(e) => {
                 tracing::error!("Audio decode error: {}", e);
+                if feed.awaiting_first() {
+                    handle.report_start_failure(format!("audio decode failed before the first sample: {e}"));
+                }
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
         };
 
         // Write decoded samples to ring buffer
-        if first_samples {
-            first_samples = false;
-            handle.set_audio_format(samples.sample_rate, samples.channels as u32);
-            handle.set_audio_base_pts(samples.pts);
-        }
-        producer.write(&samples.data);
+        feed.write(&samples);
+        handle.set_sink_silent(feed.sink_consumed_nothing().is_some());
+        handle.feed_meter(&samples.data, samples.channels);
 
         // Adaptive backpressure: the ring buffer is non-blocking (overwrites on overflow),
         // so we must throttle the decode thread. When the buffer is comfortably full,
         // sleep for roughly one audio frame duration. When low, decode at max speed.
-        let fill = producer.fill_level();
-        let cap = producer.capacity();
+        let fill = feed.fill_level() + feed.pending_samples();
+        let cap = feed.capacity();
         if fill > cap / 2 {
             thread::sleep(Duration::from_millis(20));
         } else if fill > cap / 4 {
@@ -1106,1739 +1750,414 @@ fn audio_thread_main(
     }
 }
 
-/// A simple frame scheduler that determines which frame to display.
-///
-/// This handles frame timing based on presentation timestamps.
-/// Number of smooth frames required to end recovery mode.
-const RECOVERY_FRAME_THRESHOLD: u32 = 30;
-
-/// Wall-clock duration before forcing a resync when stuck.
-/// This handles videos with sparse keyframes where gaps > position clamp can occur.
-const STUCK_TIMEOUT: Duration = Duration::from_secs(3);
-/// Near-boundary reject windows should recover faster than generic stuck handling.
-const NEAR_BOUNDARY_FORCE_TIMEOUT: Duration = Duration::from_millis(900);
-/// Startup tolerance while waiting for audio to begin.
-const AUDIO_STARTUP_AHEAD_TOLERANCE: Duration = Duration::from_millis(500);
-/// Base live tolerance once audio is running.
-const LIVE_BASE_AHEAD_TOLERANCE: Duration = Duration::from_millis(2000);
-/// Maximum adaptive live tolerance to avoid unbounded A/V divergence.
-const LIVE_MAX_AHEAD_TOLERANCE: Duration = Duration::from_millis(4600);
-/// Margin added when adapting to near-boundary gaps.
-const LIVE_AHEAD_MARGIN: Duration = Duration::from_millis(180);
-/// Only treat this much extra gap beyond base as near-boundary.
-const LIVE_NEAR_BOUNDARY_RANGE: Duration = Duration::from_millis(2600);
-/// Small jitter allowance to avoid thrashing exactly at tolerance boundaries.
-const LIVE_ACCEPT_JITTER_TOLERANCE: Duration = Duration::from_millis(90);
-/// Reject windows starting this frequently indicate a scheduler thrash burst.
-const REJECT_BURST_WINDOW: Duration = Duration::from_millis(140);
-/// Number of rapid reject-window starts before enabling burst tolerance.
-const REJECT_BURST_THRESHOLD: u32 = 8;
-/// Duration to keep elevated tolerance during a detected burst.
-const REJECT_BURST_TOLERANCE_HOLD: Duration = Duration::from_secs(2);
-/// How long to wait for audio clock movement before treating timing as "started".
-const AUDIO_CLOCK_START_GRACE: Duration = Duration::from_secs(2);
-/// Minimum interval between repeated audio-clock-zero diagnostics.
-const AUDIO_ZERO_DIAG_COOLDOWN: Duration = Duration::from_secs(2);
-/// Larger gaps are treated as stale and dropped.
-const STALE_GAP_THRESHOLD: Duration = Duration::from_secs(10);
-/// If repeated forced-resync attempts fail in one reject window, drop one head frame.
-const MAX_FORCED_RESYNCS_PER_WINDOW: u32 = 2;
-/// Lead target after a discontinuity rebase.
-const OFFSET_REBASE_TARGET_LEAD: Duration = Duration::from_millis(150);
-/// Minimum stable lead required before applying a one-shot rebase.
-const OFFSET_REBASE_MIN_LEAD: Duration = Duration::from_millis(2500);
-/// Consecutive stable reject samples required before rebasing.
-const OFFSET_REBASE_MIN_STABLE_SAMPLES: u32 = 6;
-/// Maximum per-sample lead wobble still considered stable.
-const OFFSET_REBASE_STABILITY_TOLERANCE: Duration = Duration::from_millis(220);
-/// Clamp to avoid unbounded scheduler bias.
-const MAX_VIDEO_PTS_BIAS: Duration = Duration::from_secs(8);
-/// Rendering gap threshold: if get_next_frame() hasn't been called for this long,
-/// the app was likely backgrounded (alt-tabbed). Audio continues via cpal but video
-/// frame consumption stalls, causing A/V drift equal to the gap duration.
-/// Normal call interval is ~16ms (60fps vsync); 100ms catches throttled rendering
-/// (macOS backgrounds apps at ~5-10fps) without false-triggering during normal playback.
-const RENDERING_GAP_THRESHOLD: Duration = Duration::from_millis(100);
-/// Stale frame threshold: skip frames whose PTS lags audio by more than this.
-/// Prevents displaying old content (and recording false drift) during catch-up
-/// after app backgrounding. Matches SYNC_DRIFT_THRESHOLD_MS (100ms) so we never
-/// display a frame that would register as out-of-sync.
-const STALE_FRAME_LAG_THRESHOLD: Duration = Duration::from_millis(100);
-/// Max number of aggressive catch-up frame admissions before escalating.
-const CATCH_UP_MAX_FRAMES: u32 = 10;
-/// If catch-up does not recover quickly, escalate to forced resync.
-const CATCH_UP_MAX_DURATION: Duration = Duration::from_millis(1300);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RejectHandlingState {
-    Normal,
-    CatchUp,
-    Resync,
-}
-
-/// The scheduler only advances position when frames are actually being delivered,
-/// preventing the scroll bar from advancing during buffering.
-pub struct FrameScheduler {
-    /// The current playback position (updated from frame PTS)
-    current_position: Duration,
-    /// The last frame that was displayed
-    current_frame: Option<Arc<VideoFrame>>,
-    frame_serial: u64,
-    delivered_serial: u64,
-    /// Time when playback started (or was resumed) - only set after first frame arrives
-    playback_start_time: Option<std::time::Instant>,
-    /// Position when playback started (synced to frame PTS)
-    playback_start_position: Duration,
-    /// True if we're waiting for the first frame after play/seek
-    waiting_for_first_frame: bool,
-    /// True if playback has been requested (even if waiting for first frame)
-    playback_requested: bool,
-    /// True if we're stalled (queue empty during playback)
-    stalled: bool,
-    /// A/V sync metrics tracker
-    sync_metrics: SyncMetrics,
-    /// Audio handle for getting playback position
-    audio_handle: Option<AudioHandle>,
-    /// Number of frames displayed since recovery started (for ending recovery)
-    frames_since_recovery: u32,
-    /// Wall-clock time when rejection streak started (for stuck detection)
-    rejection_start_time: Option<std::time::Instant>,
-    /// Monotonic seek generation to identify stale frames
-    seek_generation: u64,
-    /// Time when audio first started (position > 0) - for accurate elapsed measurement
-    audio_start_time: Option<std::time::Instant>,
-    /// Audio position when audio_start_time was recorded (for seek-aware drift calculation)
-    audio_start_pos: Duration,
-    /// Last time we logged 10s A/V clock delta diagnostics.
-    last_clock_delta_log: Option<std::time::Instant>,
-    /// Wall-clock elapsed and audio_delta at last log point (for computing 10s deltas).
-    last_clock_delta_values: Option<(Duration, Duration)>,
-    /// Number of consecutive rejections in the current reject window.
-    rejection_count: u32,
-    /// Peak observed A/V gap in the current reject window.
-    rejection_peak_gap: Duration,
-    /// Number of force-resync attempts in the current reject window.
-    forced_resyncs_in_window: u32,
-    /// Last wall-clock time when a reject window started.
-    last_reject_window_start: Option<std::time::Instant>,
-    /// Number of rapid reject-window starts in the current burst.
-    reject_burst_count: u32,
-    /// Elevated tolerance window to break repeated reject thrash.
-    burst_tolerance_until: Option<std::time::Instant>,
-    /// Last time we logged detailed "audio clock still zero" diagnostics.
-    last_audio_zero_diag: Option<std::time::Instant>,
-    /// Current reject-handling phase.
-    reject_state: RejectHandlingState,
-    /// Number of frames aggressively accepted while in catch-up.
-    catch_up_frames_in_window: u32,
-    /// One-shot guard: only apply one offset rebase per reject window.
-    offset_rebased_in_window: bool,
-    /// Last lead seen during the current reject window.
-    last_reject_lead: Option<Duration>,
-    /// Number of consecutive stable lead samples in the reject window.
-    stable_reject_lead_samples: u32,
-    /// Scheduler-only bias to account for persistent video PTS lead over audio.
-    video_pts_bias: Duration,
-    /// Accumulated clock-drift correction in microseconds (signed).
-    /// Applied alongside `video_pts_bias` at the frame acceptance point.
-    /// Combined total is clamped to ±MAX_VIDEO_PTS_BIAS.
-    clock_drift_correction_us: i64,
-    /// Last wall-clock time the drift controller ran.
-    last_drift_update: Option<std::time::Instant>,
-    /// True when drift correction is actively slewing (hysteresis state).
-    drift_correction_active: bool,
-    /// EMA-smoothed drift signal (microseconds) for controller input.
-    smoothed_drift_us: f64,
-    /// Deadline accumulator for frame-rate pacing.
-    /// Advances by `frame_pacing_interval` on each accept, producing a natural
-    /// 2-3 tick cadence (e.g., 24fps on 60Hz) instead of hard 3-tick quantization.
-    next_frame_due: Option<std::time::Instant>,
-    /// Minimum interval between frame acceptances (1/fps), derived from metadata.
-    /// Zero disables pacing (e.g., for VOD or unknown frame rate).
-    frame_pacing_interval: Duration,
-    /// When true, audio position drives frame selection (VOD/FFmpeg).
-    /// When false, wall-clock drives frame selection but audio is still
-    /// tracked for sync metrics (MoQ live).
-    use_audio_as_sync_master: bool,
-    /// True when frozen due to audio ring buffer underrun (separate from queue-empty `stalled`).
-    audio_stalled: bool,
-    /// Wall-clock time when audio stall started (for timeout).
-    audio_stall_start: Option<std::time::Instant>,
-    /// Latched bypass: after a stall timeout, skip re-entering stall until audio
-    /// truly recovers (i.e. `is_audio_stalled()` returns false).
-    ignore_audio_stall_until_recovered: bool,
-    /// True once the initial audio-video PTS bias has been computed (one-shot).
-    initial_pts_bias_applied: bool,
-    /// Deferred epoch: the PTS threshold at which to enable the cpal playback epoch.
-    /// Set during MoQ rebase so audio stays gated while old GOP frames are consumed.
-    /// Cleared once a frame with PTS >= this value is accepted.
-    deferred_epoch_pts: Option<Duration>,
-    /// Last time get_next_frame() was called (for rendering gap detection).
-    /// A gap > RENDERING_GAP_THRESHOLD indicates the app was backgrounded.
-    last_get_next_frame_time: Option<std::time::Instant>,
-    rate: f32,
-}
-
-impl FrameScheduler {
-    /// Creates a new frame scheduler.
-    pub fn new() -> Self {
-        Self {
-            current_position: Duration::ZERO,
-            current_frame: None,
-            frame_serial: 0,
-            delivered_serial: 0,
-            playback_start_time: None,
-            playback_start_position: Duration::ZERO,
-            waiting_for_first_frame: false,
-            playback_requested: false,
-            stalled: false,
-            sync_metrics: SyncMetrics::new(),
-            audio_handle: None,
-            frames_since_recovery: 0,
-            rejection_start_time: None,
-            seek_generation: 0,
-            audio_start_time: None,
-            audio_start_pos: Duration::ZERO,
-            last_clock_delta_log: None,
-            last_clock_delta_values: None,
-            rejection_count: 0,
-            rejection_peak_gap: Duration::ZERO,
-            forced_resyncs_in_window: 0,
-            last_reject_window_start: None,
-            reject_burst_count: 0,
-            burst_tolerance_until: None,
-            last_audio_zero_diag: None,
-            reject_state: RejectHandlingState::Normal,
-            catch_up_frames_in_window: 0,
-            offset_rebased_in_window: false,
-            last_reject_lead: None,
-            stable_reject_lead_samples: 0,
-            video_pts_bias: Duration::ZERO,
-            clock_drift_correction_us: 0,
-            last_drift_update: None,
-            drift_correction_active: false,
-            smoothed_drift_us: 0.0,
-            next_frame_due: None,
-            frame_pacing_interval: Duration::ZERO,
-            use_audio_as_sync_master: true,
-            audio_stalled: false,
-            audio_stall_start: None,
-            ignore_audio_stall_until_recovered: false,
-            initial_pts_bias_applied: false,
-            deferred_epoch_pts: None,
-            last_get_next_frame_time: None,
-            rate: 1.0,
-        }
-    }
-
-    fn scaled(&self, elapsed: Duration) -> Duration {
-        if (self.rate - 1.0).abs() < f32::EPSILON {
-            elapsed
-        } else {
-            elapsed.mul_f32(self.rate)
-        }
-    }
-
-    pub fn set_rate(&mut self, rate: f32) -> bool {
-        if !rate.is_finite() {
-            return false;
-        }
-        let rate = rate.clamp(0.25, 4.0);
-        if let Some(start) = self.playback_start_time {
-            self.playback_start_position += self.scaled(start.elapsed());
-            self.playback_start_time = Some(std::time::Instant::now());
-        }
-        self.rate = rate;
-        true
-    }
-
-    pub fn rate(&self) -> f32 {
-        self.rate
-    }
-
-    /// Creates a new frame scheduler with audio handle for sync tracking.
-    pub fn with_audio_handle(audio_handle: AudioHandle) -> Self {
-        let mut s = Self::new();
-        s.set_audio_handle(audio_handle);
-        s
-    }
-
-    /// Sets the audio handle for sync tracking and uses audio as master clock.
-    pub fn set_audio_handle(&mut self, audio_handle: AudioHandle) {
-        self.audio_handle = Some(audio_handle);
-        self.last_audio_zero_diag = None;
-        self.sync_metrics.set_using_audio_clock(true);
-        self.use_audio_as_sync_master = true;
-    }
-
-    /// Sets the audio handle for sync metrics only (wall-clock drives frame pacing).
-    /// Used for MoQ live where audio handle arrives late and the handoff to
-    /// audio-as-master-clock would cause a position discontinuity.
-    pub fn set_audio_handle_metrics_only(&mut self, audio_handle: AudioHandle) {
-        self.audio_handle = Some(audio_handle);
-        self.last_audio_zero_diag = None;
-        self.sync_metrics.set_using_audio_clock(true);
-        self.use_audio_as_sync_master = false;
-    }
-
-    /// Clears the audio handle, falling back to wall-clock for frame pacing.
-    pub fn clear_audio_handle(&mut self) {
-        self.audio_handle = None;
-        self.sync_metrics.set_using_audio_clock(false);
-        self.use_audio_as_sync_master = true; // reset to default
-        self.audio_start_time = None;
-        self.audio_start_pos = Duration::ZERO;
-        self.initial_pts_bias_applied = false;
-        self.deferred_epoch_pts = None;
-        self.audio_stalled = false;
-        self.audio_stall_start = None;
-        self.ignore_audio_stall_until_recovered = false;
-        self.last_get_next_frame_time = None;
-        self.reset_drift_correction();
-    }
-
-    /// Resets drift correction state: zeroes the accumulated correction and
-    /// clears the EMA filter so the controller restarts cleanly.
-    fn reset_drift_correction(&mut self) {
-        self.clock_drift_correction_us = 0;
-        self.last_drift_update = None;
-        self.drift_correction_active = false;
-        self.smoothed_drift_us = 0.0;
-    }
-
-    /// Returns the PTS used to anchor the playback clock (first video frame PTS).
-    pub fn playback_start_position(&self) -> Duration {
-        self.playback_start_position
-    }
-
-    /// Sets the initial video PTS bias to compensate for audio-video PTS offset
-    /// when subscribing mid-stream (e.g., MoQ join where first video frame is at
-    /// the start of a GOP but first audio frame is at the live edge).
-    pub fn set_initial_pts_bias(&mut self, bias: Duration) {
-        let clamped = std::cmp::min(bias, MAX_VIDEO_PTS_BIAS);
-        if !clamped.is_zero() {
-            tracing::info!(
-                "Initial video PTS bias: {}ms (audio ahead of video at join)",
-                clamped.as_millis()
-            );
-            self.video_pts_bias = clamped;
-        }
-    }
-
-    /// Sets frame-rate pacing for live streams. When fps > 0, the scheduler
-    /// won't accept a new frame sooner than 1/fps after the last acceptance.
-    /// This prevents burst consumption of group-boundary deliveries.
-    /// Updates pacing if fps changes (e.g., provisional → accurate metadata).
-    pub fn set_frame_rate_pacing(&mut self, fps: f32) {
-        if fps <= 0.0 {
-            return;
-        }
-        let new_interval = Duration::from_secs_f64(1.0 / fps as f64);
-        if self.frame_pacing_interval == new_interval {
-            return; // No change
-        }
-        let was_zero = self.frame_pacing_interval.is_zero();
-        self.frame_pacing_interval = new_interval;
-        if was_zero {
-            tracing::info!(
-                "Frame-rate pacing enabled: {:.1} fps ({:.1}ms interval)",
-                fps,
-                1000.0 / fps as f64,
-            );
-        } else {
-            tracing::info!(
-                "Frame-rate pacing updated: {:.1} fps ({:.1}ms interval)",
-                fps,
-                1000.0 / fps as f64,
-            );
-        }
-    }
-
-    /// Disables frame-rate pacing (e.g., when a stream acquires duration metadata
-    /// and is no longer treated as live).
-    pub fn clear_frame_rate_pacing(&mut self) {
-        if !self.frame_pacing_interval.is_zero() {
-            tracing::info!("Frame-rate pacing disabled");
-            self.frame_pacing_interval = Duration::ZERO;
-            self.next_frame_due = None;
-        }
-    }
-
-    /// Advances the frame-pacing deadline accumulator.
-    /// Uses `due + interval` (not `now + interval`) to maintain a smooth cadence.
-    /// Snaps forward if the deadline fell behind by more than one interval
-    /// (e.g., after a stall) to prevent burst catch-up.
-    fn advance_frame_pacing(&mut self) {
-        if self.frame_pacing_interval.is_zero() {
-            return;
-        }
-        let now = std::time::Instant::now();
-        self.next_frame_due = Some(match self.next_frame_due {
-            Some(due) => {
-                let next = due + self.frame_pacing_interval;
-                // Snap forward if we fell behind by more than one interval
-                if next + self.frame_pacing_interval < now {
-                    now + self.frame_pacing_interval
-                } else {
-                    next
-                }
-            }
-            None => now + self.frame_pacing_interval,
-        });
-    }
-
-    /// Returns the sync metrics tracker.
-    pub fn sync_metrics(&self) -> &SyncMetrics {
-        &self.sync_metrics
-    }
-
-    /// Returns the current audio position normalized for sync comparison.
-    ///
-    /// Uses `position_for_sync()` which adjusts for any PTS offset between
-    /// audio and video streams, making it directly comparable to video PTS.
-    fn audio_position(&self) -> Duration {
-        self.audio_handle
-            .as_ref()
-            .map(|h| h.position_for_sync())
-            .unwrap_or(Duration::ZERO)
-    }
-
-    /// Returns the position to use for frame selection (A/V sync).
-    ///
-    /// # Audio as Master Clock
-    ///
-    /// When audio is available and playing (position > 0), we use audio position
-    /// as the master clock. This ensures video stays synchronized with actual
-    /// audio playback, accounting for audio buffer latency.
-    ///
-    /// Falls back to wall-clock time when:
-    /// - No audio handle is set
-    /// - Audio is not available
-    /// - Audio hasn't started yet (position == 0)
-    fn sync_position(&self) -> Duration {
-        // Get wall-clock position as baseline
-        let wall_clock_pos = self.position();
-
-        // Only use audio as master clock when explicitly enabled (VOD/FFmpeg).
-        // MoQ live uses wall-clock for frame pacing to avoid late-bind discontinuity.
-        if !self.use_audio_as_sync_master {
-            return wall_clock_pos;
-        }
-
-        // Try to use audio as master clock
-        if let Some(ref audio) = self.audio_handle {
-            if audio.is_available() {
-                let audio_pos = audio.position_for_sync();
-                // Only use audio position if audio has actually started
-                if audio_pos > Duration::ZERO {
-                    // Once audio has started, always use it as master clock.
-                    // Don't fall back to wall-clock even if audio is behind -
-                    // video should slow down to match audio, not race ahead.
-                    return audio_pos;
-                } else {
-                    // Audio available but not started yet (position == 0).
-                    // Return playback_start_position to hold video at first frame
-                    // while waiting for audio to buffer and start.
-                    // This prevents video from racing ahead of audio.
-                    let elapsed = self
-                        .playback_start_time
-                        .map(|t| t.elapsed())
-                        .unwrap_or(Duration::ZERO);
-                    if elapsed < Duration::from_millis(500) {
-                        // During initial startup, hold at start position
-                        return self.playback_start_position;
-                    }
-                    // If we've been waiting too long (>500ms), something is wrong
-                    // with audio - fall back to wall-clock to avoid stall
-                    tracing::warn!(
-                        "sync_position: audio not started after {:?}ms, falling back to wall-clock",
-                        elapsed.as_millis()
-                    );
-                }
-            }
-        }
-
-        // Fallback to wall-clock position
-        wall_clock_pos
-    }
-
-    /// Starts or resumes playback.
-    /// Note: The clock doesn't actually start until the first frame arrives.
-    pub fn start(&mut self) {
-        self.playback_requested = true;
-        self.waiting_for_first_frame = true;
-        self.stalled = false;
-        self.reset_rejection_tracking();
-        self.last_clock_delta_log = None;
-        self.last_clock_delta_values = None;
-        // Don't set playback_start_time yet - wait for first frame
-    }
-
-    /// Pauses playback.
-    pub fn pause(&mut self) {
-        self.playback_requested = false;
-        self.waiting_for_first_frame = false;
-        self.stalled = false;
-        self.reset_rejection_tracking();
-        self.audio_start_time = None;
-        self.audio_start_pos = Duration::ZERO;
-        self.last_clock_delta_log = None;
-        self.last_clock_delta_values = None;
-        // Preserve clock_drift_correction_us across pause/resume — the
-        // accumulated correction is still valid since the clock pair hasn't changed.
-        self.last_drift_update = None;
-        self.drift_correction_active = false;
-        self.smoothed_drift_us = 0.0;
-        if let Some(start) = self.playback_start_time.take() {
-            // Calculate wall-clock position
-            let wall_clock_pos = self.playback_start_position + self.scaled(start.elapsed());
-
-            // Use frame PTS if wall-clock has run away (e.g., after loops)
-            if let Some(ref frame) = self.current_frame {
-                let max_pos = frame.pts + Duration::from_secs(1);
-                self.current_position = if wall_clock_pos > max_pos {
-                    frame.pts
-                } else {
-                    wall_clock_pos
-                };
-            } else {
-                self.current_position = wall_clock_pos;
-            }
-        }
-    }
-
-    /// Seeks to a new position.
-    pub fn seek(&mut self, position: Duration) {
-        tracing::debug!(
-            "FrameScheduler::seek: position={:?}, playback_requested={}, prev_current_frame={:?}",
-            position,
-            self.playback_requested,
-            self.current_frame.as_ref().map(|f| f.pts)
-        );
-
-        self.current_position = position;
-        self.playback_start_position = position;
-        self.current_frame = None;
-        self.stalled = false;
-        self.reset_rejection_tracking();
-        self.seek_generation = self.seek_generation.wrapping_add(1);
-        self.video_pts_bias = Duration::ZERO;
-        self.reset_drift_correction();
-        self.initial_pts_bias_applied = false;
-        self.deferred_epoch_pts = None;
-        self.last_get_next_frame_time = None;
-
-        // Reset sync metrics on seek to clear max_drift from transient spikes
-        self.sync_metrics.reset();
-        // Set grace period to filter drift spikes during seek warmup
-        self.sync_metrics.set_grace_period(30);
-
-        // Always clear audio clock state on seek — even while paused — so stale
-        // epoch/base_pts don't leak into position() when playback later resumes.
-        if let Some(ref audio) = self.audio_handle {
-            audio.clear_playback_epoch();
-            audio.clear_native_position();
-            audio.reset_samples_played();
-            audio.clear_audio_base_pts();
-        }
-
-        if self.playback_requested {
-            // Wait for first frame at new position before resuming clock
-            self.waiting_for_first_frame = true;
-            self.playback_start_time = None;
-            self.audio_start_time = None;
-            self.audio_start_pos = Duration::ZERO;
-            self.last_clock_delta_log = None;
-            self.last_clock_delta_values = None;
-        }
-    }
-
-    /// Returns the current playback position.
-    pub fn position(&self) -> Duration {
-        // If stalled (queue empty or audio underrun), return the last known position
-        // to prevent the scroll bar / subtitles from advancing during buffering
-        if self.stalled || self.audio_stalled {
-            return self.current_position;
-        }
-
-        // Use wall-clock for smooth updates, but don't exceed the last frame's PTS
-        // This prevents position from running ahead of actual video playback
-        let wall_clock_pos = match self.playback_start_time {
-            Some(start) => self.playback_start_position + self.scaled(start.elapsed()),
-            None => return self.current_position,
-        };
-
-        // Clamp to current frame PTS to prevent runaway position
-        if let Some(ref frame) = self.current_frame {
-            // Allow wall-clock to be ahead for smooth scrubbing.
-            // Use 3 seconds to handle keyframe gaps after seeking - keyframe-based
-            // seeking can create gaps > 1s between the first decoded frame and
-            // the next available frame in the stream.
-            let max_pos = frame.pts + Duration::from_secs(3);
-            if wall_clock_pos > max_pos {
-                return frame.pts;
-            }
-        }
-
-        wall_clock_pos
-    }
-
-    /// Returns true if playback is active (clock is running).
-    pub fn is_playing(&self) -> bool {
-        self.playback_start_time.is_some()
-    }
-
-    /// Returns true if playback has been requested (even if buffering).
-    pub fn is_playback_requested(&self) -> bool {
-        self.playback_requested
-    }
-
-    /// Returns true when stalled due to either queue-empty or audio ring buffer underrun.
-    pub fn is_stalled(&self) -> bool {
-        self.stalled || self.audio_stalled
-    }
-
-    /// Returns true when frozen specifically due to audio ring buffer underrun.
-    pub fn is_audio_stall(&self) -> bool {
-        self.audio_stalled
-    }
-
-    /// Clears audio stall state (called when audio handle becomes stale/unavailable).
-    pub fn clear_audio_stall(&mut self) {
-        self.ignore_audio_stall_until_recovered = false;
-        if self.audio_stalled {
-            self.audio_stalled = false;
-            self.audio_stall_start = None;
-            if self.playback_requested {
-                self.playback_start_time = Some(std::time::Instant::now());
-                self.playback_start_position = self.current_position;
-            }
-            self.frames_since_recovery = 0;
-            tracing::debug!(
-                "Cleared audio stall (handle removed) at {:?}",
-                self.current_position
-            );
-        }
-    }
-
-    /// Called when a frame is received to sync the clock.
-    /// If we were waiting for the first frame, this starts the clock.
-    fn on_frame_received(&mut self, frame_pts: Duration) {
-        if self.waiting_for_first_frame && self.playback_requested {
-            // First frame after play/seek - start the clock synced to frame PTS
-            self.playback_start_time = Some(std::time::Instant::now());
-            self.playback_start_position = frame_pts;
-            self.waiting_for_first_frame = false;
-
-            // Start the shared audio playback epoch so A/V clocks are synchronized.
-            // Skip for MoQ (wall-clock mode): the rebase block in get_next_frame()
-            // will enable the epoch after aligning the video clock to audio_base_pts.
-            // Setting it here would let cpal consume ring buffer samples before the
-            // rebase, creating a permanent A/V content offset.
-            if self.use_audio_as_sync_master {
-                if let Some(ref audio) = self.audio_handle {
-                    audio.start_playback_epoch();
-                    tracing::debug!(
-                        "Clock started at frame PTS {:?}, audio epoch synchronized",
-                        frame_pts
-                    );
-                } else {
-                    tracing::debug!("Clock started at frame PTS {:?}", frame_pts);
-                }
-            } else {
-                tracing::debug!(
-                    "Clock started at frame PTS {:?} (epoch deferred for MoQ rebase)",
-                    frame_pts
-                );
-            }
-        }
-    }
-
-    fn audio_started_for_timing(&self) -> bool {
-        self.audio_handle
-            .as_ref()
-            .map(|h| {
-                if !h.is_available() {
-                    return true;
-                }
-                if h.position_for_sync() > Duration::ZERO {
-                    return true;
-                }
-                self.playback_start_time
-                    .map(|t| t.elapsed() >= AUDIO_CLOCK_START_GRACE)
-                    .unwrap_or(false)
-            })
-            .unwrap_or(true)
-    }
-
-    fn maybe_log_audio_zero_diag(
-        &mut self,
-        now: std::time::Instant,
-        current_pos: Duration,
-        next_pts: Duration,
-        gap: Duration,
-        ahead_tolerance: Duration,
-    ) {
-        let Some(audio) = self.audio_handle.clone() else {
-            return;
-        };
-        let sync_pos = audio.position_for_sync();
-        if sync_pos > Duration::ZERO {
-            return;
-        }
-        if self
-            .last_audio_zero_diag
-            .map(|last| now.duration_since(last) < AUDIO_ZERO_DIAG_COOLDOWN)
-            .unwrap_or(false)
-        {
-            return;
-        }
-        self.last_audio_zero_diag = Some(now);
-        let raw_pos = audio.position();
-        let samples_played = audio.samples_played();
-        tracing::warn!(
-            "get_next_frame: audio clock still zero during reject window (current_pos={:?}, next_pts={:?}, gap={}ms, tolerance={}ms, audio_available={}, epoch_set={}, raw_audio_pos={:?}, sync_audio_pos={:?}, samples_played={}, samples_ms={}, offset_us={})",
-            current_pos,
-            next_pts,
-            gap.as_millis(),
-            ahead_tolerance.as_millis(),
-            audio.is_available(),
-            audio.playback_epoch().is_some(),
-            raw_pos,
-            sync_pos,
-            samples_played,
-            audio.samples_played_duration().as_millis(),
-            audio.stream_pts_offset_us()
-        );
-    }
-
-    /// Time-based proportional controller that compensates for clock drift
-    /// between the system monotonic clock (video pacing) and the cpal hardware
-    /// clock (audio position). Updates at 200ms cadence with hysteresis deadband.
-    fn update_clock_drift_correction(&mut self) {
-        if self.use_audio_as_sync_master {
-            return;
-        }
-
-        // Skip for native audio (externally managed sync).
-        let uses_native = self
-            .audio_handle
-            .as_ref()
-            .map(|h| h.is_using_native_position())
-            .unwrap_or(false);
-        if uses_native || self.sync_metrics.is_sync_externally_managed() {
-            return;
-        }
-
-        // Gate: no correction during stall.
-        // Reset EMA/hysteresis so stale drift doesn't bias post-stall correction.
-        // Note: is_in_recovery() intentionally excluded — recovery can persist if
-        // stalls recur faster than RECOVERY_FRAME_THRESHOLD, creating a chicken-and-egg
-        // where the controller can never run to fix the drift causing the stalls.
-        if self.stalled || self.audio_stalled {
-            self.last_drift_update = None;
-            self.drift_correction_active = false;
-            self.smoothed_drift_us = 0.0;
-            return;
-        }
-
-        if self.audio_position() == Duration::ZERO {
-            return;
-        }
-
-        // Warmup: 5s after audio starts
-        match self.audio_start_time {
-            Some(start) if start.elapsed() >= Duration::from_secs(5) => {}
-            _ => return,
-        }
-
-        // Time-based rate limiting: every 200ms, dt capped at 500ms
-        let now = std::time::Instant::now();
-        let dt = match self.last_drift_update {
-            Some(last) => {
-                let elapsed = now.duration_since(last);
-                if elapsed < Duration::from_millis(200) {
-                    return;
-                }
-                std::cmp::min(elapsed, Duration::from_millis(500))
-            }
-            None => {
-                self.last_drift_update = Some(now);
-                return;
-            }
-        };
-        self.last_drift_update = Some(now);
-
-        // EMA-smooth the raw drift signal (alpha=0.3, ~1s window at 200ms intervals)
-        let raw_drift = self.sync_metrics.current_drift_us() as f64;
-
-        // Step detection: large drift (>200ms) indicates sudden desync from app
-        // backgrounding or similar disruption. The proportional controller's 10ms/s
-        // max slew would take ~100s to correct a 1s step. Instead, resync the wall
-        // clock to the audio position immediately.
-        const STEP_THRESHOLD_US: f64 = 100_000.0; // 100ms — matches SYNC_DRIFT_THRESHOLD_MS
-        if raw_drift.abs() > STEP_THRESHOLD_US {
-            let audio_pos = self.audio_position();
-            if audio_pos > Duration::ZERO {
-                tracing::info!(
-                    "Drift controller: step drift {}ms detected, resyncing wall clock to audio ({:?})",
-                    raw_drift as i64 / 1000,
-                    audio_pos
-                );
-                self.playback_start_position = audio_pos;
-                self.playback_start_time = Some(now);
-                self.current_position = audio_pos;
-                self.reset_drift_correction();
-                self.sync_metrics.set_grace_period(10);
-                return;
-            }
-        }
-
-        const EMA_ALPHA: f64 = 0.3;
-        self.smoothed_drift_us = self.smoothed_drift_us * (1.0 - EMA_ALPHA) + raw_drift * EMA_ALPHA;
-        let drift_us = self.smoothed_drift_us as i64;
-
-        // Hysteresis deadband: enter at |drift| > 40ms, exit at < 20ms
-        const ENTER_US: i64 = 40_000;
-        const EXIT_US: i64 = 20_000;
-
-        if self.drift_correction_active {
-            if drift_us.abs() < EXIT_US {
-                self.drift_correction_active = false;
-                return;
-            }
-        } else {
-            if drift_us.abs() < ENTER_US {
-                return;
-            }
-            self.drift_correction_active = true;
-        }
-
-        // Proportional controller: slew at most 10ms/s (1% speed change)
-        const MAX_SLEW_US_PER_SEC: f64 = 10_000.0;
-        const GAIN: f64 = 0.1;
-
-        let dt_secs = dt.as_secs_f64();
-        let desired_rate = -(drift_us as f64) * GAIN;
-        let clamped_rate = desired_rate.clamp(-MAX_SLEW_US_PER_SEC, MAX_SLEW_US_PER_SEC);
-        let delta = (clamped_rate * dt_secs) as i64;
-
-        self.clock_drift_correction_us += delta;
-
-        let max_us = MAX_VIDEO_PTS_BIAS.as_micros() as i64;
-        self.clock_drift_correction_us = self.clock_drift_correction_us.clamp(-max_us, max_us);
-    }
-
-    fn compute_ahead_tolerance(
-        &self,
-        audio_started: bool,
-        gap: Duration,
-        now: std::time::Instant,
-    ) -> Duration {
-        if !audio_started {
-            return AUDIO_STARTUP_AHEAD_TOLERANCE;
-        }
-
-        let mut tolerance = LIVE_BASE_AHEAD_TOLERANCE;
-
-        if self
-            .burst_tolerance_until
-            .map(|until| now < until)
-            .unwrap_or(false)
-        {
-            return LIVE_MAX_AHEAD_TOLERANCE;
-        }
-
-        let near_boundary = gap > LIVE_BASE_AHEAD_TOLERANCE
-            && gap <= LIVE_BASE_AHEAD_TOLERANCE + LIVE_NEAR_BOUNDARY_RANGE;
-        if near_boundary {
-            tolerance = tolerance.max(gap.saturating_add(LIVE_AHEAD_MARGIN));
-        }
-
-        if let Some(start) = self.rejection_start_time {
-            let stuck_duration = now.duration_since(start);
-            let steps = stuck_duration.as_millis() / 500;
-            let escalated_ms = LIVE_BASE_AHEAD_TOLERANCE
-                .as_millis()
-                .saturating_add(steps.saturating_mul(LIVE_AHEAD_MARGIN.as_millis()))
-                .min(LIVE_MAX_AHEAD_TOLERANCE.as_millis());
-            tolerance = tolerance.max(Duration::from_millis(escalated_ms as u64));
-        }
-
-        tolerance.min(LIVE_MAX_AHEAD_TOLERANCE)
-    }
-
-    fn reset_rejection_tracking(&mut self) {
-        self.rejection_start_time = None;
-        self.rejection_count = 0;
-        self.rejection_peak_gap = Duration::ZERO;
-        self.forced_resyncs_in_window = 0;
-        self.reject_state = RejectHandlingState::Normal;
-        self.catch_up_frames_in_window = 0;
-        self.offset_rebased_in_window = false;
-        self.last_reject_lead = None;
-        self.stable_reject_lead_samples = 0;
-    }
-
-    fn record_reject_window_start(&mut self, now: std::time::Instant) {
-        if let Some(last_start) = self.last_reject_window_start {
-            if now.duration_since(last_start) <= REJECT_BURST_WINDOW {
-                self.reject_burst_count = self.reject_burst_count.saturating_add(1);
-            } else {
-                self.reject_burst_count = 1;
-            }
-        } else {
-            self.reject_burst_count = 1;
-        }
-        self.last_reject_window_start = Some(now);
-
-        if self.reject_burst_count >= REJECT_BURST_THRESHOLD {
-            let hold_until = now + REJECT_BURST_TOLERANCE_HOLD;
-            let already_active = self
-                .burst_tolerance_until
-                .map(|until| now < until)
-                .unwrap_or(false);
-            self.burst_tolerance_until = Some(hold_until);
-            if !already_active {
-                tracing::warn!(
-                    "get_next_frame: reject burst detected (count={}), enabling burst tolerance for {:?}",
-                    self.reject_burst_count,
-                    REJECT_BURST_TOLERANCE_HOLD
-                );
-            }
-        }
-    }
-
-    fn maybe_rebase_offset_for_stable_lead(
-        &mut self,
-        current_pos: Duration,
-        next_pts: Duration,
-        lead: Duration,
-    ) -> bool {
-        let stable = match self.last_reject_lead {
-            Some(prev_lead) => lead.abs_diff(prev_lead) <= OFFSET_REBASE_STABILITY_TOLERANCE,
-            None => false,
-        };
-
-        self.last_reject_lead = Some(lead);
-        if stable {
-            self.stable_reject_lead_samples = self.stable_reject_lead_samples.saturating_add(1);
-        } else {
-            self.stable_reject_lead_samples = 1;
-        }
-
-        if self.offset_rebased_in_window
-            || lead < OFFSET_REBASE_MIN_LEAD
-            || self.stable_reject_lead_samples < OFFSET_REBASE_MIN_STABLE_SAMPLES
-        {
-            return false;
-        }
-
-        let bias_delta = lead.saturating_sub(OFFSET_REBASE_TARGET_LEAD);
-        if bias_delta.is_zero() {
-            return false;
-        }
-
-        let previous_bias = self.video_pts_bias;
-        self.video_pts_bias = std::cmp::min(
-            self.video_pts_bias.saturating_add(bias_delta),
-            MAX_VIDEO_PTS_BIAS,
-        );
-        self.offset_rebased_in_window = true;
-        self.reject_state = RejectHandlingState::CatchUp;
-        // Filter reset — bias jumped, stale EMA/hysteresis could produce wrong-way correction.
-        self.last_drift_update = None;
-        self.drift_correction_active = false;
-        self.smoothed_drift_us = 0.0;
-
-        tracing::warn!(
-            "get_next_frame: applied one-shot offset rebase (lead={}ms, stable_samples={}, current_pos={:?}, next_pts={:?}, bias {}ms -> {}ms)",
-            lead.as_millis(),
-            self.stable_reject_lead_samples,
-            current_pos,
-            next_pts,
-            previous_bias.as_millis(),
-            self.video_pts_bias.as_millis()
-        );
-
-        true
-    }
-
-    /// Gets the next frame to display from the queue.
-    ///
-    /// This will return the appropriate frame based on the current playback
-    /// position, dropping frames if we're behind schedule.
-    ///
-    /// # A/V Sync Strategy (Audio as Master Clock)
-    ///
-    /// When audio is available, we use audio position as the master clock for
-    /// frame selection. This ensures video presentation stays synchronized with
-    /// actual audio playback, accounting for audio buffer latency.
-    ///
-    /// - If video behind audio → skip frames to catch up
-    /// - If video ahead of audio → hold current frame (don't advance)
-    pub fn get_next_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
-        // If waiting for first frame, accept any frame to start the clock
-        if self.waiting_for_first_frame {
-            let queue_len = queue.len();
-            let Some(frame) = queue.pop() else {
-                tracing::trace!(
-                    "get_next_frame: waiting_for_first_frame=true, queue empty, returning current_frame={:?}",
-                    self.current_frame.as_ref().map(|f| f.pts)
-                );
-                return self.current_frame.clone();
-            };
-            tracing::debug!(
-                "get_next_frame: FIRST FRAME accepted, pts={:?}, queue_len={}",
-                frame.pts,
-                queue_len
-            );
-            self.on_frame_received(frame.pts);
-            let frame = Arc::new(frame);
-            self.current_frame = Some(frame.clone());
-            self.frame_serial += 1;
-            self.stalled = false;
-            self.advance_frame_pacing();
-            // Record sync metrics for first frame
-            self.record_sync(frame.pts);
-            return Some(frame);
-        }
-
-        // Rendering gap detection: when the app is backgrounded (alt-tab), egui stops
-        // or throttles repainting, but cpal audio continues playing. This creates A/V
-        // drift equal to the gap duration. Detect the gap and resync immediately.
-        if !self.use_audio_as_sync_master && self.playback_start_time.is_some() {
-            let now = std::time::Instant::now();
-            if let Some(last) = self.last_get_next_frame_time {
-                let gap = now.duration_since(last);
-                if gap > RENDERING_GAP_THRESHOLD {
-                    let audio_pos = self.audio_position();
-                    if audio_pos > Duration::ZERO {
-                        // Drain stale frames — they'd show old content while audio is
-                        // at the live edge, creating a drift spike during catch-up.
-                        let mut drained = 0;
-                        while queue.pop().is_some() {
-                            drained += 1;
-                        }
-                        tracing::info!(
-                            "Rendering gap {}ms: drained {} stale frames, resyncing wall clock to audio ({:?})",
-                            gap.as_millis(),
-                            drained,
-                            audio_pos
-                        );
-                        // Resync wall clock to audio position
-                        self.playback_start_position = audio_pos;
-                        self.playback_start_time = Some(now);
-                        self.current_position = audio_pos;
-                        self.reset_drift_correction();
-                        // Reset pacing so next fresh frame is accepted immediately
-                        self.next_frame_due = None;
-                        // Grace period to filter transient drift spikes during recovery
-                        self.sync_metrics.set_grace_period(10);
-                    }
-                }
-            }
-            self.last_get_next_frame_time = Some(now);
-        }
-
-        // Frame-rate pacing: prevent burst consumption of group-boundary deliveries.
-        // Uses a deadline accumulator (next_due += interval) instead of elapsed-since-last
-        // to avoid UI refresh aliasing. At 24fps on 60Hz, the old elapsed check quantized
-        // to 50ms/frame (20fps); the accumulator produces a 2-3 tick cadence averaging 24fps.
-        if !self.frame_pacing_interval.is_zero() {
-            let now = std::time::Instant::now();
-            if let Some(due) = self.next_frame_due {
-                if now < due {
-                    return self.current_frame.clone();
-                }
-            }
-        }
-
-        // Deferred clock rebase: when subscribing mid-stream, the first video frame
-        // comes from the GOP start (older PTS) while the first audio frame is at the
-        // live edge (newer PTS). Rebase the playback clock to audio's start PTS so that
-        // all old GOP frames are consumed instantly. The queue will empty during catch-up,
-        // triggering handle_stall() which freezes the clock until real-time frames arrive.
-        // This prevents wall-clock from advancing while the decode pipeline chews through
-        // the old GOP, keeping video aligned with audio when playback resumes.
-        if !self.initial_pts_bias_applied && !self.use_audio_as_sync_master {
-            if let Some(ref ah) = self.audio_handle {
-                if let Some(audio_start) = ah.audio_base_pts() {
-                    self.initial_pts_bias_applied = true;
-                    let video_start = self.playback_start_position;
-                    let offset = audio_start.saturating_sub(video_start);
-                    if offset > Duration::from_millis(100) {
-                        tracing::info!(
-                            "MoQ join rebase: video_start={:?}, audio_start={:?}, offset={}ms — rebasing clock",
-                            video_start, audio_start, offset.as_millis()
-                        );
-                        self.playback_start_position = audio_start;
-                        self.playback_start_time = Some(std::time::Instant::now());
-                        self.current_position = audio_start;
-                    }
-                    // Defer the playback epoch until video catches up to the live edge.
-                    // Old GOP frames (PTS < audio_start) are still being consumed at paced
-                    // rate. If we enable audio now, cpal plays live-edge audio while video
-                    // shows stale GOP content, creating a permanent offset equal to the
-                    // catch-up duration. Instead, gate cpal until the first frame with
-                    // PTS >= audio_start is accepted.
-                    self.deferred_epoch_pts = Some(audio_start);
-                    self.reset_drift_correction();
-                    tracing::info!("MoQ: epoch deferred until video PTS >= {:?}", audio_start);
-                }
-            }
-        }
-
-        // Audio-stall gate: if audio ring buffer is underrunning and we're using
-        // wall-clock pacing (MoQ live), freeze video to prevent A/V drift.
-        // VOD (audio-as-master) naturally pauses via stale sync_position().
-        // The position_for_sync() > ZERO guard prevents false stalls during startup:
-        // set_available(true) fires at bind time before first decoded audio arrives,
-        // so empty callbacks are expected until position advances.
-        if !self.use_audio_as_sync_master {
-            if let Some(ref ah) = self.audio_handle {
-                let audio_producing = ah.is_available() && ah.position_for_sync() > Duration::ZERO;
-                if audio_producing && ah.is_audio_stalled() {
-                    if self.ignore_audio_stall_until_recovered {
-                        // Latch active: skip stall gate until audio truly recovers.
-                    } else {
-                        // Timeout: if audio stall lasts >3s, give up and resume wall-clock.
-                        // This handles publisher stream loops or permanent audio loss.
-                        let timed_out = self
-                            .audio_stall_start
-                            .map(|t| t.elapsed() > Duration::from_secs(3))
-                            .unwrap_or(false);
-                        if timed_out {
-                            tracing::warn!(
-                                "Audio stall timeout (>3s) at {:?}, resuming wall-clock",
-                                self.current_position
-                            );
-                            self.exit_audio_stall();
-                            self.ignore_audio_stall_until_recovered = true;
-                        } else {
-                            if !self.audio_stalled {
-                                self.enter_audio_stall();
-                            }
-                            return self.current_frame.clone();
-                        }
-                    }
-                } else {
-                    // Audio recovered (no longer stalled) — clear latch and stall state.
-                    if self.ignore_audio_stall_until_recovered {
-                        self.ignore_audio_stall_until_recovered = false;
-                    }
-                    if self.audio_stalled {
-                        self.exit_audio_stall();
-                    }
-                }
-            }
-        }
-
-        // Use AUDIO POSITION as master clock when available.
-        // This is the key to A/V sync: video presentation follows audio playback.
-        // Wall-clock is only used as fallback when audio is not available.
-        // Keep popping frames until we find one that should be displayed now
-        loop {
-            let Some(next_pts) = queue.peek_pts() else {
-                // Queue is empty - we're stalled (buffering)
-                self.handle_stall();
-                return self.current_frame.clone();
-            };
-
-            // We have frames - clear stall state and resync clock if needed
-            self.clear_stall_if_needed();
-            self.update_clock_drift_correction();
-            let raw_sync_pos = self.sync_position();
-            let total_bias_us =
-                self.video_pts_bias.as_micros() as i64 + self.clock_drift_correction_us;
-            let max_bias_us = MAX_VIDEO_PTS_BIAS.as_micros() as i64;
-            let clamped_bias_us = total_bias_us.clamp(-max_bias_us, max_bias_us);
-            let effective_bias_ms = clamped_bias_us / 1000;
-            let current_pos = if clamped_bias_us >= 0 {
-                raw_sync_pos.saturating_add(Duration::from_micros(clamped_bias_us as u64))
-            } else {
-                raw_sync_pos.saturating_sub(Duration::from_micros((-clamped_bias_us) as u64))
-            };
-
-            let now = std::time::Instant::now();
-            // Accept frame if:
-            // 1. It's at or before current position (normal case), OR
-            // 2. It's within tolerance AHEAD of current position (adaptive for live jitter), OR
-            // 3. We have no current frame (after seek) - accept ANY frame to restart clock.
-            let audio_started = self.audio_started_for_timing();
-            let gap = next_pts.abs_diff(current_pos);
-            let ahead_tolerance = self.compute_ahead_tolerance(audio_started, gap, now);
-            let accept_tolerance = ahead_tolerance.saturating_add(LIVE_ACCEPT_JITTER_TOLERANCE);
-            let should_accept =
-                next_pts <= current_pos + accept_tolerance || self.current_frame.is_none();
-
-            if !should_accept {
-                let rejection_start = *self.rejection_start_time.get_or_insert(now);
-                let stuck_duration = now.duration_since(rejection_start);
-                self.rejection_count = self.rejection_count.saturating_add(1);
-                self.rejection_peak_gap = self.rejection_peak_gap.max(gap);
-                let lead = next_pts.saturating_sub(current_pos);
-                let audio_pos = self.audio_position();
-
-                if self.rejection_count == 1 {
-                    self.record_reject_window_start(now);
-                    tracing::warn!(
-                        "get_next_frame: reject window start sync_pos={:?}, effective_pos={:?}, next_pts={:?}, gap={}ms, lead={}ms, tolerance={}ms, eff_bias={}ms, state={:?}, audio_pos={:?}, seek_gen={}",
-                        raw_sync_pos,
-                        current_pos,
-                        next_pts,
-                        gap.as_millis(),
-                        lead.as_millis(),
-                        accept_tolerance.as_millis(),
-                        effective_bias_ms,
-                        self.reject_state,
-                        audio_pos,
-                        self.seek_generation
-                    );
-                    if audio_pos == Duration::ZERO {
-                        self.maybe_log_audio_zero_diag(
-                            now,
-                            current_pos,
-                            next_pts,
-                            gap,
-                            ahead_tolerance,
-                        );
-                    }
-                }
-
-                if self.maybe_rebase_offset_for_stable_lead(current_pos, next_pts, lead) {
-                    continue;
-                }
-
-                let near_boundary = audio_started
-                    && gap > LIVE_BASE_AHEAD_TOLERANCE
-                    && gap <= LIVE_BASE_AHEAD_TOLERANCE + LIVE_NEAR_BOUNDARY_RANGE;
-                let force_timeout = if near_boundary {
-                    NEAR_BOUNDARY_FORCE_TIMEOUT
-                } else {
-                    STUCK_TIMEOUT
-                };
-                let gap_is_stale = gap >= STALE_GAP_THRESHOLD;
-
-                if stuck_duration >= force_timeout && gap_is_stale {
-                    tracing::warn!(
-                        "get_next_frame: dropping stale frame after reject window stuck={:?}, gap={}ms, current_pos={:?}, next_pts={:?}, seek_gen={}",
-                        stuck_duration,
-                        gap.as_millis(),
-                        current_pos,
-                        next_pts,
-                        self.seek_generation
-                    );
-                    let _ = queue.pop();
-                    self.reset_rejection_tracking();
-                    continue;
-                }
-
-                if stuck_duration >= force_timeout {
-                    if self.reject_state == RejectHandlingState::Normal {
-                        self.reject_state = RejectHandlingState::CatchUp;
-                        tracing::warn!(
-                            "get_next_frame: entering catch-up mode (stuck={:?}, lead={}ms, gap={}ms, tolerance={}ms, eff_bias={}ms)",
-                            stuck_duration,
-                            lead.as_millis(),
-                            gap.as_millis(),
-                            accept_tolerance.as_millis(),
-                            effective_bias_ms
-                        );
-                    }
-
-                    if self.reject_state == RejectHandlingState::CatchUp {
-                        let catch_up_timed_out =
-                            stuck_duration >= force_timeout.saturating_add(CATCH_UP_MAX_DURATION);
-                        if catch_up_timed_out
-                            || self.catch_up_frames_in_window >= CATCH_UP_MAX_FRAMES
-                        {
-                            self.reject_state = RejectHandlingState::Resync;
-                            tracing::warn!(
-                                "get_next_frame: escalating catch-up to resync (stuck={:?}, catch_up_frames={}, lead={}ms)",
-                                stuck_duration,
-                                self.catch_up_frames_in_window,
-                                lead.as_millis()
-                            );
-                        } else if let Some(frame) = queue.pop() {
-                            self.catch_up_frames_in_window =
-                                self.catch_up_frames_in_window.saturating_add(1);
-                            tracing::debug!(
-                                "get_next_frame: catch-up accepted frame pts={:?} (count={}, lead={}ms, eff_bias={}ms)",
-                                frame.pts,
-                                self.catch_up_frames_in_window,
-                                lead.as_millis(),
-                                effective_bias_ms
-                            );
-                            self.current_position = frame.pts;
-                            let frame = Arc::new(frame);
-                            self.current_frame = Some(frame.clone());
-                            self.frame_serial += 1;
-                            self.playback_start_time = Some(std::time::Instant::now());
-                            self.playback_start_position = frame.pts;
-                            self.advance_frame_pacing();
-                            self.record_sync(frame.pts);
-                            self.track_recovery_frame();
-                            return Some(frame);
-                        }
-                    }
-
-                    if self.reject_state == RejectHandlingState::Resync
-                        && self.forced_resyncs_in_window < MAX_FORCED_RESYNCS_PER_WINDOW
-                    {
-                        self.forced_resyncs_in_window += 1;
-                        tracing::warn!(
-                            "get_next_frame: forcing resync attempt {}/{} (stuck={:?}, near_boundary={}, gap={}ms, tolerance={}ms, audio_pos={:?})",
-                            self.forced_resyncs_in_window,
-                            MAX_FORCED_RESYNCS_PER_WINDOW,
-                            stuck_duration,
-                            near_boundary,
-                            gap.as_millis(),
-                            accept_tolerance.as_millis(),
-                            audio_pos
-                        );
-                        if let Some(frame) = queue.pop() {
-                            self.current_position = frame.pts;
-                            let frame = Arc::new(frame);
-                            self.current_frame = Some(frame.clone());
-                            self.frame_serial += 1;
-                            self.playback_start_time = Some(std::time::Instant::now());
-                            self.playback_start_position = frame.pts;
-                            self.advance_frame_pacing();
-                            return Some(frame);
-                        }
-                    } else if self.reject_state == RejectHandlingState::Resync {
-                        if let Some(dropped_frame) = queue.pop() {
-                            tracing::warn!(
-                                "get_next_frame: forced-resync limit reached; dropping head frame pts={:?} after {:?} (rejects={}, peak_gap={}ms, audio_pos={:?})",
-                                dropped_frame.pts,
-                                stuck_duration,
-                                self.rejection_count,
-                                self.rejection_peak_gap.as_millis(),
-                                audio_pos
-                            );
-                            self.reset_rejection_tracking();
-                            continue;
-                        }
-                    }
-                }
-
-                // Log rejection details periodically (every ~1 second)
-                if stuck_duration.as_millis() % 1000 < 20 {
-                    tracing::debug!(
-                        "get_next_frame: rejecting, stuck={:?}, current_pos={:?}, next_pts={:?}, gap={:?}ms, tolerance={}ms, eff_bias={}ms, state={:?}, audio_pos={:?}, rejects={}",
-                        stuck_duration,
-                        current_pos,
-                        next_pts,
-                        gap.as_millis(),
-                        accept_tolerance.as_millis(),
-                        effective_bias_ms,
-                        self.reject_state,
-                        audio_pos,
-                        self.rejection_count
-                    );
-                }
-                // We're ahead of schedule, return current frame
-                return self.current_frame.clone();
-            }
-
-            // Frame accepted - reset rejection tracking
-            if let Some(rejection_start) = self.rejection_start_time {
-                let stuck_duration = now.duration_since(rejection_start);
-                if stuck_duration >= Duration::from_millis(200) {
-                    tracing::info!(
-                        "get_next_frame: reject window ended after {:?} (rejects={}, peak_gap={}ms, tolerance={}ms, audio_pos={:?})",
-                        stuck_duration,
-                        self.rejection_count,
-                        self.rejection_peak_gap.as_millis(),
-                        accept_tolerance.as_millis(),
-                        self.audio_position()
-                    );
-                }
-            }
-            self.reset_rejection_tracking();
-
-            let Some(frame) = queue.pop() else { continue };
-
-            // Skip if this frame is older than what we already have
-            if let Some(ref current) = self.current_frame {
-                if frame.pts < current.pts {
-                    continue;
-                }
-            }
-
-            // Skip stale frames in wall-clock mode: if frame PTS lags audio by more
-            // than STALE_FRAME_LAG_THRESHOLD, the frame would show old content while
-            // audio is at the live edge. Drop it and try the next queued frame.
-            // This is a safety net for cases the rendering gap detection didn't catch
-            // (e.g., reduced-rate rendering during background, gradual accumulation).
-            if !self.use_audio_as_sync_master {
-                let audio_pos = self.audio_position();
-                if audio_pos > Duration::ZERO {
-                    let lag = audio_pos.saturating_sub(frame.pts);
-                    if lag > STALE_FRAME_LAG_THRESHOLD {
-                        tracing::debug!(
-                            "Skipping stale frame PTS={:?} (audio at {:?}, lag={}ms)",
-                            frame.pts,
-                            audio_pos,
-                            lag.as_millis()
-                        );
-                        continue;
-                    }
-                }
-            }
-
-            self.current_position = frame.pts;
-            let frame = Arc::new(frame);
-            self.current_frame = Some(frame.clone());
-            self.frame_serial += 1;
-            self.advance_frame_pacing();
-
-            // Deferred epoch: enable audio once video reaches the live edge.
-            // This fires once, when the first frame with PTS >= the rebase target
-            // is accepted, ensuring audio and video start from the same content point.
-            if let Some(threshold) = self.deferred_epoch_pts {
-                if frame.pts >= threshold {
-                    if let Some(ref ah) = self.audio_handle {
-                        ah.start_playback_epoch();
-                        tracing::info!(
-                            "MoQ: epoch enabled at video PTS {:?} (threshold {:?})",
-                            frame.pts,
-                            threshold
-                        );
-                    }
-                    self.deferred_epoch_pts = None;
-                }
-            }
-
-            // NOTE: We previously tried setting native_position from frame.pts for macOS,
-            // but this creates a circular dependency: sync_position() reads audio.position
-            // which we just set to the current frame's PTS, so no future frames can ever
-            // be selected (next_pts > current_pos is always true).
-            //
-            // For native platforms where audio is handled internally (macOS AVPlayer,
-            // Android ExoPlayer), we should either:
-            // 1. Query the native player's audio position (AVPlayer.currentTime), OR
-            // 2. Fall back to wall-clock timing (current approach)
-            //
-            // Until we integrate proper audio position queries from native players,
-            // wall-clock timing provides reasonable results.
-
-            // Record sync metrics for displayed frame
-            self.record_sync(frame.pts);
-            // Track frame for recovery completion
-            self.track_recovery_frame();
-            return Some(frame);
-        }
-    }
-
-    /// Records A/V sync metrics for a displayed frame.
-    fn record_sync(&mut self, video_pts: Duration) {
-        // Always copy stream PTS offset for reporting (even before audio starts)
-        if let Some(ref handle) = self.audio_handle {
-            let offset = handle.stream_pts_offset_us();
-            if self.sync_metrics.stream_pts_offset_us() != offset {
-                self.sync_metrics.set_stream_pts_offset(offset);
-            }
-        }
-
-        // Only record drift if audio has started (position > 0)
-        let audio_pos = self.audio_position();
-        if audio_pos > Duration::ZERO {
-            // Choose video position metric based on audio source:
-            let uses_native_audio = self
-                .audio_handle
-                .as_ref()
-                .map(|h| h.is_using_native_position())
-                .unwrap_or(false);
-
-            if uses_native_audio {
-                // Native audio (AVPlayer, ExoPlayer): A/V sync is handled internally
-                // by the native player. We can't meaningfully measure drift since
-                // our frame display may lag behind the native player's internal state.
-                // Mark sync as externally managed so UI shows appropriate message.
-                self.sync_metrics.set_sync_externally_managed(true);
-                self.sync_metrics.record_frame(audio_pos, audio_pos);
-            } else if !self.use_audio_as_sync_master {
-                // MoQ wall-clock mode: compare displayed video PTS directly against
-                // audio content position. This captures both rate drift AND any
-                // constant content offset (e.g., audio started ahead of video).
-                // The previous approach compared wall-clock vs audio-clock rate,
-                // which only detected rate drift and missed constant offsets.
-                self.sync_metrics.set_sync_externally_managed(false);
-
-                if self.audio_start_time.is_none() {
-                    self.audio_start_time = Some(std::time::Instant::now());
-                    self.audio_start_pos = audio_pos;
-                    tracing::info!(
-                        "record_sync(MoQ): first measurement video_pts={:?}, audio_pos={:?}, offset={}ms",
-                        video_pts,
-                        audio_pos,
-                        video_pts.as_millis() as i64 - audio_pos.as_millis() as i64,
-                    );
-                }
-
-                self.sync_metrics.record_frame(video_pts, audio_pos);
-
-                // 10s diagnostic: log content alignment and clock rates
-                let now = std::time::Instant::now();
-                let elapsed = self
-                    .audio_start_time
-                    .map(|t| t.elapsed())
-                    .unwrap_or(Duration::ZERO);
-                let should_log = match self.last_clock_delta_log {
-                    None => elapsed > Duration::from_secs(1),
-                    Some(last) => now.duration_since(last) >= Duration::from_secs(10),
-                };
-                if should_log {
-                    let drift_ms = video_pts.as_millis() as i64 - audio_pos.as_millis() as i64;
-                    tracing::info!(
-                        "A/V content sync (10s): video_pts={:?}, audio_pos={:?}, drift={}ms, drift_corr={}ms, eff_bias={}ms",
-                        video_pts,
-                        audio_pos,
-                        drift_ms,
-                        self.clock_drift_correction_us / 1000,
-                        (self.video_pts_bias.as_micros() as i64 + self.clock_drift_correction_us)
-                            .clamp(-(MAX_VIDEO_PTS_BIAS.as_micros() as i64), MAX_VIDEO_PTS_BIAS.as_micros() as i64) / 1000,
-                    );
-                    self.last_clock_delta_log = Some(now);
-                }
-            } else {
-                self.sync_metrics.set_sync_externally_managed(false);
-                // VOD (audio-as-master): audio drives video pacing, so measure
-                // audio clock rate accuracy vs wall-clock. Any rate drift here
-                // IS the A/V drift since video follows audio by construction.
-                if self.audio_start_time.is_none() {
-                    self.audio_start_time = Some(std::time::Instant::now());
-                    self.audio_start_pos = audio_pos;
-                    if let Some(ref h) = self.audio_handle {
-                        let ch = h.channels();
-                        if ch > 0 {
-                            tracing::info!(
-                                "record_sync: first measurement audio_pos={:?}, samples_played={}, raw_pos={:?}, samples_dur={:?}, channels={}",
-                                audio_pos,
-                                h.samples_played(),
-                                h.position(),
-                                h.samples_played_duration(),
-                                ch,
-                            );
-                        } else {
-                            tracing::info!(
-                                "record_sync: first measurement audio_pos={:?}, samples_played={}, raw_pos={:?}, samples_dur={:?} (channels not yet set)",
-                                audio_pos,
-                                h.samples_played(),
-                                h.position(),
-                                h.samples_played_duration(),
-                            );
-                        }
-                    }
-                }
-
-                // Re-baseline drift measurement when it exceeds threshold.
-                // Handles: (1) initial ring buffer prefill offset (~200ms at startup),
-                // (2) publisher restarts / IDR drops that stall audio delivery,
-                // (3) complete audio stalls (ring buffer underrun).
-                // Cooldown: audio_start_time resets on each re-baseline, and we require
-                // 2s since last baseline before checking again.
-                if let Some(start) = self.audio_start_time {
-                    let since_start = start.elapsed();
-                    if since_start >= Duration::from_secs(2) {
-                        let audio_delta = audio_pos.saturating_sub(self.audio_start_pos);
-                        let drift_abs = since_start.abs_diff(audio_delta);
-                        if drift_abs > Duration::from_millis(200) {
-                            let old_pos = self.audio_start_pos;
-                            self.audio_start_time = Some(std::time::Instant::now());
-                            self.audio_start_pos = audio_pos;
-                            self.sync_metrics.reset();
-                            tracing::info!(
-                                "record_sync: re-baselined drift (was {:?}, old_start={:?}, new_start={:?})",
-                                drift_abs,
-                                old_pos,
-                                audio_pos,
-                            );
-                        }
-                    }
-                }
-
-                // Calculate drift as: elapsed_time - audio_progress_since_start
-                // This is seek-aware: after seek to 50s, audio_pos=50s, audio_start_pos=50s
-                // so audio_delta=0, and we compare against elapsed=0 → drift=0
-                let elapsed = self
-                    .audio_start_time
-                    .map(|t| t.elapsed())
-                    .unwrap_or(Duration::ZERO);
-                let audio_delta = audio_pos.saturating_sub(self.audio_start_pos);
-                self.sync_metrics.record_frame(elapsed, audio_delta);
-
-                // 10s clock-source diagnostic: log wall-clock vs audio-clock deltas
-                // to determine whether drift is from audio sample counting or video pacing.
-                let now = std::time::Instant::now();
-                let should_log = match self.last_clock_delta_log {
-                    None => elapsed > Duration::from_secs(1),
-                    Some(last) => now.duration_since(last) >= Duration::from_secs(10),
-                };
-                if should_log {
-                    let (prev_elapsed, prev_audio) = self
-                        .last_clock_delta_values
-                        .unwrap_or((Duration::ZERO, Duration::ZERO));
-                    let d_wall = elapsed.saturating_sub(prev_elapsed);
-                    let d_audio = audio_delta.saturating_sub(prev_audio);
-                    let d_wall_s = d_wall.as_secs_f64();
-                    let d_audio_s = d_audio.as_secs_f64();
-                    let rate = if d_wall_s > 0.0 {
-                        d_audio_s / d_wall_s
-                    } else {
-                        1.0
-                    };
-                    tracing::info!(
-                        "A/V clock delta (10s): wall={}ms, audio={}ms, rate={:.4} (1.0=perfect), drift_now={}ms",
-                        d_wall.as_millis(),
-                        d_audio.as_millis(),
-                        rate,
-                        elapsed.as_millis() as i64 - audio_delta.as_millis() as i64
-                    );
-                    self.last_clock_delta_log = Some(now);
-                    self.last_clock_delta_values = Some((elapsed, audio_delta));
-                }
-            }
-        }
-    }
-
-    /// Handles entering stall state when queue is empty.
-    fn handle_stall(&mut self) {
-        // Only mark as stalled during active playback, not during pause/buffering
-        if self.stalled || !self.playback_requested {
-            return;
-        }
-        // Only update position if we have a valid playback start time
-        if let Some(start_time) = self.playback_start_time {
-            self.current_position =
-                self.playback_start_position + self.scaled(start_time.elapsed());
-        }
-        self.stalled = true;
-
-        // MoQ wall-clock mode: pause audio during video stalls so they stay in sync.
-        // Without this, audio continues playing through the ring buffer while the
-        // video clock is frozen, creating a permanent A/V offset equal to the stall
-        // duration. Clearing the epoch gates the cpal callback (outputs silence).
-        if !self.use_audio_as_sync_master {
-            if let Some(ref ah) = self.audio_handle {
-                ah.clear_playback_epoch();
-            }
-        }
-
-        // Record buffer underrun in sync metrics
-        self.sync_metrics.record_underrun();
-
-        // Record stall - we classify as decode stall by default since we can't
-        // easily distinguish from network stall at this level. Higher-level code
-        // (e.g., DecodeThread) could call record_stall(StallType::Network) if it
-        // has more context about why frames aren't available.
-        self.sync_metrics.record_stall(StallType::Decode);
-
-        // Start recovery tracking
-        self.sync_metrics.start_recovery();
-
-        tracing::debug!("Stalled at {:?} (queue empty)", self.current_position);
-    }
-
-    /// Clears stall state and resyncs clock when frames become available.
-    fn clear_stall_if_needed(&mut self) {
-        if !self.stalled {
-            return;
-        }
-        self.stalled = false;
-        self.playback_start_time = Some(std::time::Instant::now());
-        self.playback_start_position = self.current_position;
-        // Reset frame counter for tracking recovery completion
-        self.frames_since_recovery = 0;
-
-        // MoQ wall-clock mode: resume audio after stall. Re-enable the epoch
-        // but preserve samples_played so audio position stays correct.
-        // start_playback_epoch() would reset samples_played to 0, making
-        // audio jump back to base_pts while video continues from current_position.
-        if !self.use_audio_as_sync_master {
-            if let Some(ref ah) = self.audio_handle {
-                ah.enable_playback_epoch();
-            }
-        }
-
-        tracing::debug!("Resuming from stall at {:?}", self.current_position);
-    }
-
-    /// Enters audio-induced stall (ring buffer underrun during MoQ live).
-    fn enter_audio_stall(&mut self) {
-        if self.audio_stalled || !self.playback_requested {
-            return;
-        }
-        if let Some(start_time) = self.playback_start_time {
-            self.current_position =
-                self.playback_start_position + self.scaled(start_time.elapsed());
-        }
-        self.playback_start_time = None;
-        self.audio_stalled = true;
-        self.audio_stall_start = Some(std::time::Instant::now());
-        self.sync_metrics.record_underrun();
-        self.sync_metrics.record_stall(StallType::Network);
-        self.sync_metrics.start_recovery();
-        tracing::debug!(
-            "Audio stall at {:?} (ring buffer underrun)",
-            self.current_position
-        );
-    }
-
-    /// Exits audio stall — called when cpal callback reports data flowing again.
-    fn exit_audio_stall(&mut self) {
-        self.audio_stalled = false;
-        self.audio_stall_start = None;
-        self.playback_start_time = Some(std::time::Instant::now());
-        self.playback_start_position = self.current_position;
-        self.frames_since_recovery = 0;
-        tracing::debug!("Resuming from audio stall at {:?}", self.current_position);
-    }
-
-    /// Tracks a frame displayed during recovery and ends recovery when stabilized.
-    fn track_recovery_frame(&mut self) {
-        if !self.sync_metrics.is_in_recovery() {
-            return;
-        }
-
-        self.frames_since_recovery += 1;
-
-        // End recovery after enough smooth frames have been displayed
-        if self.frames_since_recovery >= RECOVERY_FRAME_THRESHOLD {
-            self.sync_metrics.end_recovery();
-            self.frames_since_recovery = 0;
-            tracing::debug!(
-                "Recovery complete after {} frames",
-                RECOVERY_FRAME_THRESHOLD
-            );
-        }
-    }
-
-    /// Returns the current frame without advancing.
-    pub fn current_frame(&self) -> Option<&VideoFrame> {
-        self.current_frame.as_deref()
-    }
-
-    pub fn next_new_frame(&mut self, queue: &FrameQueue) -> Option<Arc<VideoFrame>> {
-        let frame = self.get_next_frame(queue)?;
-        if self.frame_serial == self.delivered_serial {
-            return None;
-        }
-        self.delivered_serial = self.frame_serial;
-        Some(frame)
-    }
-}
-
-impl Default for FrameScheduler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    mod audio_worker {
+        use super::super::*;
+        use crate::audio::AudioHandle;
+        use crate::audio_pump::OutputPump;
+        use crate::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig};
+        use crate::ring_feed::RingFeed;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const RATE: u32 = 48_000;
+        const PER_SECOND: usize = RATE as usize * 2;
+
+        struct FakeTransport;
+
+        impl AudioTransport for FakeTransport {
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+        }
+
+        struct FakeSource {
+            seeks: Vec<Duration>,
+            rates: Vec<u32>,
+            channels: Vec<u16>,
+            reject_tracks: bool,
+            while_selecting: Option<Box<dyn FnMut()>>,
+        }
+
+        impl FakeSource {
+            fn new() -> Self {
+                Self {
+                    seeks: Vec::new(),
+                    rates: Vec::new(),
+                    channels: Vec::new(),
+                    reject_tracks: false,
+                    while_selecting: None,
+                }
+            }
+        }
+
+        impl AudioSource for FakeSource {
+            fn seek(&mut self, position: Duration) -> Result<(), String> {
+                self.seeks.push(position);
+                Ok(())
+            }
+
+            fn select_track(&mut self, _track: u32) -> Result<(), String> {
+                if let Some(hook) = self.while_selecting.as_mut() {
+                    hook();
+                }
+                if self.reject_tracks {
+                    Err("no such track".into())
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn set_output_rate(&mut self, sample_rate: u32) {
+                self.rates.push(sample_rate);
+            }
+
+            fn set_output_channels(&mut self, channels: u16) {
+                self.channels.push(channels);
+            }
+        }
+
+        struct Rig {
+            handle: AudioHandle,
+            feed: RingFeed,
+            pump: Rc<RefCell<OutputPump>>,
+            state: AudioWorkerState,
+            source: FakeSource,
+            media: Option<crate::media_info::MediaInfoHandle>,
+        }
+
+        impl Rig {
+            fn new() -> Self {
+                let handle = AudioHandle::new();
+                handle.set_audio_format(RATE, 2);
+                let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                    capacity_samples: 1 << 20,
+                    prefill_samples: 2,
+                });
+                let pump = Rc::new(RefCell::new(OutputPump::new(consumer, handle.clone(), 2)));
+                Self {
+                    feed: RingFeed::new(producer, handle.clone(), RATE),
+                    handle,
+                    pump,
+                    state: AudioWorkerState::new(),
+                    source: FakeSource::new(),
+                    media: Some(crate::media_info::MediaInfoHandle::new()),
+                }
+            }
+
+            fn start_at(&mut self, base: Duration) {
+                self.handle.set_audio_base_pts(base);
+                self.handle.start_playback_epoch();
+                self.feed.mark_seeded();
+            }
+
+            fn write_seconds(&self, seconds: f32) {
+                let samples = (seconds * PER_SECOND as f32) as usize;
+                self.feed.producer().write(&vec![0.5f32; samples]);
+            }
+
+            fn play_seconds(&self, seconds: f32) {
+                let samples = (seconds * PER_SECOND as f32) as usize;
+                self.pump
+                    .borrow_mut()
+                    .fill_with(&mut vec![0.0f32; samples], true, |s| s);
+            }
+
+            fn send(&mut self, cmd: DecodeCommand) -> CommandResult {
+                process_audio_command(
+                    cmd,
+                    &mut FakeTransport,
+                    &mut self.source,
+                    &mut self.feed,
+                    &mut self.state,
+                    &self.handle,
+                    &AudioCommandContext {
+                        media: &self.media,
+                        player_channels: 6,
+                    },
+                )
+            }
+        }
+
+        #[test]
+        fn an_accepted_track_switch_keeps_the_player_channel_count() {
+            let mut rig = Rig::new();
+            rig.source.reject_tracks = true;
+            rig.send(DecodeCommand::SelectAudio(1));
+            assert!(rig.source.channels.is_empty());
+            rig.source.reject_tracks = false;
+            rig.send(DecodeCommand::SelectAudio(1));
+            assert_eq!(rig.source.channels, vec![6]);
+        }
+
+        #[test]
+        fn the_output_pump_copies_six_channel_frames_unchanged() {
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 6);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 12,
+                prefill_samples: 6,
+            });
+            let mut pump = OutputPump::new(consumer, handle.clone(), 6);
+            handle.start_playback_epoch();
+            let frames: Vec<f32> = (0..24).map(|i| i as f32 / 100.0).collect();
+            producer.write(&frames);
+            let mut out = vec![0.0f32; 24];
+            pump.fill_with(&mut out, true, |s| s);
+            assert_eq!(out, frames);
+            assert_eq!(handle.samples_played(), 24);
+        }
+
+        #[test]
+        fn a_six_channel_callback_applies_a_speed_change_at_its_sample() {
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 6);
+            handle.set_audio_base_pts(Duration::ZERO);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 16,
+                prefill_samples: 6,
+            });
+            let mut pump = OutputPump::new(consumer, handle.clone(), 6);
+            handle.start_playback_epoch();
+            producer.write(&vec![0.1f32; 480 * 6]);
+            assert!(producer.queue_rate(2.0));
+            producer.write(&vec![0.1f32; 480 * 6]);
+            pump.fill_with(&mut vec![0.0f32; 960 * 6], true, |s| s);
+            assert_eq!(handle.position(), Duration::from_millis(30));
+        }
+
+        #[test]
+        fn a_six_channel_overflow_before_the_first_epoch_resumes_on_a_frame_boundary() {
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 6);
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: 1 << 12,
+                prefill_samples: 6,
+            });
+            let mut pump = OutputPump::new(consumer, handle.clone(), 6);
+            handle.start_playback_epoch();
+            let channel_tagged =
+                |frames: usize| -> Vec<f32> { (0..frames * 6).map(|i| (i % 6) as f32).collect() };
+            producer.write(&channel_tagged(4));
+            pump.fill_with(&mut [0.0f32; 6], true, |s| s);
+            producer.write(&channel_tagged(3000));
+            let mut out = vec![0.0f32; 12];
+            pump.fill_with(&mut out, true, |s| s);
+            assert_eq!(out, channel_tagged(2));
+        }
+
+        #[test]
+        fn a_track_switch_reseeks_at_the_position_before_the_flush_can_reset_it() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(3.0);
+            rig.play_seconds(3.0);
+            assert_eq!(rig.handle.position_for_sync(), Duration::from_secs(3));
+            let pump = Rc::clone(&rig.pump);
+            rig.source.while_selecting = Some(Box::new(move || {
+                pump.borrow_mut().fill_with(&mut [0.0f32; 64], true, |s| s);
+            }));
+            rig.send(DecodeCommand::SelectAudio(1));
+            rig.play_seconds(0.001);
+            assert_eq!(rig.source.seeks, vec![Duration::from_secs(3)]);
+        }
+
+        #[test]
+        fn a_track_switch_while_paused_after_a_seek_keeps_the_seek_target() {
+            let mut rig = Rig::new();
+            rig.send(DecodeCommand::Seek(Duration::from_secs(60)));
+            rig.send(DecodeCommand::SelectAudio(1));
+            assert_eq!(
+                rig.source.seeks,
+                vec![Duration::from_secs(60), Duration::from_secs(60)]
+            );
+        }
+
+        #[test]
+        fn a_rejected_track_keeps_the_queued_audio_and_the_clock() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::from_secs(10));
+            rig.write_seconds(2.0);
+            rig.play_seconds(0.5);
+            rig.source.reject_tracks = true;
+            let queued = rig.feed.fill_level();
+            let result = rig.send(DecodeCommand::SelectAudio(9));
+            assert!(matches!(result, CommandResult::Continue(None)));
+            assert_eq!(rig.feed.fill_level(), queued);
+            assert!(rig.source.seeks.is_empty());
+            assert!(!rig.feed.awaiting_first());
+            rig.play_seconds(0.5);
+            assert_eq!(rig.handle.position(), Duration::from_secs(11));
+            assert_eq!(
+                rig.media.as_ref().map(|m| m.snapshot().selected_audio),
+                Some(None)
+            );
+        }
+
+        #[test]
+        fn a_speed_change_moves_the_clock_at_the_pcm_boundary() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(0.25);
+            rig.send(DecodeCommand::SetSpeed(2.0));
+            assert_eq!(rig.source.rates, vec![RATE / 2]);
+            rig.write_seconds(0.25);
+            rig.play_seconds(0.25);
+            assert_eq!(rig.handle.speed(), 1.0);
+            assert_eq!(rig.handle.position(), Duration::from_millis(250));
+            rig.play_seconds(0.25);
+            assert_eq!(rig.handle.speed(), 2.0);
+            assert_eq!(rig.handle.position(), Duration::from_millis(750));
+        }
+
+        #[test]
+        fn a_speed_change_during_a_flush_is_neither_lost_nor_stale() {
+            let mut rig = Rig::new();
+            rig.start_at(Duration::ZERO);
+            rig.write_seconds(1.0);
+            rig.play_seconds(0.5);
+            rig.send(DecodeCommand::Seek(Duration::from_secs(20)));
+            rig.send(DecodeCommand::SetSpeed(2.0));
+            rig.write_seconds(0.25);
+            rig.handle.set_audio_base_pts(Duration::from_secs(20));
+            rig.play_seconds(0.26);
+            assert_eq!(rig.handle.speed(), 2.0);
+            assert_eq!(rig.handle.position(), Duration::from_millis(20_500));
+        }
+
+        #[test]
+        fn an_audio_worker_that_gave_up_before_any_sample_says_so() {
+            let rig = Rig::new();
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            for _ in 0..MAX_EMPTY_DECODES_NORMAL {
+                state.on_empty_decode(false);
+            }
+            let mut feed = rig.feed;
+            feed.flush();
+            assert!(state.gave_up_before_first_sample(&feed));
+            feed.write(&crate::audio::AudioSamples {
+                data: vec![0.0; 4],
+                sample_rate: RATE,
+                channels: 2,
+                pts: Duration::ZERO,
+            });
+            assert!(!state.gave_up_before_first_sample(&feed));
+        }
+
+        #[test]
+        fn a_terminal_eof_after_a_seek_stops_the_worker_until_the_next_command() {
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            state.seeking = true;
+            state.on_empty_decode(true);
+            assert!(!state.playing);
+            assert!(!state.seeking);
+        }
+
+        #[test]
+        fn temporary_emptiness_during_a_seek_keeps_the_worker_polling() {
+            let mut state = AudioWorkerState::new();
+            state.playing = true;
+            state.seeking = true;
+            for _ in 0..(MAX_EMPTY_DECODES_SEEKING * 2) {
+                state.on_empty_decode(false);
+            }
+            assert!(state.playing);
+            assert!(state.seeking);
+            let mut plain = AudioWorkerState::new();
+            plain.playing = true;
+            for _ in 0..MAX_EMPTY_DECODES_NORMAL {
+                plain.on_empty_decode(false);
+            }
+            assert!(!plain.playing);
+        }
+
+        #[test]
+        fn a_track_switch_after_the_audio_ended_resumes_decoding_unless_paused() {
+            let mut rig = Rig::new();
+            let result = rig.send(DecodeCommand::Play);
+            rig.state.apply(result);
+            rig.state.playing = false;
+            let result = rig.send(DecodeCommand::SelectAudio(1));
+            assert!(!rig.state.apply(result));
+            assert!(rig.state.playing);
+            let result = rig.send(DecodeCommand::Pause);
+            rig.state.apply(result);
+            let result = rig.send(DecodeCommand::SelectAudio(1));
+            rig.state.apply(result);
+            assert!(!rig.state.playing);
+        }
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    #[test]
+    fn an_audio_track_is_published_only_after_the_audio_worker_accepts_it() {
+        let media = crate::media_info::MediaInfoHandle::new();
+        media.update(|m| m.selected_audio = Some(0));
+        let handle = Some(media.clone());
+        assert!(!super::publish_accepted_audio_track(false, &handle, 5));
+        assert_eq!(media.snapshot().selected_audio, Some(0));
+        assert!(super::publish_accepted_audio_track(true, &handle, 1));
+        assert_eq!(media.snapshot().selected_audio, Some(1));
+        assert!(super::publish_accepted_audio_track(true, &None, 2));
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    #[test]
+    fn the_audio_clock_after_a_seek_at_double_speed_follows_the_device_rate() {
+        let device_rate = 48_000u32;
+        let speed = 2.0f32;
+        let resampled_rate = (device_rate as f32 / speed).round() as u32;
+        let handle = crate::audio::AudioHandle::new();
+        handle.set_speed(speed);
+        handle.reset_samples_played();
+        let decoded = crate::audio::AudioSamples {
+            data: Vec::new(),
+            sample_rate: resampled_rate,
+            channels: 2,
+            pts: Duration::from_secs(10),
+        };
+        let mut feed = crate::ring_feed::RingFeed::new(
+            crate::audio_ring_buffer::audio_ring_buffer(
+                crate::audio_ring_buffer::RingBufferConfig {
+                    capacity_samples: 1 << 10,
+                    prefill_samples: 0,
+                },
+            )
+            .0,
+            handle.clone(),
+            device_rate,
+        );
+        feed.write(&decoded);
+        handle.enable_playback_epoch();
+        handle.add_samples_played(u64::from(device_rate) * 2);
+        assert_ne!(resampled_rate, device_rate);
+        assert_eq!(handle.position(), Duration::from_secs(12));
+    }
+
     use super::*;
     use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
@@ -2849,18 +2168,6 @@ mod tests {
         };
         let cpu_frame = CpuFrame::new(PixelFormat::Yuv420p, 10, 10, vec![plane]);
         VideoFrame::new(pts, DecodedFrame::Cpu(cpu_frame))
-    }
-
-    #[test]
-    fn set_rate_rejects_non_finite() {
-        let mut s = FrameScheduler::new();
-        assert!(s.set_rate(2.0));
-        assert!(!s.set_rate(f32::NAN));
-        assert!(!s.set_rate(f32::INFINITY));
-        assert!(!s.set_rate(f32::NEG_INFINITY));
-        assert_eq!(s.rate(), 2.0);
-        s.start();
-        let _ = s.position();
     }
 
     #[test]
@@ -2898,168 +2205,4 @@ mod tests {
         assert!(!queue.is_eos());
     }
 
-    #[test]
-    fn test_frame_scheduler_position() {
-        let mut scheduler = FrameScheduler::new();
-
-        assert_eq!(scheduler.position(), Duration::ZERO);
-
-        scheduler.seek(Duration::from_secs(10));
-        assert_eq!(scheduler.position(), Duration::from_secs(10));
-
-        scheduler.start();
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(scheduler.position() >= Duration::from_secs(10));
-
-        scheduler.pause();
-        let pos = scheduler.position();
-        std::thread::sleep(Duration::from_millis(50));
-        assert_eq!(scheduler.position(), pos);
-    }
-
-    /// Bind an AudioHandle with a specific position for drift controller tests.
-    fn bind_test_audio_metrics_only(s: &mut FrameScheduler, pos: Duration) {
-        let h = crate::audio::AudioHandle::new();
-        h.set_available(true);
-        h.set_audio_format(48_000, 2);
-        h.set_audio_base_pts(Duration::ZERO);
-        h.enable_playback_epoch();
-        let samples = ((pos.as_secs_f64() * 48_000.0) * 2.0) as u64;
-        h.add_samples_played(samples);
-        s.set_audio_handle_metrics_only(h);
-    }
-
-    #[test]
-    fn test_drift_controller_deadband_enter_exit() {
-        let mut s = FrameScheduler::new();
-        s.use_audio_as_sync_master = false;
-        s.audio_start_time = Some(std::time::Instant::now() - Duration::from_secs(10));
-        s.last_drift_update = Some(std::time::Instant::now() - Duration::from_secs(1));
-        bind_test_audio_metrics_only(&mut s, Duration::from_secs(10));
-
-        // Drive drift to 30ms (below enter threshold of 40ms)
-        s.sync_metrics
-            .record_frame(Duration::from_millis(10_030), Duration::from_millis(10_000));
-        s.update_clock_drift_correction();
-        // EMA starts at 0, first update: 0.0 * 0.7 + 30000.0 * 0.3 = 9000 (9ms) < 40ms
-        assert_eq!(s.clock_drift_correction_us, 0);
-        assert!(!s.drift_correction_active);
-
-        // Drive drift to 80ms, enough for EMA to cross enter threshold (40ms)
-        // but below step detection threshold (100ms)
-        for _ in 0..20 {
-            s.sync_metrics
-                .record_frame(Duration::from_millis(10_080), Duration::from_millis(10_000));
-            s.last_drift_update = Some(std::time::Instant::now() - Duration::from_secs(1));
-            s.update_clock_drift_correction();
-        }
-        assert!(s.drift_correction_active);
-        assert!(s.clock_drift_correction_us < 0); // video ahead → negative correction
-
-        // Phase 2: exit — drive drift below EXIT_US (20ms)
-        for _ in 0..30 {
-            s.sync_metrics
-                .record_frame(Duration::from_millis(10_010), Duration::from_millis(10_000));
-            s.last_drift_update = Some(std::time::Instant::now() - Duration::from_secs(1));
-            s.update_clock_drift_correction();
-        }
-        // EMA converges toward 10ms (10_000us) < EXIT_US → should deactivate
-        assert!(!s.drift_correction_active);
-
-        // Capture correction at deactivation, then verify no further changes
-        let correction_at_deactivation = s.clock_drift_correction_us;
-        for _ in 0..5 {
-            s.sync_metrics
-                .record_frame(Duration::from_millis(10_010), Duration::from_millis(10_000));
-            s.last_drift_update = Some(std::time::Instant::now() - Duration::from_secs(1));
-            s.update_clock_drift_correction();
-        }
-        assert_eq!(s.clock_drift_correction_us, correction_at_deactivation);
-    }
-
-    #[test]
-    fn test_drift_controller_stall_gating() {
-        let mut s = FrameScheduler::new();
-        s.use_audio_as_sync_master = false;
-
-        // Set up some existing state
-        s.last_drift_update = Some(std::time::Instant::now());
-        s.drift_correction_active = true;
-        s.smoothed_drift_us = 50_000.0;
-
-        s.stalled = true;
-        s.update_clock_drift_correction();
-        assert!(s.last_drift_update.is_none());
-        assert!(!s.drift_correction_active);
-        assert_eq!(s.smoothed_drift_us, 0.0);
-
-        // Also test audio_stalled
-        s.stalled = false;
-        s.audio_stalled = true;
-        s.last_drift_update = Some(std::time::Instant::now());
-        s.drift_correction_active = true;
-        s.smoothed_drift_us = 50_000.0;
-        s.update_clock_drift_correction();
-        assert!(s.last_drift_update.is_none());
-        assert!(!s.drift_correction_active);
-        assert_eq!(s.smoothed_drift_us, 0.0);
-    }
-
-    #[test]
-    fn test_drift_controller_dt_cap() {
-        let mut s = FrameScheduler::new();
-        s.use_audio_as_sync_master = false;
-        s.audio_start_time = Some(std::time::Instant::now() - Duration::from_secs(10));
-        bind_test_audio_metrics_only(&mut s, Duration::from_secs(10));
-
-        // Pre-seed controller state to active with drift below step threshold (100ms)
-        // so proportional controller runs instead of step correction.
-        s.smoothed_drift_us = -80_000.0; // -80ms
-        s.drift_correction_active = true;
-        s.sync_metrics
-            .record_frame(Duration::from_millis(9_920), Duration::from_millis(10_000));
-
-        // Set last update 5s ago (will be capped to 500ms)
-        s.last_drift_update = Some(std::time::Instant::now() - Duration::from_secs(5));
-        s.update_clock_drift_correction();
-
-        // dt capped at 500ms, max slew 10ms/s → max delta per step = 5000us
-        assert!(s.clock_drift_correction_us <= 5_000);
-        assert!(s.clock_drift_correction_us > 0); // audio ahead → positive correction
-    }
-
-    #[test]
-    fn test_drift_controller_step_detection() {
-        let mut s = FrameScheduler::new();
-        s.use_audio_as_sync_master = false;
-        s.audio_start_time = Some(std::time::Instant::now() - Duration::from_secs(10));
-        s.playback_start_time = Some(std::time::Instant::now());
-        s.playback_start_position = Duration::from_millis(9_000);
-        bind_test_audio_metrics_only(&mut s, Duration::from_secs(10));
-
-        // Set drift > 100ms step threshold — should trigger immediate resync
-        s.drift_correction_active = true;
-        s.sync_metrics
-            .record_frame(Duration::from_millis(9_000), Duration::from_millis(10_000));
-        s.last_drift_update = Some(std::time::Instant::now() - Duration::from_secs(1));
-        s.update_clock_drift_correction();
-
-        // Step detection should resync and reset correction to 0
-        assert_eq!(s.clock_drift_correction_us, 0);
-        assert!(!s.drift_correction_active);
-        // Wall clock should be resynced near audio position
-        assert!(s.playback_start_position > Duration::from_millis(9_900));
-    }
-
-    #[test]
-    fn test_drift_controller_total_bias_clamp() {
-        let mut s = FrameScheduler::new();
-        s.video_pts_bias = Duration::from_secs(7);
-        s.clock_drift_correction_us = 5_000_000; // +5s
-
-        let total = s.video_pts_bias.as_micros() as i64 + s.clock_drift_correction_us;
-        let max_us = MAX_VIDEO_PTS_BIAS.as_micros() as i64;
-        let clamped = total.clamp(-max_us, max_us);
-        assert_eq!(clamped, max_us); // 12s clamped to 8s
-    }
 }

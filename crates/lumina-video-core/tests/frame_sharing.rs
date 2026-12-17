@@ -1,6 +1,7 @@
 use std::time::Duration;
 
-use lumina_video_core::frame_queue::{FrameQueue, FrameScheduler};
+use lumina_video_core::frame_queue::FrameQueue;
+use lumina_video_core::frame_scheduler::FrameScheduler;
 use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoFrame};
 
 fn frame() -> VideoFrame {
@@ -15,9 +16,7 @@ fn frame() -> VideoFrame {
 }
 
 fn plane_ptr(frame: &VideoFrame) -> *const u8 {
-    let DecodedFrame::Cpu(cpu) = &frame.frame else {
-        panic!("cpu frame expected");
-    };
+    let cpu = frame.frame.as_cpu().expect("cpu frame expected");
     cpu.planes[0].data.as_ptr()
 }
 

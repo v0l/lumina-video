@@ -106,13 +106,12 @@ pub struct ContainerInfo {
 
 impl ContainerInfo {
     pub fn origin(&self) -> Duration {
-        let video = self.best(StreamKind::Video).and_then(|s| s.start_time);
-        let audio = self.best(StreamKind::Audio).and_then(|s| s.start_time);
-        match (video, audio) {
-            (Some(v), Some(a)) => v.min(a),
-            (Some(t), None) | (None, Some(t)) => t,
-            (None, None) => Duration::ZERO,
-        }
+        self.streams
+            .iter()
+            .filter(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+            .filter_map(|s| s.start_time)
+            .min()
+            .unwrap_or(Duration::ZERO)
     }
 
     pub fn program_streams(&self, program: usize) -> &[usize] {
@@ -162,6 +161,7 @@ impl ContainerInfo {
 pub trait PacketPayload: Send {
     fn bytes(&self) -> &[u8];
     fn as_any(&self) -> &dyn std::any::Any;
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
 }
 
 pub struct Packet {
@@ -183,6 +183,7 @@ impl Packet {
 pub struct DecodedVideo {
     pub pts: Duration,
     pub frame: DecodedFrame,
+    pub side: crate::colour::FrameColour,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +253,9 @@ pub trait Demuxer: Send {
     fn read(&mut self) -> Result<Option<Packet>, MediaError>;
     fn seek(&mut self, position: Duration) -> Result<(), MediaError>;
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError>;
+    fn bytes_read(&self) -> Option<u64> {
+        None
+    }
 }
 
 pub trait VideoDecode: Send {
@@ -267,6 +271,7 @@ pub trait AudioDecode: Send {
     fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError>;
     fn flush(&mut self);
     fn set_output_rate(&mut self, sample_rate: u32);
+    fn set_output_channels(&mut self, channels: u16);
 }
 
 pub trait SubtitleDecode: Send {
@@ -292,6 +297,8 @@ pub struct RawVideoSpec {
 
 pub trait PacketFactory: Send {
     fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet;
+    fn fill(&mut self, data: &[u8], pts_us: u64, keyframe: bool) -> &Packet;
+    fn buffer_allocations(&self) -> u64;
 }
 
 pub struct RawVideoDecoder {
@@ -302,6 +309,14 @@ pub struct RawVideoDecoder {
 pub trait DemuxerProvider: Send + Sync {
     fn name(&self) -> &str;
     fn open(&self, url: &str) -> Result<Box<dyn Demuxer>, MediaError>;
+    fn open_cancellable(
+        &self,
+        url: &str,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Demuxer>, MediaError> {
+        let _ = cancel;
+        self.open(url)
+    }
 }
 
 pub trait VideoDecoderProvider: Send + Sync {
@@ -366,23 +381,38 @@ pub fn default_providers() -> Option<MediaProviders> {
 }
 
 pub fn ticks_to_duration(ticks: i64, time_base: (i32, i32)) -> Option<Duration> {
-    if ticks < 0 || time_base.1 <= 0 || time_base.0 <= 0 {
+    if ticks < 0 {
+        return None;
+    }
+    ticks_to_us(ticks, time_base).map(|us| Duration::from_micros(us as u64))
+}
+
+pub fn ticks_to_us(ticks: i64, time_base: (i32, i32)) -> Option<i64> {
+    if time_base.1 <= 0 || time_base.0 <= 0 {
         return None;
     }
     let us = ticks as i128 * time_base.0 as i128 * 1_000_000 / time_base.1 as i128;
-    u64::try_from(us).ok().map(Duration::from_micros)
+    i64::try_from(us).ok()
 }
 
 pub fn duration_to_ticks(d: Duration, time_base: (i32, i32)) -> i64 {
     if time_base.0 <= 0 || time_base.1 <= 0 {
         return 0;
     }
-    (d.as_micros() as i128 * time_base.1 as i128 / (time_base.0 as i128 * 1_000_000)) as i64
+    let ticks = d.as_micros() as i128 * time_base.1 as i128 / (time_base.0 as i128 * 1_000_000);
+    i64::try_from(ticks).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_ticks_keep_a_negative_priming_offset() {
+        assert_eq!(ticks_to_us(-1024, (1, 44_100)), Some(-23_219));
+        assert_eq!(ticks_to_us(90_000, (1, 90_000)), Some(1_000_000));
+        assert_eq!(ticks_to_us(5, (0, 1)), None);
+    }
 
     fn stream(index: usize, kind: StreamKind, default: bool) -> StreamInfo {
         StreamInfo {
@@ -409,6 +439,16 @@ mod tests {
             time_base: (1, 1000),
             start_time: None,
         }
+    }
+
+    #[test]
+    fn a_duration_too_long_for_the_time_base_saturates_instead_of_going_negative() {
+        let huge = Duration::from_secs(10_000_000_000_000);
+        assert_eq!(duration_to_ticks(huge, (1, 1_000_000)), i64::MAX);
+        assert_eq!(
+            duration_to_ticks(Duration::from_secs(2), (1, 90_000)),
+            180_000
+        );
     }
 
     #[test]
@@ -448,6 +488,23 @@ mod tests {
         };
         assert_eq!(only_video.origin(), Duration::from_millis(1400));
         assert_eq!(ContainerInfo::default().origin(), Duration::ZERO);
+    }
+
+    #[test]
+    fn origin_counts_an_audio_track_that_is_not_the_default() {
+        let mut video = stream(0, StreamKind::Video, true);
+        video.start_time = Some(Duration::from_secs(6));
+        let mut default_audio = stream(1, StreamKind::Audio, true);
+        default_audio.start_time = Some(Duration::from_secs(5));
+        let mut other_audio = stream(2, StreamKind::Audio, false);
+        other_audio.start_time = Some(Duration::from_secs(4));
+        let mut subtitle = stream(3, StreamKind::Subtitle, false);
+        subtitle.start_time = Some(Duration::from_secs(1));
+        let info = ContainerInfo {
+            streams: vec![video, default_audio, other_audio, subtitle],
+            ..Default::default()
+        };
+        assert_eq!(info.origin(), Duration::from_secs(4));
     }
 
     #[test]

@@ -62,8 +62,23 @@ mod real_impl {
         pub fn new_with_config(url: &str, hw_config: HwAccelConfig) -> Result<Self, VideoError> {
             let providers = crate::media_backend::default_providers()
                 .ok_or_else(|| VideoError::DecoderInit("no media backend built".into()))?;
-            let hardware_disabled = hw_config.hw_type == HwAccelType::None;
+            let hardware_disabled = hw_config.hw_type != HwAccelType::platform_default();
             let inner = MediaVideoDecoder::open_with(url, Arc::new(providers), hardware_disabled)?;
+            if hw_config.hw_type != HwAccelType::None
+                && !hw_config.fallback_to_software
+                && inner.decode_path().is_software()
+            {
+                return Err(VideoError::DecoderInit(format!(
+                    "hardware decode with {:?} is not available and software fallback is off",
+                    hw_config.hw_type
+                )));
+            }
+            let inner = if hw_config.hw_type != HwAccelType::None && !hw_config.fallback_to_software
+            {
+                inner.without_software_fallback()
+            } else {
+                inner
+            };
             Ok(Self { inner, hw_config })
         }
 
@@ -73,13 +88,6 @@ mod real_impl {
 
         pub fn is_hw_accel_active(&self) -> bool {
             !self.inner.decode_path().is_software()
-        }
-
-        pub fn into_paced(self) -> Self {
-            Self {
-                inner: self.inner.paced(),
-                hw_config: self.hw_config,
-            }
         }
     }
 
@@ -127,6 +135,18 @@ mod real_impl {
             self.inner.decode_path()
         }
 
+        fn decode_path_handle(&self) -> Option<crate::decode_path::DecodePathHandle> {
+            self.inner.decode_path_handle()
+        }
+
+        fn cancel_handle(&self) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+            self.inner.cancel_handle()
+        }
+
+        fn timeline_origin(&self) -> Option<Duration> {
+            self.inner.timeline_origin()
+        }
+
         fn select_audio_track(&mut self, index: u32) -> Result<(), VideoError> {
             self.inner.select_audio_track(index)
         }
@@ -166,8 +186,16 @@ mod placeholder_impl {
         }
 
         pub fn new_with_config(url: &str, hw_config: HwAccelConfig) -> Result<Self, VideoError> {
+            let _ = (url, hw_config);
+            Err(VideoError::DecoderInit(
+                "FFmpeg is not built into this binary, enable the ffmpeg feature".to_string(),
+            ))
+        }
+
+        pub fn test_pattern(url: &str, hw_config: HwAccelConfig) -> Self {
             tracing::warn!(
-                "FfmpegDecoder: placeholder implementation for {url}, enable the 'ffmpeg' feature"
+                "FfmpegDecoder: test pattern for {}",
+                crate::media_info::redact_credentials(url)
             );
             let metadata = VideoMetadata {
                 width: 1920,
@@ -178,12 +206,12 @@ mod placeholder_impl {
                 pixel_aspect_ratio: 1.0,
                 start_time: None,
             };
-            Ok(Self {
+            Self {
                 metadata,
                 hw_config,
                 current_pts: Duration::ZERO,
                 eof_reached: false,
-            })
+            }
         }
 
         pub fn hw_config(&self) -> &HwAccelConfig {
@@ -192,10 +220,6 @@ mod placeholder_impl {
 
         pub fn is_hw_accel_active(&self) -> bool {
             false
-        }
-
-        pub fn into_paced(self) -> Self {
-            self
         }
 
         fn generate_test_frame(&self) -> CpuFrame {
@@ -350,6 +374,57 @@ mod tests {
 
     #[cfg(all(
         feature = "ffmpeg",
+        not(feature = "hwmedia"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    mod requested_hardware {
+        use super::*;
+
+        fn clip() -> String {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/counter_h264.mkv")
+                .to_string_lossy()
+                .into_owned()
+        }
+
+        #[test]
+        fn a_hardware_request_without_fallback_fails_when_only_software_is_available() {
+            let config = HwAccelConfig {
+                fallback_to_software: false,
+                ..HwAccelConfig::with_hw_type(HwAccelType::platform_default())
+            };
+            let err = FfmpegDecoder::new_with_config(&clip(), config).err();
+            assert!(matches!(err, Some(VideoError::DecoderInit(_))), "{err:?}");
+        }
+
+        #[test]
+        fn a_hardware_request_with_fallback_plays_in_software() {
+            let d = FfmpegDecoder::new_with_config(
+                &clip(),
+                HwAccelConfig::with_hw_type(HwAccelType::platform_default()),
+            )
+            .expect("open");
+            assert!(!d.is_hw_accel_active());
+        }
+
+        #[test]
+        fn an_explicit_type_the_platform_does_not_have_never_enables_hardware() {
+            let other = if HwAccelType::platform_default() == HwAccelType::Vaapi {
+                HwAccelType::VideoToolbox
+            } else {
+                HwAccelType::Vaapi
+            };
+            let d = FfmpegDecoder::new_with_config(&clip(), HwAccelConfig::with_hw_type(other))
+                .expect("open");
+            assert!(matches!(
+                d.decode_path().reason,
+                crate::decode_path::DecodePathReason::HardwareDisabledByHost
+            ));
+        }
+    }
+
+    #[cfg(all(
+        feature = "ffmpeg",
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     #[test]
@@ -363,8 +438,18 @@ mod tests {
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     )))]
     #[test]
-    fn placeholder_produces_frames() {
-        let mut d = FfmpegDecoder::new("x.mp4").unwrap();
+    fn a_build_without_ffmpeg_refuses_to_open_instead_of_painting_a_gradient() {
+        let err = FfmpegDecoder::new("x.mkv").err();
+        assert!(matches!(err, Some(VideoError::DecoderInit(_))), "{err:?}");
+    }
+
+    #[cfg(not(all(
+        feature = "ffmpeg",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    #[test]
+    fn the_test_pattern_decoder_still_produces_frames_when_asked_for() {
+        let mut d = FfmpegDecoder::test_pattern("x.mp4", HwAccelConfig::default());
         assert!(d.decode_next().unwrap().is_some());
         assert_eq!(d.metadata().width, 1920);
     }

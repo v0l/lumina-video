@@ -4,7 +4,7 @@
 //! playback. It contains:
 //!
 //! - Core types: [`video`], [`audio`], [`subtitles`]
-//! - Platform decoders: macOS (AVFoundation), Linux (FFmpeg), Android (ExoPlayer), Windows (Media Foundation)
+//! - Platform decoders: FFmpeg on Linux, macOS and Windows (hardware decode through hwmedia when enabled), Media Foundation on Windows, ExoPlayer on Android, AVFoundation on iOS
 //! - Zero-copy GPU import: `zero_copy`
 //! - Threading primitives: [`frame_queue`], [`triple_buffer`], [`sync_metrics`]
 //! - Network utilities: [`network`]
@@ -18,19 +18,83 @@
 pub mod abr;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
+pub mod annexb;
 pub mod audio;
+pub mod audio_tap;
+pub mod numbered_audio;
+pub mod audio_passthrough;
 pub mod audio_policy;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+))]
+pub mod audio_output;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+))]
+pub(crate) mod audio_pump;
+pub mod colour;
+pub mod colour_parse;
 pub mod decode_path;
+pub mod capabilities;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audio_buffer;
+pub mod present_meter;
+#[cfg(all(target_os = "linux", feature = "ffmpeg"))]
+pub mod probe;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod decode_attempts;
+#[cfg(target_os = "linux")]
+pub mod gpu_memory;
+pub mod display_probe;
 #[cfg(all(
     feature = "ffmpeg",
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod ranged_http;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod media_clock;
 pub mod media_decoder;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hls_open;
 pub mod media_info;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
+pub mod packet_audio;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
+pub mod packet_player;
+pub mod playback_plan;
+pub mod presented_pacing;
+pub mod read_ahead;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
+pub mod ring_feed;
 pub mod subtitles;
+pub mod tonemap;
 pub mod video;
 
 /// Internal bridge API — public only for cross-crate re-export by lumina-video.
@@ -50,6 +114,7 @@ pub mod audio_ring_buffer;
 pub mod frame_order;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_queue;
+pub mod frame_scheduler;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;
 #[cfg(not(target_arch = "wasm32"))]
@@ -118,3 +183,11 @@ pub mod zero_copy;
     target_os = "android"
 ))]
 pub mod gpu_video;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android"
+))]
+pub mod hdr_surface;

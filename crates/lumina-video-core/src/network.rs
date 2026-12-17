@@ -10,6 +10,16 @@ use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use url::Url;
 
+use crate::media_info::redact_credentials;
+
+static CRYPTO_PROVIDER: std::sync::Once = std::sync::Once::new();
+
+pub fn ensure_crypto_provider() {
+    CRYPTO_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
 /// Default max body size (20MB) for general HTTP requests
 const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
@@ -39,6 +49,8 @@ where
     F: FnMut(usize),
 {
     use std::io::Write;
+
+    ensure_crypto_provider();
 
     let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
 
@@ -167,46 +179,44 @@ struct Fetched {
     bytes: Vec<u8>,
 }
 
-async fn http_get(
-    url: &str,
-    max_body_bytes: usize,
-    range: Option<(u64, u64)>,
-) -> Result<Fetched, HyperHttpError> {
-    let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
+pub(crate) type HttpClient = Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Empty<Bytes>,
+>;
 
-    // On Android, use bundled webpki-roots since native root certs aren't accessible
-    // from Rust native code. On other platforms, use native system roots.
+pub(crate) fn https_client() -> Result<HttpClient, HyperHttpError> {
+    ensure_crypto_provider();
+
     #[cfg(target_os = "android")]
-    let https = {
-        let builder = HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .build();
-        builder
-    };
+    let https = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .build();
 
     #[cfg(not(target_os = "android"))]
-    let https = {
-        let builder = HttpsConnectorBuilder::new()
-            .with_native_roots()
-            .map_err(|err| {
-                tracing::error!("Failed to load native root certificates: {err}");
-                HyperHttpError::TlsConfig
-            })?;
+    let https = HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(|err| {
+            tracing::error!("Failed to load native root certificates: {err}");
+            HyperHttpError::TlsConfig
+        })?
+        .https_or_http()
+        .enable_http1()
+        .build();
 
-        builder.https_or_http().enable_http1().build()
-    };
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
 
-    let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
-
+pub(crate) async fn send_following_redirects(
+    client: &HttpClient,
+    current_uri: &mut Uri,
+    range: Option<(u64, u64)>,
+) -> Result<hyper::Response<hyper::body::Incoming>, HyperHttpError> {
     const MAX_REDIRECTS: usize = 5;
     let mut redirects = 0;
-
-    let res = loop {
+    loop {
         let authority = current_uri.authority().ok_or(HyperHttpError::Host)?.clone();
-
-        // Fetch the url...
         let mut builder = Request::builder()
             .uri(current_uri.clone())
             .header(hyper::header::HOST, authority.as_str());
@@ -219,40 +229,40 @@ async fn http_get(
         let req = builder
             .body(Empty::<Bytes>::new())
             .map_err(|e| HyperHttpError::Hyper(Box::new(e)))?;
-
         let res = client
             .request(req)
             .await
             .map_err(|e| HyperHttpError::Hyper(Box::new(e)))?;
-
-        if res.status().is_redirection() {
-            if redirects >= MAX_REDIRECTS {
-                return Err(HyperHttpError::TooManyRedirects);
-            }
-
-            let location_header = res
-                .headers()
-                .get(header::LOCATION)
-                .ok_or(HyperHttpError::MissingRedirectLocation)?
-                .clone();
-
-            let location = location_header
-                .to_str()
-                .map_err(|_| HyperHttpError::InvalidRedirectLocation)?
-                .to_string();
-
-            res.into_body()
-                .collect()
-                .await
-                .map_err(|e| HyperHttpError::Hyper(Box::new(e)))?;
-
-            current_uri = resolve_redirect(&current_uri, &location)?;
-            redirects += 1;
-            continue;
-        } else {
-            break res;
+        if !res.status().is_redirection() {
+            return Ok(res);
         }
-    };
+        if redirects >= MAX_REDIRECTS {
+            return Err(HyperHttpError::TooManyRedirects);
+        }
+        let location = res
+            .headers()
+            .get(header::LOCATION)
+            .ok_or(HyperHttpError::MissingRedirectLocation)?
+            .to_str()
+            .map_err(|_| HyperHttpError::InvalidRedirectLocation)?
+            .to_string();
+        res.into_body()
+            .collect()
+            .await
+            .map_err(|e| HyperHttpError::Hyper(Box::new(e)))?;
+        *current_uri = resolve_redirect(current_uri, &location)?;
+        redirects += 1;
+    }
+}
+
+async fn http_get(
+    url: &str,
+    max_body_bytes: usize,
+    range: Option<(u64, u64)>,
+) -> Result<Fetched, HyperHttpError> {
+    let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
+    let client = https_client()?;
+    let res = send_following_redirects(&client, &mut current_uri, range).await?;
 
     let status = res.status().as_u16();
     let content_type: Option<String> = res
@@ -361,10 +371,19 @@ fn hls_fetch(
         .block_on(async {
             tokio::time::timeout(deadline, http_get(url, max_body_bytes, range)).await
         })
-        .map_err(|_| format!("{url}: fetch failed, request timed out"))?
-        .map_err(|e| format!("{url}: fetch failed, {e}"))?;
+        .map_err(|_| {
+            format!(
+                "{}: fetch failed, request timed out",
+                redact_credentials(url)
+            )
+        })?
+        .map_err(|e| redact_credentials(&format!("{url}: fetch failed, {e}")))?;
     if !(200..300).contains(&fetched.status) {
-        return Err(format!("{url}: HTTP status {}", fetched.status));
+        return Err(format!(
+            "{}: HTTP status {}",
+            redact_credentials(url),
+            fetched.status
+        ));
     }
     Ok(fetched)
 }
@@ -428,9 +447,12 @@ pub fn download_hls_vod_within(
             Some((offset, len)) if resp.status == 200 => {
                 let start = offset as usize;
                 let end = start.saturating_add(len as usize);
-                resp.bytes
-                    .get(start..end)
-                    .ok_or_else(|| format!("{}: range outside the response", part.uri))?
+                resp.bytes.get(start..end).ok_or_else(|| {
+                    format!(
+                        "{}: range outside the response",
+                        redact_credentials(&part.uri)
+                    )
+                })?
             }
             _ => &resp.bytes,
         };

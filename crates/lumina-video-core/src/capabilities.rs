@@ -1,0 +1,606 @@
+#[cfg(any(feature = "hwmedia", feature = "ffmpeg"))]
+use crate::playback_plan::DecoderCaps;
+
+pub const UNBOUNDED: u32 = u32::MAX;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playback_plan::GpuCaps {
+    let features = device.features();
+    let rgb10 = adapter
+        .get_texture_format_features(wgpu::TextureFormat::Rgb10a2Unorm)
+        .allowed_usages
+        .contains(wgpu::TextureUsages::RENDER_ATTACHMENT);
+    crate::playback_plan::GpuCaps {
+        name: adapter.get_info().name,
+        texture_format_16bit_norm: features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+        rgb10a2_surface: rgb10,
+        max_texture_dimension: device.limits().max_texture_dimension_2d,
+        dmabuf_import: dmabuf_import(device),
+        detile_ms_per_megapixel: None,
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64, String> {
+    use hwmedia::sand::SandLayout;
+    use hwmedia::wgpu_import::sand::{SandDetile, WideSamples};
+    let side = device.limits().max_texture_dimension_2d / MEASURE_SIDE_DIVISOR;
+    let layout = SandLayout {
+        bit_depth: MEASURE_BIT_DEPTH,
+        col_height: side as usize,
+    };
+    let pass = SandDetile::new(device).map_err(|e| e.to_string())?;
+    let took = pass
+        .measure(device, queue, layout, side, side, WideSamples::for_device(device))
+        .map_err(|e| e.to_string())?;
+    let megapixels = f64::from(side) * f64::from(side) / MEASURE_PIXELS_PER_MEGAPIXEL;
+    Ok(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels)
+}
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub fn gpu_caps_measured(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> crate::playback_plan::GpuCaps {
+    let mut caps = gpu_caps(adapter, device);
+    if caps.dmabuf_import.is_ok() {
+        match measure_detile(device, queue) {
+            Ok(rate) => caps.detile_ms_per_megapixel = Some(rate),
+            Err(why) => tracing::warn!("de-tile cost not measured: {why}"),
+        }
+    }
+    caps
+}
+
+#[cfg(not(all(target_os = "linux", feature = "hwmedia")))]
+pub fn gpu_caps_measured(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    _queue: &wgpu::Queue,
+) -> crate::playback_plan::GpuCaps {
+    gpu_caps(adapter, device)
+}
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_SIDE_DIVISOR: u32 = 4;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_BIT_DEPTH: u8 = 10;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+const MEASURE_MS_PER_SECOND: f64 = 1000.0;
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
+    use hwmedia::wgpu_import::dma_heap::{heap_names, probe_heap};
+    let heaps = heap_names();
+    let ordered = heaps
+        .iter()
+        .filter(|h| h.as_str() == "system")
+        .chain(heaps.iter().filter(|h| h.as_str() != "system"));
+    let mut refusals = Vec::new();
+    let mut unprobed = Vec::new();
+    for heap in ordered {
+        let probe = probe_heap(device, heap);
+        tracing::info!(heap = %heap, ok = probe.ok, detail = %probe.detail, "dmabuf import probe");
+        if probe.ok {
+            return Ok(());
+        }
+        let why = probe.refusal.unwrap_or_default();
+        if why.contains("allocation:") {
+            unprobed.push(why);
+        } else {
+            refusals.push(why);
+        }
+    }
+    if !refusals.is_empty() {
+        return Err(refusals.join("; "));
+    }
+    refusals.extend(unprobed);
+    if refusals.is_empty() {
+        refusals.push("no dma_heap to allocate a probe page from".into());
+    }
+    Err(refusals.join("; "))
+}
+
+#[cfg(all(target_os = "linux", not(feature = "hwmedia")))]
+pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
+    if crate::zero_copy::linux::is_dmabuf_import_available(device) {
+        Ok(())
+    } else {
+        Err("the Vulkan device enables no DMABuf import extension".into())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn dmabuf_import(_device: &wgpu::Device) -> Result<(), String> {
+    Err("DMABuf import is a Linux route".into())
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug, Clone, Default)]
+pub struct GpuSelection {
+    pub pci_bus: Option<String>,
+    pub masked: wgpu::Features,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn open_gpu(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    selection: &GpuSelection,
+) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue), String> {
+    let masked = selection.masked;
+    let adapter = match selection.pci_bus.as_deref().filter(|b| !b.is_empty()) {
+        Some(bus) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN))
+            .into_iter()
+            .find(|a| a.get_info().device_pci_bus_id.eq_ignore_ascii_case(bus))
+            .ok_or_else(|| format!("no adapter at pci {bus}"))?,
+        None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            force_fallback_adapter: false,
+            compatible_surface: surface,
+            apply_limit_buckets: false,
+        }))
+        .map_err(|e| format!("no adapter: {e}"))?,
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("lumina"),
+        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+        required_features: wanted_features(&adapter) - masked,
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no device: {e}"))?;
+    note_opened(&adapter, &device, &queue);
+    Ok((adapter, device, queue))
+}
+
+static OPENED: std::sync::Mutex<Option<crate::playback_plan::GpuCaps>> = std::sync::Mutex::new(None);
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn note_opened(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) {
+    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some(gpu_caps_measured(adapter, device, queue));
+}
+
+pub fn opened_gpu() -> Option<crate::playback_plan::GpuCaps> {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub fn ten_bit_native() -> bool {
+    opened_gpu().is_none_or(|g| g.texture_format_16bit_norm)
+}
+
+#[cfg(feature = "hwmedia")]
+fn is_video_decode(e: &hwmedia::CodecCaps) -> bool {
+    e.media == hwmedia::Media::Video && e.direction == hwmedia::Direction::Decode
+}
+
+#[cfg(feature = "hwmedia")]
+fn entry_name(e: &hwmedia::CodecCaps) -> String {
+    format!("{} {}", e.provider, e.codec.name())
+}
+
+#[cfg(feature = "hwmedia")]
+pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
+    caps.entries
+        .iter()
+        .filter(|e| is_video_decode(e) && e.implementation == hwmedia::Implementation::Hardware)
+        .map(|e| DecoderCaps {
+            name: entry_name(e),
+            hardware: true,
+            codec: e.codec.name().to_string(),
+            max_width: if e.max_width == 0 { UNBOUNDED } else { e.max_width },
+            max_height: if e.max_height == 0 { UNBOUNDED } else { e.max_height },
+            bit_depths: e.bit_depths.clone(),
+            native: e.native.iter().map(|k| format!("{k:?}")).collect(),
+        })
+        .collect()
+}
+
+#[cfg(feature = "hwmedia")]
+pub fn decoders_not_offered(
+    caps: &hwmedia::Capabilities,
+    absent: &[hwmedia::Error],
+) -> Vec<crate::playback_plan::Rejected> {
+    let entries = caps
+        .entries
+        .iter()
+        .filter(|e| is_video_decode(e) && e.implementation != hwmedia::Implementation::Hardware)
+        .map(|e| crate::playback_plan::Rejected {
+            stage: "decoder",
+            option: entry_name(e),
+            reason: format!(
+                "hwmedia lists it as {:?}, only verified hardware is offered",
+                e.implementation
+            ),
+        });
+    let missing = absent.iter().map(|e| crate::playback_plan::Rejected {
+        stage: "decoder",
+        option: "hwmedia backend".into(),
+        reason: e.message.clone(),
+    });
+    entries.chain(missing).collect()
+}
+
+#[cfg(feature = "hwmedia")]
+pub fn hwmedia_backend_report() -> (hwmedia::Capabilities, Vec<hwmedia::Error>) {
+    #[cfg(target_os = "linux")]
+    {
+        let backend = hwmedia::LinuxBackend::probe();
+        let caps = hwmedia::Backend::capabilities(&backend);
+        (caps, backend.absent().to_vec())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (hwmedia::default_backend().capabilities(), Vec::new())
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+pub fn software_decoders() -> Vec<DecoderCaps> {
+    use ffmpeg_next as ffmpeg;
+    let ids = [
+        ("h264", ffmpeg::codec::Id::H264),
+        ("hevc", ffmpeg::codec::Id::HEVC),
+        ("av1", ffmpeg::codec::Id::AV1),
+        ("vp8", ffmpeg::codec::Id::VP8),
+        ("vp9", ffmpeg::codec::Id::VP9),
+        ("mpeg2", ffmpeg::codec::Id::MPEG2VIDEO),
+    ];
+    ids.into_iter()
+        .filter_map(|(name, id)| {
+            let codec = ffmpeg::decoder::find(id)?;
+            let mut depths: Vec<u8> = codec
+                .video()
+                .ok()
+                .and_then(|v| v.formats())
+                .map(|formats| formats.map(|f| f.descriptor().map(|d| depth_of_format_name(d.name())).unwrap_or(8)).collect())
+                .unwrap_or_default();
+            depths.sort_unstable();
+            depths.dedup();
+            Some(DecoderCaps {
+                name: format!("software {name}"),
+                hardware: false,
+                codec: name.to_string(),
+                max_width: UNBOUNDED,
+                max_height: UNBOUNDED,
+                bit_depths: depths,
+                native: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+pub fn depth_of_format_name(name: &str) -> u8 {
+    let deep = |d: &str| {
+        ["le", "be"].iter().any(|e| name.contains(&format!("{d}{e}")))
+            || name.contains(&format!("p0{d}"))
+    };
+    if deep("12") {
+        12
+    } else if deep("10") {
+        10
+    } else {
+        8
+    }
+}
+
+#[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+pub fn video_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
+    let mut out = hardware_decoders(caps);
+    out.extend(software_decoders());
+    out
+}
+
+#[cfg(feature = "device-audio")]
+pub fn sink_range(
+    device: &cpal::Device,
+) -> Result<crate::playback_plan::SinkRange, String> {
+    use cpal::traits::DeviceTrait;
+    let configs: Vec<_> = device
+        .supported_output_configs()
+        .map_err(|e| format!("{e}"))?
+        .collect();
+    if configs.is_empty() {
+        return Err("the device lists no output configs".into());
+    }
+    let range = |v: Option<u32>| v.ok_or_else(|| "the configs carry no range".to_string());
+    let min_rate = range(configs.iter().map(|c| c.min_sample_rate()).min())?;
+    let max_rate = range(configs.iter().map(|c| c.max_sample_rate()).max())?;
+    let max_channels = range(configs.iter().map(|c| u32::from(c.channels())).max())?;
+    let buffer_frames = configs.iter().find_map(|c| match c.buffer_size() {
+        cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
+        cpal::SupportedBufferSize::Unknown => None,
+    });
+    Ok(crate::playback_plan::SinkRange {
+        name: crate::audio_output::device_name_of(device),
+        caps: crate::audio_policy::SinkCaps::pcm(max_channels),
+        rates: Some((min_rate, max_rate)),
+        buffer_frames,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(feature = "hwmedia")]
+    fn entry(
+        codec: hwmedia::Codec,
+        implementation: hwmedia::Implementation,
+        depths: &[u8],
+    ) -> hwmedia::CodecCaps {
+        let mut e = hwmedia::CodecCaps::new(
+            hwmedia::Media::Video,
+            hwmedia::Direction::Decode,
+            codec,
+            implementation,
+        );
+        e.provider = "fake".into();
+        e.bit_depths = depths.to_vec();
+        e
+    }
+
+    #[cfg(feature = "hwmedia")]
+    #[test]
+    fn only_hardware_video_decode_entries_become_hardware_decoders() {
+        let mut caps = hwmedia::Capabilities::empty("fake");
+        caps.entries
+            .push(entry(hwmedia::Codec::Hevc, hwmedia::Implementation::Hardware, &[8, 10]));
+        caps.entries
+            .push(entry(hwmedia::Codec::H264, hwmedia::Implementation::NotHardware, &[8]));
+        let found = hardware_decoders(&caps);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].codec, "hevc");
+        assert!(found[0].hardware);
+        assert_eq!(found[0].bit_depths, vec![8, 10]);
+        assert_eq!(found[0].max_width, UNBOUNDED);
+    }
+
+    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    fn inputs_for(
+        caps: &hwmedia::Capabilities,
+        absent: &[hwmedia::Error],
+        source: (&str, u8, u32, u32),
+        dmabuf_import: bool,
+    ) -> crate::playback_plan::PlaybackInputs {
+        use crate::colour::ColourInfo;
+        use crate::playback_plan::*;
+        let (codec, bit_depth, width, height) = source;
+        PlaybackInputs {
+            video: Some(VideoSource {
+                codec: codec.into(),
+                width,
+                height,
+                frame_rate: 23.976,
+                interlaced: false,
+                colour: ColourInfo {
+                    bit_depth,
+                    ..Default::default()
+                },
+            }),
+            audio: None,
+            video_decoders: video_decoders(caps),
+            audio_decoders: vec![],
+            gpu: GpuCaps {
+                name: "test gpu".into(),
+                texture_format_16bit_norm: false,
+                rgb10a2_surface: false,
+                max_texture_dimension: 8192,
+                dmabuf_import: if dmabuf_import {
+                    Ok(())
+                } else {
+                    Err("scripted refusal".into())
+                },
+                detile_ms_per_megapixel: None,
+            },
+            display: DisplayModes {
+                caps: crate::colour::DisplayCaps::sdr(),
+                surface: Some(Default::default()),
+                refresh_mhz: vec![],
+                link_bit_depths: vec![8],
+            },
+            sink: SinkRange {
+                name: "test sink".into(),
+                caps: crate::audio_policy::SinkCaps::pcm(2),
+                rates: None,
+                buffer_frames: None,
+            },
+            sink_unread: None,
+            preference: Default::default(),
+            preferred_language: None,
+            buffer_history: Default::default(),
+            decoders_not_offered: decoders_not_offered(caps, absent),
+        }
+    }
+
+    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    #[test]
+    fn a_hardware_only_hevc_set_still_plays_h264_through_the_builds_software_decoder() {
+        use crate::playback_plan::*;
+        let mut caps = hwmedia::Capabilities::empty("fake");
+        caps.entries
+            .push(entry(hwmedia::Codec::Hevc, hwmedia::Implementation::Hardware, &[8, 10]));
+        let inputs = inputs_for(&caps, &[], ("h264", 8, 1920, 1080), true);
+        let chosen = plan(&inputs, &[]).video.unwrap().unwrap().decoder;
+        assert!(!chosen.hardware);
+        assert_eq!(chosen.codec, "h264");
+    }
+
+    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    #[test]
+    fn the_stateless_decoder_is_chosen_or_refused_with_a_reason_over_the_fake_device_matrix() {
+        use crate::playback_plan::*;
+        let node_absent = hwmedia::Error::no_hardware("no V4L2 decoder node found");
+        let mut cells = 0;
+        for implementation in [
+            None,
+            Some(hwmedia::Implementation::Hardware),
+            Some(hwmedia::Implementation::Unverified),
+        ] {
+            for depths in [vec![8u8], vec![8, 10]] {
+                for native in [vec![], vec![hwmedia::NativeKind::DmaBuf]] {
+                    for max in [(1920u32, 1088u32), (4096, 4096)] {
+                        for dmabuf_import in [false, true] {
+                            for source in [(8u8, 1920u32, 1080u32), (10, 3840, 1604), (10, 1280, 720)] {
+                                cells += 1;
+                                let mut caps = hwmedia::Capabilities::empty("linux");
+                                let absent = match implementation {
+                                    None => vec![node_absent.clone()],
+                                    Some(imp) => {
+                                        let mut e = entry(hwmedia::Codec::Hevc, imp, &depths);
+                                        e.provider = "v4l2-stateless".into();
+                                        (e.max_width, e.max_height) = max;
+                                        e.native = native.clone();
+                                        caps.entries.push(e);
+                                        vec![]
+                                    }
+                                };
+                                let inputs = inputs_for(
+                                    &caps,
+                                    &absent,
+                                    ("hevc", source.0, source.1, source.2),
+                                    dmabuf_import,
+                                );
+                                let planned = plan(&inputs, &[]);
+                                let video = planned.video.clone().unwrap().unwrap();
+                                let named = |stage: &str, what: &str| {
+                                    planned.rejected.iter().any(|r| {
+                                        r.stage == stage
+                                            && (r.option.contains(what) || r.reason.contains(what))
+                                    })
+                                };
+                                let fits = depths.contains(&source.0)
+                                    && source.1 <= max.0
+                                    && source.2 <= max.1;
+                                let label = format!(
+                                    "{implementation:?} {depths:?} {native:?} {max:?} import={dmabuf_import} {source:?}"
+                                );
+                                match implementation {
+                                    None => {
+                                        assert!(!video.decoder.hardware, "{label}");
+                                        assert!(named("decoder", "no V4L2 decoder node"), "{label}");
+                                    }
+                                    Some(hwmedia::Implementation::Unverified) => {
+                                        assert!(!video.decoder.hardware, "{label}");
+                                        assert!(named("decoder", "Unverified"), "{label}");
+                                    }
+                                    Some(_) if !fits => {
+                                        assert!(!video.decoder.hardware, "{label}");
+                                        assert!(named("decoder", "v4l2-stateless hevc"), "{label}");
+                                    }
+                                    Some(_) => {
+                                        assert!(video.decoder.hardware, "{label}");
+                                        assert_eq!(video.decoder.name, "v4l2-stateless hevc");
+                                        let dmabuf = !native.is_empty() && dmabuf_import;
+                                        assert_eq!(
+                                            video.frames,
+                                            if dmabuf { FrameRoute::DmaBuf } else { FrameRoute::CpuCopy },
+                                            "{label}"
+                                        );
+                                        assert_eq!(
+                                            named("frames", "dmabuf import refused: scripted refusal"),
+                                            !native.is_empty() && !dmabuf_import,
+                                            "{label}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 3 * 2 * 2 * 2 * 2 * 3);
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    #[test]
+    fn the_build_lists_its_software_decoders_with_their_bit_depths() {
+        let found = software_decoders();
+        assert!(found.iter().all(|d| !d.hardware));
+        assert!(found.iter().any(|d| d.codec == "h264" && d.accepts_depth(8)));
+    }
+
+    #[test]
+    fn a_device_opened_by_lumina_reports_its_own_features_in_the_gpu_caps() {
+        let instance = wgpu::Instance::default();
+        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, &GpuSelection::default()) else {
+            return;
+        };
+        let caps = gpu_caps(&adapter, &device);
+        assert_eq!(
+            caps.texture_format_16bit_norm,
+            device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+        );
+        assert_eq!(
+            caps.max_texture_dimension,
+            device.limits().max_texture_dimension_2d
+        );
+        assert_eq!(wanted_features(&adapter) & !adapter.features(), wgpu::Features::empty());
+    }
+
+    #[test]
+    fn a_masked_device_reports_no_16_bit_textures_and_the_plan_takes_half_float_planes() {
+        let instance = wgpu::Instance::default();
+        let Ok((adapter, device, _queue)) = open_gpu(
+            &instance,
+            None,
+            &GpuSelection {
+                pci_bus: None,
+                masked: wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            },
+        ) else {
+            return;
+        };
+        let caps = gpu_caps(&adapter, &device);
+        assert!(!caps.texture_format_16bit_norm);
+        let (path, planes) = crate::playback_plan::ten_bit_layout(caps.texture_format_16bit_norm);
+        assert_eq!(path, crate::playback_plan::ColourPath::TenBitInHalfFloat);
+        assert_eq!(
+            planes,
+            [
+                crate::playback_plan::PlaneFormat::R16Float,
+                crate::playback_plan::PlaneFormat::Rg16Float
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sink_with_no_buffer_history_is_planned_at_its_smallest_reported_size_and_says_so() {
+        let d = crate::audio_buffer::decide("x", Some((128, 256)), &Default::default());
+        assert_eq!(d.choice, crate::audio_buffer::BufferChoice::Fixed(128));
+        assert!(d.reason.contains("smallest size it reports"));
+    }
+
+    #[test]
+    fn bit_depth_is_read_from_the_pixel_format_name() {
+        assert_eq!(depth_of_format_name("yuv420p"), 8);
+        assert_eq!(depth_of_format_name("nv12"), 8);
+        assert_eq!(depth_of_format_name("yuv420p10le"), 10);
+        assert_eq!(depth_of_format_name("p010le"), 10);
+        assert_eq!(depth_of_format_name("yuv420p12le"), 12);
+    }
+}

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crate::video::{CpuFrame, DecodedFrame, PixelFormat};
+use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 const COPY_ALIGN: u32 = 256;
 
@@ -25,6 +25,8 @@ impl std::error::Error for GpuVideoError {}
 pub struct ColorParams {
     pub full_range: bool,
     pub bt601: bool,
+    pub bt2020: bool,
+    pub tone: Option<crate::tonemap::ToneParams>,
     pub crop: [f32; 4],
 }
 
@@ -41,24 +43,86 @@ impl Default for ColorParams {
         Self {
             full_range: false,
             bt601: false,
+            bt2020: false,
+            tone: None,
             crop: [1.0, 1.0, 0.0, 0.0],
         }
     }
 }
 
 impl ColorParams {
-    fn bytes(self) -> [u8; 32] {
+    pub fn from_colour(
+        colour: &crate::colour::ColourInfo,
+        caps: &crate::colour::DisplayCaps,
+    ) -> Result<Self, crate::colour::PlanStatus> {
+        use crate::colour::{Matrix, PlanStatus};
+        let plan = crate::colour::plan(colour, caps);
+        match plan.status {
+            PlanStatus::Render => {}
+            other => return Err(other),
+        }
+        let resolved = colour.resolved();
+        let matrix = match colour.dolby_vision.map(|d| d.base()) {
+            Some(crate::colour::DolbyVisionBase::Hdr10)
+            | Some(crate::colour::DolbyVisionBase::Hlg) => Matrix::Bt2020NonConstant,
+            _ => resolved.matrix,
+        };
+        let source_min = colour.mastering.map(|m| m.min_nits).unwrap_or(0.0);
+        Ok(Self {
+            full_range: resolved.range == crate::colour::Range::Full,
+            bt601: matrix == Matrix::Bt601,
+            bt2020: matches!(matrix, Matrix::Bt2020NonConstant | Matrix::Bt2020Constant),
+            tone: Some(crate::tonemap::ToneParams::from_plan(
+                &plan,
+                source_min,
+                caps.min_nits,
+            )),
+            ..Self::default()
+        })
+    }
+
+    fn bytes(self) -> [u8; 96] {
+        let t = self
+            .tone
+            .unwrap_or_else(crate::tonemap::ToneParams::identity);
+        let source = match t.source {
+            crate::colour::Transfer::Pq => 1.0f32,
+            crate::colour::Transfer::Hlg => 2.0,
+            _ => 0.0,
+        };
+        let output = match t.output {
+            crate::colour::OutputEncoding::Srgb => 0.0f32,
+            crate::colour::OutputEncoding::Pq => 1.0,
+            crate::colour::OutputEncoding::Hlg => 2.0,
+            crate::colour::OutputEncoding::ScrgbLinear => 3.0,
+        };
         let words = [
             if self.full_range { 1.0f32 } else { 0.0 },
             if self.bt601 { 1.0f32 } else { 0.0 },
-            0.0,
+            if self.bt2020 { 1.0f32 } else { 0.0 },
             0.0,
             self.crop[0],
             self.crop[1],
             self.crop[2],
             self.crop[3],
+            source,
+            output,
+            if t.tone_map { 1.0 } else { 0.0 },
+            if t.gamut { 1.0 } else { 0.0 },
+            t.source_peak,
+            t.source_min,
+            t.target_peak,
+            t.target_min,
+            t.sdr_white,
+            t.hlg_gamma,
+            0.0,
+            0.0,
+            crate::tonemap::pq_inverse_eotf(t.source_peak),
+            crate::tonemap::pq_inverse_eotf(t.source_min),
+            crate::tonemap::pq_inverse_eotf(t.target_peak),
+            crate::tonemap::pq_inverse_eotf(t.target_min),
         ];
-        let mut out = [0u8; 32];
+        let mut out = [0u8; 96];
         for (i, w) in words.iter().enumerate() {
             out[i * 4..i * 4 + 4].copy_from_slice(&w.to_ne_bytes());
         }
@@ -73,9 +137,14 @@ pub struct VideoTexture {
     height: u32,
     format: PixelFormat,
     zero_copy: bool,
+    keepalive: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl VideoTexture {
+    pub fn holds_surface_owner(&self) -> bool {
+        self.keepalive.is_some()
+    }
+
     pub fn dimensions(&self) -> (u32, u32) {
         (self.width, self.height)
     }
@@ -95,13 +164,18 @@ impl VideoTexture {
 
 pub struct VideoRenderer {
     device: wgpu::Device,
+    sixteen_bit_planes: bool,
     pipeline_yuv420p: wgpu::RenderPipeline,
     pipeline_nv12: wgpu::RenderPipeline,
+    pipeline_yuv420p10: wgpu::RenderPipeline,
+    pipeline_p010: wgpu::RenderPipeline,
     pipeline_rgb: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     params: wgpu::Buffer,
     dummy: wgpu::Texture,
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    sand: std::sync::OnceLock<Result<hwmedia::wgpu_import::sand::SandDetile, String>>,
 }
 
 fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
@@ -109,19 +183,93 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
     let ch = h.div_ceil(2);
     match format {
         PixelFormat::Yuv420p => [(w, h), (cw, ch), (cw, ch)],
-        PixelFormat::Nv12 => [(w, h), (cw, ch), (1, 1)],
+        PixelFormat::Yuv420p10 => [(w, h), (cw, ch), (cw, ch)],
+        PixelFormat::Nv12 | PixelFormat::P010 => [(w, h), (cw, ch), (1, 1)],
         _ => [(w, h), (1, 1), (1, 1)],
     }
 }
 
-fn plane_formats(format: PixelFormat) -> [wgpu::TextureFormat; 3] {
+pub fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
+    use crate::playback_plan::{ten_bit_layout, PlaneFormat as P};
     use wgpu::TextureFormat as F;
+    let wgpu_of = |p: P| match p {
+        P::R8 => F::R8Unorm,
+        P::Rg8 => F::Rg8Unorm,
+        P::R16Unorm => F::R16Unorm,
+        P::Rg16Unorm => F::Rg16Unorm,
+        P::R16Float => F::R16Float,
+        P::Rg16Float => F::Rg16Float,
+    };
+    let [luma, chroma] = ten_bit_layout(!float_planes).1.map(wgpu_of);
     match format {
         PixelFormat::Yuv420p => [F::R8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Nv12 => [F::R8Unorm, F::Rg8Unorm, F::R8Unorm],
+        PixelFormat::Yuv420p10 => [luma, luma, luma],
+        PixelFormat::P010 => [luma, chroma, luma],
         PixelFormat::Bgra => [F::Bgra8Unorm, F::R8Unorm, F::R8Unorm],
         PixelFormat::Rgba | PixelFormat::Rgb24 => [F::Rgba8Unorm, F::R8Unorm, F::R8Unorm],
     }
+}
+
+fn half_bits_of_ten_bit_code(code: u16) -> u16 {
+    let value = ((code as u32) << 6) as f32 / 65535.0;
+    if value == 0.0 {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    let rounded = mantissa + 0xfff + ((mantissa >> 13) & 1);
+    let (exponent, mantissa) = if rounded & 0x80_0000 != 0 {
+        (exponent + 1, 0)
+    } else {
+        (exponent, rounded >> 13)
+    };
+    ((exponent as u16) << 10) | mantissa as u16
+}
+
+fn ten_bit_as_half_float(frame: &CpuFrame) -> Option<CpuFrame> {
+    let shift = match frame.format {
+        PixelFormat::Yuv420p10 => 0,
+        PixelFormat::P010 => 6,
+        _ => return None,
+    };
+    let table: Vec<u16> = (0..1024u16).map(half_bits_of_ten_bit_code).collect();
+    let sizes = plane_sizes(frame.format, frame.width, frame.height);
+    let samples_per_texel = |i: usize| {
+        if frame.format == PixelFormat::P010 && i == 1 {
+            2
+        } else {
+            1
+        }
+    };
+    let planes = frame
+        .planes
+        .iter()
+        .enumerate()
+        .map(|(i, plane)| {
+            let row_samples = sizes[i].0 as usize * samples_per_texel(i);
+            let rows = sizes[i].1 as usize;
+            let mut data = vec![0u8; row_samples * rows * 2];
+            for r in 0..rows {
+                let Some(row) = plane.data.get(r * plane.stride..) else {
+                    break;
+                };
+                let out = &mut data[r * row_samples * 2..(r + 1) * row_samples * 2];
+                let (src, _) = row.as_chunks::<2>();
+                let (dst, _) = out.as_chunks_mut::<2>();
+                for (pair, dst) in src.iter().zip(dst.iter_mut()) {
+                    let code = (u16::from_le_bytes(*pair) >> shift) & 1023;
+                    *dst = table[code as usize].to_le_bytes();
+                }
+            }
+            Plane {
+                data,
+                stride: row_samples * 2,
+            }
+        })
+        .collect();
+    Some(CpuFrame::new(frame.format, frame.width, frame.height, planes))
 }
 
 fn pad_rows(data: &[u8], stride: usize, row_bytes: usize, rows: u32) -> (u32, Cow<'_, [u8]>) {
@@ -194,7 +342,7 @@ impl VideoRenderer {
         });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lumina_video_params"),
-            size: 32,
+            size: 96,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -217,7 +365,7 @@ impl VideoRenderer {
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(32),
+                        min_binding_size: std::num::NonZeroU64::new(96),
                     },
                     count: None,
                 },
@@ -278,16 +426,32 @@ impl VideoRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let sixteen_bit_planes = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
         Ok(Self {
             device: device.clone(),
             pipeline_yuv420p: make("fs_yuv420p"),
             pipeline_nv12: make("fs_nv12"),
+            pipeline_yuv420p10: make(if sixteen_bit_planes {
+                "fs_yuv420p10"
+            } else {
+                "fs_yuv420p10_half"
+            }),
+            pipeline_p010: make("fs_p010"),
             pipeline_rgb: make("fs_rgb"),
             layout,
             sampler,
             params,
             dummy,
+            sixteen_bit_planes,
+            #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+            sand: std::sync::OnceLock::new(),
         })
+    }
+
+    pub fn ten_bit_in_half_float_planes(&self) -> bool {
+        !self.sixteen_bit_planes
     }
 
     pub fn set_color_params(&self, queue: &wgpu::Queue, params: ColorParams) {
@@ -351,6 +515,7 @@ impl VideoRenderer {
             height,
             format,
             zero_copy,
+            keepalive: None,
         }
     }
 
@@ -362,7 +527,7 @@ impl VideoRenderer {
         format: PixelFormat,
     ) -> VideoTexture {
         let sizes = plane_sizes(format, width, height);
-        let formats = plane_formats(format);
+        let formats = plane_formats(format, !self.sixteen_bit_planes);
         let planes: [wgpu::Texture; 3] = std::array::from_fn(|i| {
             if i >= format.num_planes().max(1) {
                 return self.dummy.clone();
@@ -394,6 +559,10 @@ impl VideoRenderer {
         frame: &CpuFrame,
         reuse: Option<VideoTexture>,
     ) -> VideoTexture {
+        let converted = (!self.sixteen_bit_planes)
+            .then(|| ten_bit_as_half_float(frame))
+            .flatten();
+        let frame = converted.as_ref().unwrap_or(frame);
         let reusable = reuse.filter(|t| {
             !t.zero_copy
                 && t.width == frame.width
@@ -405,6 +574,8 @@ impl VideoRenderer {
         let sizes = plane_sizes(frame.format, frame.width, frame.height);
         let bytes_per_texel = |i: usize| match (frame.format, i) {
             (PixelFormat::Nv12, 1) => 2usize,
+            (PixelFormat::P010, 1) => 4,
+            (PixelFormat::P010 | PixelFormat::Yuv420p10, _) => 2,
             (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb24, 0) => 4,
             _ => 1,
         };
@@ -412,11 +583,10 @@ impl VideoRenderer {
             .then(|| frame.plane(0))
             .flatten()
             .map(|p| rgb24_to_rgba(&p.data, p.stride, frame.width, frame.height));
-        for i in 0..frame.format.num_planes() {
+        for (i, &(w, h)) in sizes.iter().enumerate().take(frame.format.num_planes()) {
             let Some(plane) = frame.plane(i) else {
                 continue;
             };
-            let (w, h) = sizes[i];
             let (stride, data): (usize, &[u8]) = match &rgb24_converted {
                 Some(rgba) => (w as usize * 4, rgba),
                 None => (plane.stride, &plane.data),
@@ -456,7 +626,7 @@ impl VideoRenderer {
         match frame {
             DecodedFrame::Cpu(cpu) => Ok(self.upload_cpu(device, queue, cpu, reuse)),
             #[cfg(target_os = "linux")]
-            DecodedFrame::Linux(surface) => match self.import_dmabuf(device, surface) {
+            DecodedFrame::Linux(surface) => match self.import_linux(device, queue, surface) {
                 Ok(t) => Ok(t),
                 Err(e) => match &surface.cpu_fallback {
                     Some(cpu) => {
@@ -542,12 +712,100 @@ impl VideoRenderer {
                 )))
             }
         };
-        Ok(self.with_planes(
+        let mut texture = self.with_planes(
             device,
             planes,
             surface.width,
             surface.height,
             surface.format,
+            true,
+        );
+        texture.keepalive = Some(surface.owner());
+        Ok(texture)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn import_linux(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &crate::video::LinuxGpuSurface,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        #[cfg(feature = "hwmedia")]
+        if let Some(layout) = surface.sand_layout() {
+            return self.import_sand(device, queue, surface, layout);
+        }
+        let _ = queue;
+        self.import_dmabuf(device, surface)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    fn import_sand(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &crate::video::LinuxGpuSurface,
+        layout: hwmedia::sand::SandLayout,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        use hwmedia::wgpu_import::sand::{SandDetile, WideSamples};
+        let pass = self
+            .sand
+            .get_or_init(|| SandDetile::new(device).map_err(|e| e.to_string()))
+            .as_ref()
+            .map_err(|e| GpuVideoError::Import(e.clone()))?;
+        let wide = if self.sixteen_bit_planes {
+            WideSamples::Unorm16
+        } else {
+            WideSamples::Float16
+        };
+        let dma_planes = surface
+            .planes
+            .iter()
+            .map(|p| {
+                Ok(hwmedia::DmaBufPlane {
+                    fd: p.fd,
+                    offset: u32::try_from(p.offset).map_err(|_| {
+                        GpuVideoError::Import(format!("plane offset {} does not fit 32 bits", p.offset))
+                    })?,
+                    stride: p.stride,
+                })
+            })
+            .collect::<Result<Vec<_>, GpuVideoError>>()?;
+        let frame = hwmedia::VideoFrame {
+            width: surface.width,
+            height: surface.height,
+            pts_us: 0,
+            duration_us: None,
+            color: Default::default(),
+            hdr: None,
+            data: hwmedia::FrameData::Native(hwmedia::NativeFrame {
+                kind: hwmedia::NativeKind::DmaBuf,
+                handle: 0,
+                drm_fourcc: hwmedia::sand::drm_fourcc(layout.bit_depth),
+                drm_modifier: surface.modifier,
+                dma_planes,
+                device: None,
+                owner: Some(surface.owner()),
+            }),
+        };
+        let imported = pass
+            .import(device, queue, &frame, wide)
+            .map_err(|e| GpuVideoError::Import(e.message))?;
+        let mut planes = imported.planes.into_iter().map(|p| p.texture);
+        let (Some(luma), Some(chroma)) = (planes.next(), planes.next()) else {
+            return Err(GpuVideoError::Import("the de-tile pass gave fewer than two planes".into()));
+        };
+        let format = if layout.wide() {
+            PixelFormat::P010
+        } else {
+            PixelFormat::Nv12
+        };
+        Ok(self.with_planes(
+            device,
+            [luma, chroma, self.dummy.clone()],
+            surface.width,
+            surface.height,
+            format,
             true,
         ))
     }
@@ -632,15 +890,20 @@ impl VideoRenderer {
             PixelFormat::Rgb24 => {
                 return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
             }
+            PixelFormat::P010 | PixelFormat::Yuv420p10 => {
+                return Err(GpuVideoError::Unsupported("10 bit dmabuf import".into()));
+            }
         };
-        Ok(self.with_planes(
+        let mut texture = self.with_planes(
             device,
             planes,
             surface.width,
             surface.height,
             surface.format,
             true,
-        ))
+        );
+        texture.keepalive = Some(surface.owner());
+        Ok(texture)
     }
 
     pub fn draw_placed(
@@ -692,6 +955,8 @@ impl VideoRenderer {
         let pipeline = match texture.format {
             PixelFormat::Yuv420p => &self.pipeline_yuv420p,
             PixelFormat::Nv12 => &self.pipeline_nv12,
+            PixelFormat::Yuv420p10 => &self.pipeline_yuv420p10,
+            PixelFormat::P010 => &self.pipeline_p010,
             PixelFormat::Rgb24 | PixelFormat::Rgba | PixelFormat::Bgra => &self.pipeline_rgb,
         };
         pass.set_pipeline(pipeline);

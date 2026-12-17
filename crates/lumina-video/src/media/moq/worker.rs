@@ -253,7 +253,7 @@ struct CatalogResult {
 /// before they reach the channel, so the decoder gate starves and cannot clear.
 #[allow(clippy::too_many_arguments)]
 async fn resubscribe_video_track(
-    _shared: &Arc<MoqSharedState>,
+    shared: &Arc<MoqSharedState>,
     moq_broadcast: &moq_lite::BroadcastConsumer,
     video_track: &moq_lite::Track,
     max_latency: Duration,
@@ -317,6 +317,9 @@ async fn resubscribe_video_track(
         moq_broadcast.subscribe_track(video_track),
         max_latency,
     );
+    shared
+        .video_subscription_epoch
+        .fetch_add(1, Ordering::AcqRel);
 
     // Audio runs in its own dedicated task and is not re-subscribed here.
 
@@ -402,14 +405,8 @@ pub(crate) async fn run_moq_worker(
     );
 
     // -- Phase 5: Audio setup --
-    let (audio_consumer_opt, audio_sender_opt, mut moq_audio_thread_opt) = setup_audio(
-        &cat.catalog,
-        &moq_broadcast,
-        cat.max_latency,
-        &config,
-        &shared,
-        label,
-    );
+    let (audio_consumer_opt, audio_sender_opt, mut moq_audio_thread_opt) =
+        setup_audio(&cat.catalog, &moq_broadcast, &config, &shared, label);
 
     // -- Phase 5.5: Spawn dedicated audio forwarding task --
     //
@@ -587,14 +584,8 @@ pub(crate) async fn run_moq_worker(
                     label,
                     at.name,
                 );
-                let (new_consumer, new_sender, new_thread) = setup_audio(
-                    &cat.catalog,
-                    &moq_broadcast,
-                    cat.max_latency,
-                    &config,
-                    &shared,
-                    label,
-                );
+                let (new_consumer, new_sender, new_thread) =
+                    setup_audio(&cat.catalog, &moq_broadcast, &config, &shared, label);
                 moq_audio_thread_opt = new_thread;
                 audio_task =
                     spawn_audio_forward_task(new_consumer, new_sender, &shared.audio, label);
@@ -1463,11 +1454,12 @@ async fn fetch_and_validate_catalog(
     })
 }
 
+const AUDIO_CONSUMER_LATENCY: Duration = Duration::ZERO;
+
 /// Set up audio track subscription and spawn decode/playback thread.
 fn setup_audio(
     catalog: &hang::catalog::Catalog,
     moq_broadcast: &moq_lite::BroadcastConsumer,
-    max_latency: Duration,
     config: &MoqDecoderConfig,
     shared: &Arc<MoqSharedState>,
     label: &str,
@@ -1501,7 +1493,7 @@ fn setup_audio(
     };
     let audio_consumer = hang::container::OrderedConsumer::new(
         moq_broadcast.subscribe_track(&audio_track),
-        max_latency,
+        AUDIO_CONSUMER_LATENCY,
     );
 
     let (tx, rx) = crossbeam_channel::bounded(config.audio_buffer_capacity);
@@ -1624,9 +1616,10 @@ fn spawn_audio_forward_task(
                     if last_periodic_log.elapsed() >= Duration::from_secs(5) {
                         last_periodic_log = std::time::Instant::now();
                         tracing::info!(
-                            "MoQ {}: audio forward alive: {} frames forwarded, last_pts={}us",
+                            "MoQ {}: audio forward alive: {} frames forwarded, {} dropped, last_pts={}us",
                             label_owned,
                             frames_forwarded,
+                            audio_sender.dropped(),
                             pts_us,
                         );
                     }
@@ -1829,5 +1822,43 @@ mod tests {
         let url = MoqUrl::parse("moqs://cdn.moq.dev/bbb?jwt=abc123").unwrap();
         let (connect, _path) = build_connect_url(&url);
         assert!(connect.contains("?jwt=abc123"));
+    }
+
+    fn media_frame(ms: u64, keyframe: bool) -> hang::container::Frame {
+        hang::container::Frame {
+            timestamp: hang::container::Timestamp::from_millis(ms).unwrap(),
+            keyframe,
+            payload: hang::container::BufList::from_iter([bytes::Bytes::from_static(b"x")]),
+        }
+    }
+
+    fn publish_slow_then_fresh_group(
+        track: &mut moq_lite::TrackProducer,
+    ) -> moq_lite::GroupProducer {
+        let mut slow = track.create_group(moq_lite::Group { sequence: 0 }).unwrap();
+        media_frame(0, true).encode(&mut slow).unwrap();
+        let mut fresh = track.create_group(moq_lite::Group { sequence: 1 }).unwrap();
+        media_frame(100, true).encode(&mut fresh).unwrap();
+        media_frame(120, false).encode(&mut fresh).unwrap();
+        slow
+    }
+
+    async fn next_ms(consumer: &mut hang::container::OrderedConsumer) -> Option<u128> {
+        let read = tokio::time::timeout(Duration::from_millis(300), consumer.read()).await;
+        match read {
+            Ok(Ok(Some(frame))) => Some(frame.timestamp.as_millis()),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_latency_audio_consumer_drops_a_late_group_and_moves_on() {
+        let mut track = moq_lite::Track::new("audio").produce();
+        let mut consumer =
+            hang::container::OrderedConsumer::new(track.consume(), AUDIO_CONSUMER_LATENCY);
+        let _slow = publish_slow_then_fresh_group(&mut track);
+        assert_eq!(next_ms(&mut consumer).await, Some(0));
+        assert_eq!(next_ms(&mut consumer).await, Some(100));
+        assert_eq!(next_ms(&mut consumer).await, Some(120));
     }
 }

@@ -7,7 +7,14 @@ members = [
     "crates/lumina-video-demo",
     "crates/lumina-video-android",
     "crates/lumina-video-ios",
+    "crates/lumina-video-passthrough",
     "crates/lumina-video-web-demo",
+]
+default-members = [
+    "crates/lumina-video",
+    "crates/lumina-video-core",
+    "crates/lumina-video-demo",
+    "crates/lumina-video-passthrough",
 ]
 
 [workspace.dependencies]
@@ -21,7 +28,7 @@ egui-wgpu = "0.36.2"
 egui-winit = { version = "0.36.2" }
 
 # Video/audio dependencies
-cpal = "0.16"
+cpal = "0.18.2"
 ffmpeg-next = { version = "9.1", default-features = false, features = ["codec", "format", "software-resampling", "software-scaling"] }
 opus = "0.3"
 symphonia-codec-aac = "0.5"

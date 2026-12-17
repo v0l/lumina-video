@@ -9,6 +9,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  LUMINA_REQUIRE_FIXTURES: "1"
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
   FFMPEG_VERSION: "7.1.1"
 
@@ -44,7 +45,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
-            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev
+            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev libdav1d-dev libxml2-dev
       - name: Restore LGPL FFmpeg
         id: ffmpeg
         uses: actions/cache@v4
@@ -61,7 +62,10 @@ jobs:
             echo "LD_LIBRARY_PATH=$PWD/ffmpeg-lgpl/lib"
           } >> "$GITHUB_ENV"
       - run: bash scripts/check-ffmpeg-license.sh "$PWD/ffmpeg-lgpl"
-      - run: cargo clippy --package lumina-video-core --package lumina-video --package lumina-video-demo --all-targets -- -D warnings
+      - run: cargo clippy --package lumina-video-core --package lumina-video --package lumina-video-demo --package lumina-video-passthrough --all-targets --all-features -- -D warnings
+      - run: cargo clippy --package lumina-video-core --no-default-features -- -D warnings
+      - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features hwmedia,ffmpeg -- -D warnings
+      - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features ffmpeg -- -D warnings
 
   test-linux:
     name: Test (Linux)
@@ -75,7 +79,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
-            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev \
+            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev libdav1d-dev libxml2-dev \
             ffmpeg mesa-vulkan-drivers libvulkan1
       - name: Restore LGPL FFmpeg
         id: ffmpeg
@@ -103,10 +107,35 @@ jobs:
           cargo test --package lumina-video-core -- --test-threads=1
       - name: Run lumina-video tests
         run: cargo test --package lumina-video --package lumina-video-demo --verbose
+      - name: Run the passthrough sink tests on the ALSA null and file devices
+        run: cargo test --package lumina-video-passthrough --all-features
+
+  ffmpeg-macos:
+    name: LGPL FFmpeg (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore LGPL FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-lgpl
+          key: ffmpeg-lgpl-macos-${{ env.FFMPEG_VERSION }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: Install build tools
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        run: brew install nasm pkg-config dav1d libxml2
+      - name: Build LGPL FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        env:
+          FFMPEG_TARGET_OS: macos
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-lgpl"
 
   test-macos:
     name: Test (macOS)
     runs-on: macos-latest
+    needs: ffmpeg-macos
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -156,7 +185,7 @@ jobs:
         with:
           path: ffmpeg-lgpl
           key: ffmpeg-lgpl-windows-btbn-9.1
-      - name: Download the LGPL shared FFmpeg
+      - name: Download the prebuilt LGPL v3 FFmpeg, tests only, never packaged
         if: steps.ffmpeg.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -192,6 +221,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --package lumina-video-core --features windows-native-video --test hls_adaptive -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($suite in 'hls_download','hls_offset','hls_audio_requests','split_av_hls','stall','windows_media_info','no_gstreamer','fixtures_required','audio_passthrough') {
+            cargo test --package lumina-video-core --features windows-native-video --test $suite -- --test-threads=1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          cargo test --package lumina-video-passthrough --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   check-android:
     name: Check (Android)
@@ -215,6 +250,10 @@ jobs:
         env:
           CMAKE_POLICY_VERSION_MINIMUM: '3.5'
         run: cargo ndk -t arm64-v8a check --package lumina-video --package lumina-video-android
+      - name: Check Android build with the moq feature
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+        run: cargo ndk -t arm64-v8a check --package lumina-video --features moq
 
   moq-linux:
     name: MoQ and core (Linux)
@@ -230,7 +269,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libspeechd-dev libxkbcommon-dev libssl-dev libunwind-dev \
-            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev ffmpeg
+            libasound2-dev libclang-dev nasm pkg-config libgnutls28-dev libdav1d-dev libxml2-dev ffmpeg
       - name: Restore LGPL FFmpeg
         id: ffmpeg
         uses: actions/cache@v4
@@ -263,27 +302,42 @@ jobs:
   check-macos-extra:
     name: Check (iOS and MoQ, macOS)
     runs-on: macos-latest
+    needs: ffmpeg-macos
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios-sim
-      - name: Install FFmpeg and pkg-config
-        run: brew install ffmpeg pkg-config
+      - name: Install build tools
+        run: brew install nasm pkg-config dav1d libxml2
       - uses: Swatinem/rust-cache@v2
         with:
           key: macos-extra
-      - name: Set FFmpeg library paths
+      - name: Restore LGPL FFmpeg
+        id: ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: ffmpeg-lgpl
+          key: ffmpeg-lgpl-macos-${{ env.FFMPEG_VERSION }}-${{ hashFiles('scripts/build-ffmpeg.sh') }}
+      - name: Build LGPL FFmpeg
+        if: steps.ffmpeg.outputs.cache-hit != 'true'
+        env:
+          FFMPEG_TARGET_OS: macos
+        run: bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-lgpl"
+      - name: Point the build at it
         run: |
-          FFMPEG_PREFIX=$(brew --prefix ffmpeg)
-          echo "PKG_CONFIG_PATH=${FFMPEG_PREFIX}/lib/pkgconfig:$PKG_CONFIG_PATH" >> $GITHUB_ENV
-          echo "LIBRARY_PATH=${FFMPEG_PREFIX}/lib:$LIBRARY_PATH" >> $GITHUB_ENV
+          {
+            echo "PKG_CONFIG_PATH=$PWD/ffmpeg-lgpl/lib/pkgconfig"
+            echo "LIBRARY_PATH=$PWD/ffmpeg-lgpl/lib"
+            echo "DYLD_LIBRARY_PATH=$PWD/ffmpeg-lgpl/lib"
+          } >> "$GITHUB_ENV"
       - run: cargo check -p lumina-video-ios --target aarch64-apple-ios-sim
       - run: cargo check -p lumina-video --features moq
 
   ci-success:
     name: CI Success
-    needs: [fmt, licence-guard, clippy, test-linux, test-macos, test-windows, check-android, moq-linux, check-web, check-macos-extra]
+    needs: [fmt, licence-guard, clippy, test-linux, ffmpeg-macos, test-macos, test-windows, check-android, moq-linux, check-web, check-macos-extra]
     runs-on: ubuntu-latest
     if: always()
     steps:
