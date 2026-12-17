@@ -368,6 +368,10 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
             options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
             options.set("timeout", NETWORK_READ_TIMEOUT_US);
         }
+        if location.starts_with("data:") {
+            options.set("allowed_extensions", "ALL");
+            options.set("protocol_whitelist", "data,file,http,https,tcp,tls,crypto");
+        }
         if is_live_tuner_location(location) {
             options.set("analyzeduration", &live_analyze_us().to_string());
             options.set("probesize", &live_probe_bytes().to_string());

@@ -36,6 +36,7 @@ pub struct ProbeOptions {
     pub refresh_for: Option<RefreshPolicy>,
     pub sink_max_channels: Option<u32>,
     pub start_secs: f64,
+    pub variant_height: Option<u32>,
 }
 
 pub struct Report {
@@ -238,6 +239,16 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(feature = "device-audio")]
+fn audio_host_name() -> String {
+    crate::audio_output::system_host().id().name().to_string()
+}
+
+#[cfg(not(feature = "device-audio"))]
+fn audio_host_name() -> String {
+    "none".to_string()
+}
+
 #[cfg(not(feature = "device-audio"))]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
     unread.push("audio sinks: built without device audio".into());
@@ -340,7 +351,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
                 "software": software_json(),
             },
             "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
-            "audio": { "sinks": sinks, "eld": elds },
+            "audio": { "host": audio_host_name(), "sinks": sinks, "eld": elds },
             "unread": unread,
         }),
     }
@@ -420,12 +431,13 @@ fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
 pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, String> {
     let mut notes = Vec::new();
     let providers = default_providers().ok_or("this build has no media backend")?;
+    let opened = crate::hls_open::resolve(&url_of(source), options.variant_height);
     let demuxer = providers
         .demuxer
-        .open(&url_of(source))
+        .open(opened.as_ref().map_or(&url_of(source), |r| &r.url))
         .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
     let info = demuxer.info().clone();
-    let video_stream = info.best(StreamKind::Video);
+    let video_stream = crate::media_decoder::opening_video_stream(&info);
     let colour = video_stream.and_then(crate::ffmpeg_media::stream_colour);
     let video = video_stream.map(|s| VideoSource {
         codec: s.codec.clone(),
@@ -581,13 +593,15 @@ pub struct FirstSound {
     pub bytes_read_before_first_sound: Option<u64>,
 }
 
-pub fn first_sound(source: &str) -> Result<Option<FirstSound>, String> {
+pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<FirstSound>, String> {
     let Some(providers) = crate::media_backend::default_providers() else {
         return Ok(None);
     };
     let started = Instant::now();
+    let url = crate::hls_open::resolve(&url_of(source), variant_height)
+        .map_or_else(|| url_of(source), |r| r.url);
     let mut audio = match crate::media_decoder::MediaAudioDecoder::open(
-        &url_of(source),
+        &url,
         Arc::new(providers),
         crate::media_backend::AudioOutput {
             sample_rate: 48_000,
@@ -613,7 +627,7 @@ const TAP_WINDOW_FRAMES: usize = 2048;
 const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
 
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
-    let first = first_sound(source).unwrap_or(None);
+    let first = first_sound(source, options.probe.variant_height).unwrap_or(None);
     use crate::gpu_video::{ColorParams, VideoRenderer};
     use crate::present_meter::VideoPresentMeter;
     let probed = probe_source(source, &options.probe)?;
@@ -645,6 +659,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    player.set_variant_height(options.probe.variant_height);
     player.init_decoder();
     let init_deadline = Instant::now() + Duration::from_secs(60);
     while !player.check_init_complete() {
@@ -657,6 +672,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         return Err(format!("open: {e:?}"));
     }
     let path = player.decode_path();
+    let hls = player.hls_open();
     let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
     let renderer =
         VideoRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).map_err(|e| e.to_string())?;
@@ -823,6 +839,17 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
             "opened_ms": opened_ms,
+            "open_phases_ms": {
+                "open_master": hls.as_ref().map(|h| h.master_fetch_ms),
+                "open_decoder_after_master": hls.as_ref().map(|h| opened_ms - h.master_fetch_ms),
+                "opened": opened_ms,
+                "first_frame": first_frame_ms,
+                "first_frame_after_open": first_frame_ms.map(|f| f - opened_ms),
+                "first_sound": first.as_ref().map(|f| f.time_to_first_sound_ms),
+            },
+            "hls_variants_in_master": hls.as_ref().map(|h| h.variants_in_master),
+            "hls_variants_opened": hls.as_ref().map(|h| h.variants_kept),
+            "variant_height_requested": options.probe.variant_height,
             "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
             "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
             "hardware_disabled": hardware_disabled,

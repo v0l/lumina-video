@@ -61,6 +61,8 @@ pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_clock;
 pub mod media_decoder;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hls_open;
 pub mod media_info;
 #[cfg(any(
     target_os = "macos",
