@@ -112,6 +112,7 @@ fn check_on_a_null_sink_reports_the_tap_sample_rate_and_channels() {
             seconds: 4.0,
             null_audio: true,
             software: true,
+            prepared: false,
         },
     )
     .expect("check");
