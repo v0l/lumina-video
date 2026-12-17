@@ -427,7 +427,7 @@ impl AudioHandle {
 
     pub fn report_stream_end(&self, end: AudioStreamEnd) {
         self.update_status(|s| {
-            if s.stream_end.is_none() {
+            if !matches!(s.stream_end, Some(AudioStreamEnd::Errored(_))) {
                 if let AudioStreamEnd::Errored(cause) = &end {
                     s.error.get_or_insert_with(|| cause.clone());
                 }

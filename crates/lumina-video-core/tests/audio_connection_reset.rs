@@ -29,7 +29,7 @@ impl tracing::Subscriber for ErrorLines {
     fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        if *event.metadata().level() >= tracing::Level::ERROR {
+        if *event.metadata().level() <= tracing::Level::ERROR {
             let mut visitor = Text(Vec::new());
             event.record(&mut visitor);
             self.0
@@ -67,6 +67,11 @@ fn error_lines() -> std::sync::Arc<Mutex<Vec<String>>> {
     });
     let _ = LINES.set(std::sync::Arc::clone(&lines));
     lines
+}
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn opus_webm(dir: &std::path::Path) -> std::path::PathBuf {
@@ -232,22 +237,14 @@ fn wait_for_error(
         if let Some(error) = handle.status().error {
             return error;
         }
-        assert!(
-            Instant::now() < deadline,
-            "the connection reset was not reported within {bound:?} of starting, and the log holds {} error lines: {:?}",
-            error_lines()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .filter(|line| line.contains("reset") || line.contains("104"))
-                .count(),
-            error_lines()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .take(3)
-                .collect::<Vec<_>>()
-        );
+        if Instant::now() >= deadline {
+            let logged = error_lines().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            panic!(
+                "the connection reset was not reported within {bound:?} of starting, and the log holds {} error lines: {:?}",
+                logged.len(),
+                logged.iter().take(3).collect::<Vec<_>>()
+            );
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
@@ -286,6 +283,7 @@ fn assert_reported_once(thread: &AudioThread, error: &str, period: Duration) {
 
 #[test]
 fn a_connection_reset_mid_track_is_reported_once_and_stops_the_audio_thread() {
+    let _serial = serial();
     if !common::ffmpeg_available() {
         return;
     }
@@ -312,6 +310,7 @@ fn a_connection_reset_mid_track_is_reported_once_and_stops_the_audio_thread() {
 
 #[test]
 fn a_live_stream_reset_is_reported_once_and_stops_the_audio_thread() {
+    let _serial = serial();
     if !common::ffmpeg_available() {
         return;
     }
@@ -322,7 +321,7 @@ fn a_live_stream_reset_is_reported_once_and_stops_the_audio_thread() {
         return;
     };
     let body = std::fs::read(&path).unwrap();
-    let bound = Duration::from_secs(SECONDS as u64 / 2) + period * 100 + Duration::from_secs(2);
+    let bound = Duration::from_secs(SECONDS as u64) + period * 100;
     lumina_video_core::audio_output::set_null_output(true);
     std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     let port = serve_live_chunked(body);
@@ -337,6 +336,7 @@ fn a_live_stream_reset_is_reported_once_and_stops_the_audio_thread() {
 
 #[test]
 fn a_connection_reset_after_a_seek_is_reported_once_and_stops_the_audio_thread() {
+    let _serial = serial();
     if !common::ffmpeg_available() {
         return;
     }

@@ -1630,8 +1630,8 @@ fn audio_thread_main(
                     return;
                 }
                 if e.is_stream_read() {
-                    handle.report_stream_end(crate::audio::AudioStreamEnd::Errored(e.to_string()));
                     tracing::error!("Audio stream read failed, playback stopped: {}", e);
+                    handle.report_stream_end(crate::audio::AudioStreamEnd::Errored(e.to_string()));
                     return;
                 }
                 attempts += 1;
