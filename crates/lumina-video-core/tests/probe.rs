@@ -338,12 +338,22 @@ fn film_rate_clip(tag: &str, seconds: u32, first_pts: u32) -> Option<std::path::
         std::process::id()
     ));
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!("testsrc2=s=320x180:r=24000/1001:d={seconds}"))
-        .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency=440:sample_rate=48000:duration={seconds}"))
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24"])
-        .args(["-c:a", "ac3", "-ac", "2"]);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+    ])
+    .arg(format!("testsrc2=s=320x180:r=24000/1001:d={seconds}"))
+    .args(["-f", "lavfi", "-i"])
+    .arg(format!(
+        "sine=frequency=440:sample_rate=48000:duration={seconds}"
+    ))
+    .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24"])
+    .args(["-c:a", "ac3", "-ac", "2"]);
     if first_pts > 0 {
         cmd.args(["-output_ts_offset", &first_pts.to_string(), "-f", "mpegts"]);
     }
@@ -375,7 +385,9 @@ fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, f
     let video = &j["video"];
     let source_fps = video["source_fps"].as_f64().expect("source_fps");
     let period_ms = 1000.0 / source_fps;
-    let callback_ms = j["audio"]["largest_callback_ms"].as_f64().expect("callback");
+    let callback_ms = j["audio"]["largest_callback_ms"]
+        .as_f64()
+        .expect("callback");
     assert!(
         callback_ms >= f64::from(frames) * 1000.0 / 48_000.0,
         "{case}: the sink ran {callback_ms} ms callbacks"
@@ -399,7 +411,7 @@ fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, f
 }
 
 #[test]
-fn a_film_rate_stream_whose_first_pts_is_4569_s_is_shown_at_the_source_cadence_on_every_sink_callback_size() {
+fn a_stream_whose_first_pts_is_4569_s_is_shown_at_the_source_cadence_on_every_callback_size() {
     lavapipe();
     let Some(clip) = film_rate_clip("far", 8, 4569) else {
         common::fixture_failed("ffmpeg could not make the film rate clip");
@@ -412,7 +424,7 @@ fn a_film_rate_stream_whose_first_pts_is_4569_s_is_shown_at_the_source_cadence_o
 }
 
 #[test]
-fn a_film_rate_resume_far_into_a_file_is_shown_at_the_source_cadence_on_every_sink_callback_size() {
+fn a_resume_far_into_a_file_is_shown_at_the_source_cadence_on_every_callback_size() {
     lavapipe();
     let Some(clip) = film_rate_clip("resume", 40, 0) else {
         common::fixture_failed("ffmpeg could not make the film rate clip");

@@ -1632,8 +1632,7 @@ fn audio_thread_main(
             }
             _ => crate::packet_audio::NULL_OUTPUT_PERIOD,
         };
-        let output =
-            crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0, period);
+        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0, period);
         (Box::new(output), producer, 2)
     } else {
         match AudioPlayer::new_ring_buffer_with_channels(

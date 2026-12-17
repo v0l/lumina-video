@@ -507,7 +507,11 @@ mod tests {
                     let period = Duration::from_nanos(fps.1 * 1_000_000_000 / fps.0);
                     let tick = Duration::from_micros(1_000_000 / refresh_hz + 1);
                     let sample = Duration::from_micros(1_000_000 / RATE + 1);
-                    assert!(shown.len() as u64 >= 3 * fps.0 / fps.1, "{case}: {}", shown.len());
+                    assert!(
+                        shown.len() as u64 >= 3 * fps.0 / fps.1,
+                        "{case}: {}",
+                        shown.len()
+                    );
                     for pair in shown.windows(2) {
                         let pts_gap = pair[1].1 - pair[0].1;
                         assert!(

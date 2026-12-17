@@ -169,8 +169,7 @@ impl OutputPump {
         if let Some(tap) = &self.tap {
             let speed = self.handle.speed();
             let queued = self.handle.output_delay().as_secs_f64() * f64::from(speed);
-            let end =
-                self.handle.delivered_position().as_micros() as u64 + (queued * 1e6) as u64;
+            let end = self.handle.delivered_position().as_micros() as u64 + (queued * 1e6) as u64;
             tap.publish(
                 self.handle.sample_rate(),
                 self.handle.channels(),
@@ -329,7 +328,8 @@ mod tests {
     use crate::audio::DEVICE_CALLBACK_FRAMES;
 
     #[test]
-    fn the_clock_moves_with_the_wall_between_device_callbacks_and_never_passes_what_was_delivered() {
+    fn the_clock_moves_with_the_wall_between_device_callbacks_and_never_passes_what_was_delivered()
+    {
         let read_every_us = 1_000u64;
         let sample = Duration::from_micros(1_000_000 / RATE + 1);
         for frames in DEVICE_CALLBACK_FRAMES {
