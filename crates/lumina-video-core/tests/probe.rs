@@ -44,6 +44,37 @@ fn av_clip(tag: &str, seconds: u32) -> Option<std::path::PathBuf> {
 }
 
 #[test]
+fn prepared_check_times_prepare_and_start_apart_with_no_sound_before_start() {
+    lavapipe();
+    let Some(clip) = av_clip("prepared", 4) else {
+        return;
+    };
+    let report = check(
+        clip.to_str().unwrap(),
+        &CheckOptions {
+            probe: masked(),
+            seconds: 1.0,
+            null_audio: true,
+            software: true,
+            prepared: true,
+        },
+    )
+    .expect("check");
+    let j = &report.json;
+    let prepared = &j["prepared"];
+    assert!(prepared["prepare_ms"].as_f64().unwrap() > 0.0, "{j}");
+    assert!(prepared["start_call_ms"].as_f64().is_some(), "{j}");
+    assert!(
+        prepared["start_to_first_device_callback_ms"].as_f64().is_some(),
+        "{j}"
+    );
+    assert!(prepared["device_callbacks_while_prepared"].as_u64().unwrap() > 0, "{j}");
+    assert!(j["open_ms"].as_f64().is_some(), "{j}");
+    assert!(j["first_block_ms"].as_f64().is_some(), "{j}");
+    let _ = std::fs::remove_file(clip);
+}
+
+#[test]
 fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns() {
     lavapipe();
     let Some(clip) = av_clip("clean", 20) else {
@@ -56,6 +87,7 @@ fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns()
             seconds: 25.0,
             null_audio: true,
             software: true,
+            prepared: false,
         },
     )
     .expect("check");
@@ -154,6 +186,7 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
             seconds: 1.0,
             null_audio: true,
             software: true,
+            prepared: false,
         },
     )
     .expect("check");

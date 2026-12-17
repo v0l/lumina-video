@@ -582,6 +582,7 @@ pub struct CheckOptions {
     pub seconds: f64,
     pub null_audio: bool,
     pub software: bool,
+    pub prepared: bool,
 }
 
 fn display_kind_label(k: DisplayKind) -> String {
@@ -590,7 +591,94 @@ fn display_kind_label(k: DisplayKind) -> String {
 
 pub struct FirstSound {
     pub time_to_first_sound_ms: f64,
+    pub open_ms: f64,
+    pub first_block_ms: f64,
     pub bytes_read_before_first_sound: Option<u64>,
+}
+
+#[cfg(feature = "device-audio")]
+const PREPARED_SETTLE_CALLBACKS: u64 = 8;
+
+#[cfg(feature = "device-audio")]
+pub fn prepared_open(
+    source: &str,
+    null_audio: bool,
+    variant_height: Option<u32>,
+) -> Result<Value, String> {
+    use crate::frame_queue::{AudioThread, VideoTimeline};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    crate::audio_output::set_null_output(null_audio);
+    let began = Instant::now();
+    let thread = AudioThread::prepare(
+        &url_of(source),
+        VideoTimeline::default(),
+        None,
+        crate::audio_passthrough::AudioOutputCaps::default(),
+        crate::audio_buffer::AudioBufferPolicy::from_environment(),
+        variant_height,
+    )
+    .ok_or("prepare: the audio thread did not start")?;
+    let first_callback: Arc<Mutex<Option<Instant>>> = Arc::default();
+    let callbacks_before_start = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let started = Arc::new(AtomicBool::new(false));
+    {
+        let (first, before, started) = (
+            Arc::clone(&first_callback),
+            Arc::clone(&callbacks_before_start),
+            Arc::clone(&started),
+        );
+        thread
+            .handle()
+            .set_played_tap(Some(Arc::new(move |_buffer: &[f32], _| {
+                if !started.load(Ordering::Acquire) {
+                    before.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    first
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert_with(Instant::now);
+                }
+            })));
+    }
+    thread.wait_prepared(Duration::from_secs(60))?;
+    let prepare_ms = began.elapsed().as_secs_f64() * 1000.0;
+    let output = thread.handle().output_report().map(|o| o.device);
+    let settle_until = Instant::now() + Duration::from_secs(2);
+    while callbacks_before_start.load(Ordering::Relaxed) < PREPARED_SETTLE_CALLBACKS
+        && Instant::now() < settle_until
+    {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let start_at = Instant::now();
+    started.store(true, Ordering::Release);
+    thread.start();
+    let start_call_ms = start_at.elapsed().as_secs_f64() * 1000.0;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let heard = loop {
+        if let Some(at) = *first_callback.lock().unwrap_or_else(|p| p.into_inner()) {
+            break Some(at);
+        }
+        if Instant::now() > deadline {
+            break None;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    };
+    Ok(json!({
+        "prepare_ms": prepare_ms,
+        "start_call_ms": start_call_ms,
+        "start_to_first_device_callback_ms": heard.map(|at| at.duration_since(start_at).as_secs_f64() * 1000.0),
+        "device_callbacks_while_prepared": callbacks_before_start.load(Ordering::Relaxed),
+        "output": output,
+    }))
+}
+
+#[cfg(not(feature = "device-audio"))]
+pub fn prepared_open(
+    _source: &str,
+    _null_audio: bool,
+    _variant_height: Option<u32>,
+) -> Result<Value, String> {
+    Err("prepared open needs the device-audio feature".into())
 }
 
 pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<FirstSound>, String> {
@@ -613,9 +701,13 @@ pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<F
         Err(crate::media_backend::MediaError::Open(e)) => return Err(e),
         Err(_) => return Ok(None),
     };
+    let open_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let block_started = Instant::now();
     match audio.decode_next() {
         Ok(Some(_)) => Ok(Some(FirstSound {
             time_to_first_sound_ms: started.elapsed().as_secs_f64() * 1000.0,
+            open_ms,
+            first_block_ms: block_started.elapsed().as_secs_f64() * 1000.0,
             bytes_read_before_first_sound: audio.bytes_read(),
         })),
         Ok(None) => Ok(None),
@@ -628,6 +720,10 @@ const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
 
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let first = first_sound(source, options.probe.variant_height).unwrap_or(None);
+    let prepared = options
+        .prepared
+        .then(|| prepared_open(source, options.null_audio, options.probe.variant_height))
+        .transpose()?;
     use crate::gpu_video::{ColorParams, VideoRenderer};
     use crate::present_meter::VideoPresentMeter;
     let probed = probe_source(source, &options.probe)?;
@@ -639,6 +735,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "plan": plan_json(&planned),
                 "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
                 "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
+                "open_ms": first.as_ref().map(|f| f.open_ms),
+                "first_block_ms": first.as_ref().map(|f| f.first_block_ms),
+                "prepared": prepared,
                 "notes": probed.notes,
             }),
         });
@@ -852,6 +951,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "variant_height_requested": options.probe.variant_height,
             "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
             "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
+            "open_ms": first.as_ref().map(|f| f.open_ms),
+            "first_block_ms": first.as_ref().map(|f| f.first_block_ms),
+            "prepared": prepared,
             "hardware_disabled": hardware_disabled,
             "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
