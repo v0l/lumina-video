@@ -940,6 +940,50 @@ fn audio_across_a_long_pause_survives_the_servers_idle_close() {
 }
 
 #[test]
+fn a_ranged_source_dropped_mid_stream_reopens_through_the_same_windowed_open_and_keeps_a_monotonic_pts() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("ranged-drop");
+    let mka = pause_ramp_mka(&dir, 600, 48_000);
+    let stop = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent = Arc::new(AtomicUsize::new(0));
+    let drop_after = 1_000_000;
+    let port = common::serve_ranged_dropping(
+        mka,
+        stop.clone(),
+        starts.clone(),
+        sent.clone(),
+        Some(drop_after),
+    );
+    let url = format!("http://127.0.0.1:{port}/pause-ramp.mka");
+    let mut decoder = AudioDecoder::new(&url, 48_000).expect("audio open");
+    let target = Duration::from_secs(10);
+    let mut last_pts = Duration::ZERO;
+    while last_pts < target {
+        match decoder.decode_next() {
+            Ok(Some(s)) => {
+                assert!(s.pts >= last_pts, "pts went backwards {:?} after {last_pts:?}", s.pts);
+                last_pts = s.pts;
+            }
+            Ok(None) => break,
+            Err(e) => panic!("the read failed at {last_pts:?} instead of reopening: {e}"),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    let requested = starts.lock().unwrap().clone();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(last_pts >= target, "stopped at {last_pts:?}");
+    assert!(
+        requested.iter().skip(1).any(|start| *start > 0),
+        "the reopen did not use a ranged request at the last position: {requested:?}"
+    );
+}
+
+#[test]
 fn audio_survives_a_connection_dropped_mid_stream_with_no_idle_time() {
     use std::sync::atomic::Ordering;
     if !common::ffmpeg_available() {

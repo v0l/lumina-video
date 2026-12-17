@@ -8,7 +8,7 @@ use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--variant-height PX] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--prepared] [--variant-height PX] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
 
 struct Parsed {
     command: String,
@@ -18,6 +18,7 @@ struct Parsed {
     null_audio: bool,
     software: bool,
     pause_for: Option<f64>,
+    prepared: bool,
     history: Option<std::path::PathBuf>,
     selection: GpuSelection,
     variant_height: Option<u32>,
@@ -40,6 +41,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         null_audio: false,
         software: false,
         pause_for: None,
+        prepared: false,
         history: None,
         selection: GpuSelection::default(),
         variant_height: None,
@@ -56,6 +58,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" => p.json = true,
             "--null-audio" => p.null_audio = true,
             "--software" => p.software = true,
+            "--prepared" => p.prepared = true,
             "--variant-height" => {
                 p.variant_height = Some(
                     it.next()
@@ -204,6 +207,7 @@ fn run(p: Parsed) -> ExitCode {
                 null_audio: p.null_audio,
                 software: p.software,
                 pause_for: p.pause_for,
+                prepared: p.prepared,
             },
         ),
     };

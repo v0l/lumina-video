@@ -96,6 +96,17 @@ pub fn serve_ranged(
     starts: Arc<std::sync::Mutex<Vec<usize>>>,
     sent: Arc<AtomicUsize>,
 ) -> u16 {
+    serve_ranged_dropping(path, stop, starts, sent, None)
+}
+
+pub fn serve_ranged_dropping(
+    path: PathBuf,
+    stop: Arc<AtomicBool>,
+    starts: Arc<std::sync::Mutex<Vec<usize>>>,
+    sent: Arc<AtomicUsize>,
+    drop_first_after_bytes: Option<usize>,
+) -> u16 {
+    let first_taken = Arc::new(AtomicBool::new(false));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -109,6 +120,7 @@ pub fn serve_ranged(
             let body = Arc::clone(&body);
             let starts = Arc::clone(&starts);
             let sent = Arc::clone(&sent);
+            let first_taken = Arc::clone(&first_taken);
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 4096];
@@ -139,10 +151,18 @@ pub fn serve_ranged(
                 if stream.write_all(head.as_bytes()).is_err() {
                     return;
                 }
+                let cut_at = drop_first_after_bytes
+                    .filter(|_| !first_taken.swap(true, Ordering::Relaxed))
+                    .map(|limit| start + limit);
+                let mut at = start;
                 for part in body.get(start..).unwrap_or(&[]).chunks(16 * 1024) {
+                    if cut_at.is_some_and(|cut| at >= cut) {
+                        return;
+                    }
                     if stream.write_all(part).is_err() {
                         break;
                     }
+                    at += part.len();
                     sent.fetch_add(part.len(), Ordering::Relaxed);
                 }
             });
