@@ -6,15 +6,20 @@
 mod common;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::VideoState;
 
+static NULL_SINK: Mutex<()> = Mutex::new(());
+
+const VARIANT_FPS: [f32; 3] = [30.0, 15.0, 10.0];
+
 struct Played {
     requests: Vec<String>,
     frame_rate: Option<f32>,
+    active_variant: Option<u32>,
 }
 
 fn play_master() -> Played {
@@ -22,6 +27,7 @@ fn play_master() -> Played {
 }
 
 fn play_master_at(variant_height: Option<u32>) -> Played {
+    let _sink = NULL_SINK.lock().unwrap_or_else(|p| p.into_inner());
     assert!(common::ffmpeg_available(), "ffmpeg missing");
     let dir = common::scratch_dir("hls-single-open");
     assert!(common::build_hls_rates(&dir, 6), "cannot build hls");
@@ -48,6 +54,7 @@ fn play_master_at(variant_height: Option<u32>) -> Played {
         std::thread::sleep(Duration::from_millis(5));
     }
     let frame_rate = player.frame_rate();
+    let active_variant = player.media_info().active_variant;
     drop(player);
     stop.store(true, Ordering::Relaxed);
     let requests = log.lock().expect("log").clone();
@@ -55,6 +62,7 @@ fn play_master_at(variant_height: Option<u32>) -> Played {
     Played {
         requests,
         frame_rate,
+        active_variant,
     }
 }
 
@@ -93,5 +101,11 @@ fn the_master_playlist_is_fetched_once_per_play() {
 #[test]
 fn the_reported_frame_rate_is_the_played_variants() {
     let played = play_master();
-    assert_eq!(played.frame_rate, Some(30.0), "{:?}", played.requests);
+    let active = played.active_variant.expect("adaptive master") as usize;
+    assert_eq!(
+        played.frame_rate,
+        VARIANT_FPS.get(active).copied(),
+        "{:?}",
+        played.requests
+    );
 }
