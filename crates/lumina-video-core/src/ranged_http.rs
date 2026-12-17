@@ -173,9 +173,7 @@ impl RangedHttp {
     fn open_first_window(&mut self) -> Result<(), RangedOpenError> {
         let opened = Instant::now();
         let wanted = self.plan.window(0);
-        let res = self
-            .request(0, wanted)
-            .map_err(RangedOpenError::Failed)?;
+        let res = self.request(0, wanted).map_err(RangedOpenError::Failed)?;
         let status = res.status().as_u16();
         let range = res
             .headers()
@@ -194,9 +192,7 @@ impl RangedHttp {
                     "the server ignored the Range header".into(),
                 ))
             }
-            (other, _) => {
-                return Err(RangedOpenError::Failed(format!("HTTP status {other}")))
-            }
+            (other, _) => return Err(RangedOpenError::Failed(format!("HTTP status {other}"))),
         };
         if first != 0 || total == 0 {
             return Err(RangedOpenError::Unsupported(
@@ -232,13 +228,16 @@ impl RangedHttp {
             .get(header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range)
-            .map_or(from + wanted, |(first, last, _)| {
-                if first == from {
-                    last + 1
-                } else {
-                    from
-                }
-            });
+            .map_or(
+                from + wanted,
+                |(first, last, _)| {
+                    if first == from {
+                        last + 1
+                    } else {
+                        from
+                    }
+                },
+            );
         if ends_at <= from {
             return Err(io_error("the server answered a different range"));
         }
@@ -410,7 +409,10 @@ mod tests {
 
     #[test]
     fn content_range_headers_parse() {
-        assert_eq!(parse_content_range("bytes 0-32767/271651470"), Some((0, 32767, 271651470)));
+        assert_eq!(
+            parse_content_range("bytes 0-32767/271651470"),
+            Some((0, 32767, 271651470))
+        );
         assert_eq!(parse_content_range("bytes 0-9/*"), None);
         assert_eq!(parse_content_range("items 0-9/10"), None);
     }

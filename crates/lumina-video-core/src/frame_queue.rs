@@ -1000,9 +1000,9 @@ impl AudioThread {
                 PcmOutput {
                     caps,
                     buffer_policy,
+                    prepared: thread_prepared,
                 },
                 resume,
-                thread_prepared,
             );
         });
 
@@ -1445,6 +1445,7 @@ fn run_passthrough(
 struct PcmOutput {
     caps: crate::audio_passthrough::AudioOutputCaps,
     buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+    prepared: Option<Arc<AtomicBool>>,
 }
 
 #[cfg(all(
@@ -1501,11 +1502,11 @@ fn audio_thread_main(
     media: Option<crate::media_info::MediaInfoHandle>,
     output: PcmOutput,
     resume: Option<PcmResume>,
-    prepared: Option<Arc<AtomicBool>>,
 ) {
     let PcmOutput {
         caps,
         buffer_policy,
+        prepared,
     } = output;
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
