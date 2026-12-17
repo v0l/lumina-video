@@ -77,6 +77,7 @@ fn prepare(url: &str) -> AudioThread {
         None,
         AudioOutputCaps::default(),
         AudioBufferPolicy::from_environment(),
+        None,
     )
     .expect("prepared audio thread")
 }
@@ -233,6 +234,43 @@ fn dropping_a_prepare_for_the_wrong_track_joins_the_thread_at_once() {
         wait_for_no_null_threads(baseline),
         "{} sink threads left behind",
         null_output_threads() - baseline
+    );
+}
+
+#[test]
+fn prepare_of_an_hls_master_fetches_it_once_and_opens_only_the_wanted_variant() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    if !common::ffmpeg_available() {
+        eprintln!("ffmpeg missing, skipping");
+        return;
+    }
+    let dir = common::scratch_dir("audio-prepare-hls");
+    assert!(common::build_hls_rates(&dir, 6), "cannot build hls");
+    let stop = Arc::new(AtomicBool::new(false));
+    let (port, log) = common::serve_logged(dir.clone(), Arc::clone(&stop));
+    lumina_video_core::audio_output::set_null_output(true);
+    let thread = AudioThread::prepare(
+        &format!("http://127.0.0.1:{port}/master.m3u8"),
+        VideoTimeline::default(),
+        None,
+        AudioOutputCaps::default(),
+        AudioBufferPolicy::from_environment(),
+        Some(170),
+    )
+    .expect("prepared audio thread");
+    thread.wait_prepared(PREPARE_TIMEOUT).expect("prepared");
+    drop(thread);
+    stop.store(true, Ordering::Relaxed);
+    let requests = log.lock().expect("log").clone();
+    let _ = std::fs::remove_dir_all(dir);
+    let masters = requests.iter().filter(|p| p.as_str() == "master.m3u8").count();
+    assert_eq!(masters, 1, "{requests:?}");
+    assert!(
+        requests
+            .iter()
+            .filter(|p| p.ends_with(".m3u8"))
+            .all(|p| !p.contains("v_0") && !p.contains("v_2")),
+        "{requests:?}"
     );
 }
 

@@ -896,6 +896,7 @@ impl AudioThread {
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+        variant_height: Option<u32>,
     ) -> Option<Self> {
         Self::spawn(
             url,
@@ -904,7 +905,7 @@ impl AudioThread {
             caps,
             None,
             buffer_policy,
-            Some(Arc::new(AtomicBool::new(false))),
+            Some((Arc::new(AtomicBool::new(false)), variant_height)),
         )
     }
 
@@ -950,7 +951,7 @@ impl AudioThread {
         caps: crate::audio_passthrough::AudioOutputCaps,
         passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
-        prepared: Option<Arc<AtomicBool>>,
+        prepared: Option<(Arc<AtomicBool>, Option<u32>)>,
     ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -964,9 +965,18 @@ impl AudioThread {
         let stop = Arc::clone(&stop_flag);
         let handle_clone = audio_handle.clone();
         let url_owned = url.to_string();
+        let (prepared, variant_height) = match prepared {
+            Some((ready, height)) => (Some(ready), Some(height)),
+            None => (None, None),
+        };
         let thread_prepared = prepared.clone();
 
         let handle = thread::spawn(move || {
+            let url_owned = match variant_height {
+                Some(height) => crate::hls_open::resolve(&url_owned, height)
+                    .map_or(url_owned, |resolved| resolved.url),
+                None => url_owned,
+            };
             let resume = match passthrough {
                 Some(output) => match run_passthrough(
                     &url_owned,

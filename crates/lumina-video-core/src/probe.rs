@@ -609,14 +609,13 @@ pub fn prepared_open(
     use std::sync::atomic::{AtomicBool, Ordering};
     crate::audio_output::set_null_output(null_audio);
     let began = Instant::now();
-    let url = crate::hls_open::resolve(&url_of(source), variant_height)
-        .map_or_else(|| url_of(source), |r| r.url);
     let thread = AudioThread::prepare(
-        &url,
+        &url_of(source),
         VideoTimeline::default(),
         None,
         crate::audio_passthrough::AudioOutputCaps::default(),
         crate::audio_buffer::AudioBufferPolicy::from_environment(),
+        variant_height,
     )
     .ok_or("prepare: the audio thread did not start")?;
     let first_callback: Arc<Mutex<Option<Instant>>> = Arc::default();
