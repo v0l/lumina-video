@@ -62,6 +62,11 @@ impl TapShared {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn written_samples(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
     #[inline]
     pub(crate) fn push(&self, sample: f32) {
         let at = self.written.load(Ordering::Relaxed);

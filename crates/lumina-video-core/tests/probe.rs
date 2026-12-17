@@ -67,6 +67,28 @@ fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns()
     let _ = std::fs::remove_file(clip);
 }
 
+#[test]
+fn check_on_a_null_sink_reports_the_tap_sample_rate_and_channels() {
+    lavapipe();
+    let Some(clip) = av_clip("tap", 6) else {
+        return;
+    };
+    let report = check(
+        clip.to_str().unwrap(),
+        &CheckOptions {
+            probe: masked(),
+            seconds: 4.0,
+            null_audio: true,
+            software: true,
+        },
+    )
+    .expect("check");
+    let tap = &report.json["audio"]["tap"];
+    assert!(tap["sample_rate"].as_u64().is_some_and(|r| r > 0), "{tap}");
+    assert!(tap["channels"].as_u64().is_some_and(|c| c > 0), "{tap}");
+    let _ = std::fs::remove_file(clip);
+}
+
 fn masked() -> ProbeOptions {
     ProbeOptions {
         selection: GpuSelection {

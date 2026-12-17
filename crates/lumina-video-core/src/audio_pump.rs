@@ -375,6 +375,79 @@ mod tests {
     }
 
     #[test]
+    fn with_no_tap_attached_the_pump_copies_nothing_and_with_one_it_copies_each_sample_once() {
+        let mut rig = Rig::new();
+        rig.feed_ms(100);
+        rig.callback_ms(50);
+        assert!(rig.pump.tap.is_none());
+        assert!(rig.handle.attached_tap().is_none());
+        let _reader = rig.handle.audio_tap(4096);
+        rig.callback_ms(10);
+        let shared = rig.handle.attached_tap().expect("attached");
+        assert!(rig.pump.tap.is_some());
+        assert_eq!(shared.written_samples(), RATE * CHANNELS / 100);
+    }
+
+    #[test]
+    fn the_callback_time_with_a_stalled_tap_reader_is_within_the_run_to_run_spread_of_no_tap() {
+        const RUN: Duration = Duration::from_secs(20);
+        const PERIOD: Duration = Duration::from_millis(10);
+        const REPEATS: usize = 5;
+        #[derive(Clone, Copy)]
+        enum Reader {
+            Absent,
+            Keeping,
+            Stalled,
+        }
+        fn median_of_run(reader: Reader, callbacks: usize) -> Duration {
+            let mut rig = Rig::new();
+            let mut tap = match reader {
+                Reader::Absent => None,
+                _ => Some(rig.handle.audio_tap(RATE as usize / 10)),
+            };
+            let mut window = Vec::new();
+            let mut times = Vec::with_capacity(callbacks);
+            let mut buffer = vec![0.0f32; (RATE * CHANNELS * PERIOD.as_millis() as u64 / 1000) as usize];
+            for _ in 0..callbacks {
+                rig.feed_ms(PERIOD.as_millis() as u64);
+                let began = std::time::Instant::now();
+                rig.pump.fill_with(&mut buffer, true, |s| s);
+                times.push(began.elapsed());
+                if let (Reader::Keeping, Some(tap)) = (reader, tap.as_mut()) {
+                    tap.read_latest(RATE as usize / 100, &mut window);
+                }
+            }
+            times.sort();
+            times.get(times.len() / 2).copied().unwrap_or_default()
+        }
+        let callbacks = (RUN.as_millis() / PERIOD.as_millis()) as usize;
+        let mut medians: [Vec<Duration>; 3] = Default::default();
+        for _ in 0..REPEATS {
+            for (slot, reader) in [Reader::Absent, Reader::Keeping, Reader::Stalled]
+                .into_iter()
+                .enumerate()
+            {
+                medians[slot].push(median_of_run(reader, callbacks));
+            }
+        }
+        let summary = |m: &Vec<Duration>| {
+            let mut sorted = m.clone();
+            sorted.sort();
+            let low = sorted.first().copied().unwrap_or_default();
+            let high = sorted.last().copied().unwrap_or_default();
+            (sorted.get(sorted.len() / 2).copied().unwrap_or_default(), high - low)
+        };
+        let (none, spread) = summary(&medians[0]);
+        let (keeping, keeping_spread) = summary(&medians[1]);
+        let (stalled, stalled_spread) = summary(&medians[2]);
+        let message = format!(
+            "{callbacks} callbacks x {REPEATS} repeats, null-sink style pump: no tap median {none:?} spread {spread:?}; keeping up {keeping:?} spread {keeping_spread:?}; stalled {stalled:?} spread {stalled_spread:?}"
+        );
+        println!("{message}");
+        assert!(stalled <= none + spread.max(stalled_spread), "{message}");
+    }
+
+    #[test]
     fn a_long_dry_spell_is_one_underrun_however_many_callbacks_it_lasts() {
         let mut rig = Rig::new();
         rig.feed_ms(20);
