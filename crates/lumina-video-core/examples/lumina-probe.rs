@@ -8,7 +8,7 @@ use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--null-audio] [--software] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--null-audio] [--software] [--prepared] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED.";
 
 struct Parsed {
     command: String,
@@ -17,6 +17,7 @@ struct Parsed {
     seconds: f64,
     null_audio: bool,
     software: bool,
+    prepared: bool,
     history: Option<std::path::PathBuf>,
     selection: GpuSelection,
 }
@@ -37,6 +38,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         seconds: 3.0,
         null_audio: false,
         software: false,
+        prepared: false,
         history: None,
         selection: GpuSelection::default(),
     };
@@ -52,6 +54,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" => p.json = true,
             "--null-audio" => p.null_audio = true,
             "--software" => p.software = true,
+            "--prepared" => p.prepared = true,
             "--history" => {
                 p.history = Some(it.next().ok_or("--history needs a file")?.into());
             }
@@ -183,6 +186,7 @@ fn run(p: Parsed) -> ExitCode {
                 seconds: p.seconds,
                 null_audio: p.null_audio,
                 software: p.software,
+                prepared: p.prepared,
             },
         ),
     };
