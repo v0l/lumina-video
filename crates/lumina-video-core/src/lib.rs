@@ -20,6 +20,7 @@ pub mod abr;
 pub mod android_media;
 pub mod annexb;
 pub mod audio;
+pub mod audio_tap;
 pub mod numbered_audio;
 pub mod audio_passthrough;
 pub mod audio_policy;
@@ -56,6 +57,11 @@ pub mod display_probe;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
+#[cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod ranged_http;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_clock;

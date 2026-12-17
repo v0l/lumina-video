@@ -10,6 +10,12 @@ members = [
     "crates/lumina-video-passthrough",
     "crates/lumina-video-web-demo",
 ]
+default-members = [
+    "crates/lumina-video",
+    "crates/lumina-video-core",
+    "crates/lumina-video-demo",
+    "crates/lumina-video-passthrough",
+]
 
 [workspace.dependencies]
 # Core egui dependencies
