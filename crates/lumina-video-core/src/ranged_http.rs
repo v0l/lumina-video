@@ -162,12 +162,21 @@ impl RangedHttp {
         let range = Some((from, wanted));
         let client = &self.client;
         let uri = &mut self.uri;
-        self.runtime
-            .block_on(async {
-                tokio::time::timeout(deadline, send_following_redirects(client, uri, range)).await
-            })
-            .map_err(|_| format!("request timed out after {deadline:?}"))?
-            .map_err(|e| e.to_string())
+        let cancel = &self.cancel;
+        self.runtime.block_on(async {
+            let send = send_following_redirects(client, uri, range);
+            let cancelled = async {
+                while !cancel.load(Ordering::Acquire) {
+                    tokio::time::sleep(CANCEL_POLL).await;
+                }
+            };
+            tokio::select! {
+                sent = tokio::time::timeout(deadline, send) => sent
+                    .map_err(|_| format!("request timed out after {deadline:?}"))?
+                    .map_err(|e| e.to_string()),
+                () = cancelled => Err("cancelled".to_string()),
+            }
+        })
     }
 
     fn open_first_window(&mut self) -> Result<(), RangedOpenError> {
