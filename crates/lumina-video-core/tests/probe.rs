@@ -125,6 +125,13 @@ fn caps_reports_every_section_and_what_could_not_be_read() {
         .all(|g| g["max_texture_dimension_2d"].as_u64().unwrap() > 0));
     assert!(j["video_decoders"]["software"].as_array().is_some());
     assert!(report.text().contains("gpus:"));
+    assert!(j["audio"]["host"].as_str().is_some_and(|h| !h.is_empty()), "{j}");
+}
+
+#[cfg(all(target_os = "linux", feature = "device-audio"))]
+#[test]
+fn the_default_linux_build_lists_the_pulseaudio_host() {
+    assert_eq!(cpal::HostId::PulseAudio.name(), "PulseAudio");
 }
 
 #[test]

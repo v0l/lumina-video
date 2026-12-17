@@ -21,6 +21,23 @@ pub struct OutputDevice {
     pub is_default: bool,
 }
 
+static PREFERRED_HOST: Mutex<Option<cpal::HostId>> = Mutex::new(None);
+
+pub fn set_host(id: Option<cpal::HostId>) {
+    *PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()) = id;
+}
+
+fn forced_host() -> Option<cpal::Host> {
+    let id = (*PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()))?;
+    match cpal::host_from_id(id) {
+        Ok(host) => Some(host),
+        Err(e) => {
+            tracing::warn!("requested audio host {} unavailable: {e}", id.name());
+            None
+        }
+    }
+}
+
 pub fn set_preferred_output(id: Option<String>) {
     *PREFERRED.lock().unwrap_or_else(|e| e.into_inner()) = id;
 }
@@ -127,9 +144,12 @@ pub fn dead_end_warning(host: &str, choice: &PulseChoice) -> Option<String> {
     None
 }
 
-#[cfg(feature = "pulse-audio")]
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn system_host() -> cpal::Host {
+    if let Some(host) = forced_host() {
+        return host;
+    }
     static CHOSEN: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
     let id = *CHOSEN.get_or_init(|| {
         let candidates: Vec<std::path::PathBuf> =
@@ -144,10 +164,9 @@ pub fn system_host() -> cpal::Host {
             unsafe { std::env::set_var("PULSE_SERVER", format!("unix:{}", path.display())) };
         }
         let hosts = cpal::available_hosts();
-        let pulse_listed = hosts.contains(&cpal::HostId::PulseAudio);
         let mut chosen = cpal::default_host().id();
         let mut rejected: Vec<String> = Vec::new();
-        if pulse_listed {
+        {
             match &choice {
                 PulseChoice::Unavailable(reasons) => {
                     rejected.push(format!("PulseAudio: no server socket ({})", reasons.join("; ")));
@@ -161,8 +180,6 @@ pub fn system_host() -> cpal::Host {
                     }
                 },
             }
-        } else {
-            rejected.push("PulseAudio: not built into this binary".to_string());
         }
         let name = chosen.name();
         tracing::info!("Audio host {name} chosen from {hosts:?}, PulseAudio server {choice:?}");
@@ -177,9 +194,9 @@ pub fn system_host() -> cpal::Host {
     cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
 }
 
-#[cfg(not(feature = "pulse-audio"))]
+#[cfg(not(target_os = "linux"))]
 pub fn system_host() -> cpal::Host {
-    cpal::default_host()
+    forced_host().unwrap_or_else(cpal::default_host)
 }
 
 pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, String> {
@@ -277,6 +294,15 @@ mod tests {
                 Err(format!("{}: no such socket", p.display()))
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_requested_host_wins_over_the_pulse_probe() {
+        set_host(Some(cpal::HostId::Alsa));
+        let chosen = system_host().id();
+        set_host(None);
+        assert_eq!(chosen, cpal::HostId::Alsa);
     }
 
     #[test]
