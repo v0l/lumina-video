@@ -1223,13 +1223,37 @@ const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 ))]
 const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
 const RETRY_EXPANSION: usize = 2;
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
 fn sample_period(sample_rate: u32, channels: u16) -> Duration {
     let rate = u64::from(sample_rate.max(1)) * u64::from(channels.max(1));
     Duration::from_nanos(1_000_000_000 / rate)
 }
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
 fn retry_delay(attempts: usize, period: Duration) -> Duration {
     period
         .saturating_mul(attempts.min(RETRY_EXPANSION) as u32)

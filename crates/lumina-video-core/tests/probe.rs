@@ -211,6 +211,8 @@ fn check_of_an_audio_stream_reset_by_the_server_reports_the_error() {
             seconds: 10.0,
             null_audio: true,
             software: true,
+            pause_for: None,
+            prepared: false,
         },
     )
     .expect("check");

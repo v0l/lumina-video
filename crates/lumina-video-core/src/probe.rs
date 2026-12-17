@@ -811,7 +811,16 @@ pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<F
     }
 }
 
-fn play_audio_only(source: &str, seconds: f64) -> Value {
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
+    crate::audio_output::set_null_output(null_audio);
     let Some(thread) = crate::frame_queue::AudioThread::on_timeline(
         &url_of(source),
         crate::frame_queue::VideoTimeline {
@@ -845,6 +854,18 @@ fn play_audio_only(source: &str, seconds: f64) -> Value {
     })
 }
 
+#[cfg(not(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+)))]
+fn play_audio_only(_source: &str, _seconds: f64, _null_audio: bool) -> Value {
+    json!({ "error": "audio playback needs the ffmpeg and device-audio features" })
+}
+
 const TAP_WINDOW_FRAMES: usize = 2048;
 const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
 
@@ -859,8 +880,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let probed = probe_source(source, &options.probe)?;
     let planned = negotiate(&probed.inputs, &[]);
     if probed.inputs.video.is_none() {
-        crate::audio_output::set_null_output(options.null_audio);
-        let audio = play_audio_only(source, options.seconds);
+        let audio = play_audio_only(source, options.seconds, options.null_audio);
         return Ok(Report {
             json: json!({
                 "source": redact_credentials(source),
