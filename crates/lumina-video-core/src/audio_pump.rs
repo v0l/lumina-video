@@ -300,7 +300,8 @@ mod tests {
     #[test]
     fn a_sink_that_consumes_in_bursts_never_moves_the_clock_faster_than_wall_time() {
         let mut rig = Rig::new();
-        rig.pump.set_device_delay(Duration::from_millis(14), 14 * 96);
+        rig.pump
+            .set_device_delay(Duration::from_millis(14), 14 * 96);
         for second in 0..120u64 {
             rig.feed_ms(6_000);
             for _ in 0..600 {
@@ -338,40 +339,12 @@ mod tests {
         }
         let position = rig.handle.position();
         let wall = rig.wall_elapsed();
-        assert!(position <= wall + rig.tolerance(), "{position:?} against {wall:?}");
+        assert!(
+            position <= wall + rig.tolerance(),
+            "{position:?} against {wall:?}"
+        );
         assert_eq!(rig.pump.consumer.metrics().stall_count, callbacks);
         assert_eq!(rig.handle.underruns(), callbacks);
-    }
-
-    #[test]
-    fn a_stalled_tap_reader_leaves_the_callback_time_inside_the_unattached_spread() {
-        fn timings(rig: &mut Rig, callbacks: usize) -> Vec<Duration> {
-            let mut times = Vec::with_capacity(callbacks);
-            let mut buffer = vec![0.0f32; (RATE * CHANNELS / 100) as usize];
-            for _ in 0..callbacks {
-                rig.feed_ms(10);
-                let began = std::time::Instant::now();
-                rig.pump.fill_with(&mut buffer, true, |s| s);
-                times.push(began.elapsed());
-            }
-            times.sort();
-            times
-        }
-        let callbacks = 2_000;
-        let mut bare = Rig::new();
-        let unattached = timings(&mut bare, callbacks);
-        let mut tapped = Rig::new();
-        let _stalled = tapped.handle.audio_tap(256);
-        let attached = timings(&mut tapped, callbacks);
-        let at = |t: &[Duration], q: usize| t.get(t.len() * q / 100).copied().unwrap_or_default();
-        let spread = at(&unattached, 95).saturating_sub(at(&unattached, 5));
-        assert!(
-            at(&attached, 50) <= at(&unattached, 50) + spread.max(Duration::from_micros(50)),
-            "median {:?} with a stalled reader against {:?} without, spread {:?}",
-            at(&attached, 50),
-            at(&unattached, 50),
-            spread
-        );
     }
 
     #[test]
@@ -389,6 +362,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stalled_tap_reader_adds_no_work_to_the_callback_beyond_what_a_keeping_reader_adds() {
+        #[derive(Clone, Copy)]
+        enum Reader {
+            Absent,
+            Keeping,
+            Stalled,
+        }
+        struct Work {
+            written: u64,
+            publishes: u64,
+            dropped: u64,
+        }
+        fn run(reader: Reader, callbacks: usize) -> Work {
+            let mut rig = Rig::new();
+            let mut tap = match reader {
+                Reader::Absent => None,
+                _ => Some(rig.handle.audio_tap(RATE as usize / 10)),
+            };
+            let mut window = Vec::new();
+            let mut buffer = vec![0.0f32; (RATE * CHANNELS / 100) as usize];
+            let mut dropped = 0;
+            for _ in 0..callbacks {
+                rig.feed_ms(10);
+                rig.pump.fill_with(&mut buffer, true, |s| s);
+                if let (Reader::Keeping, Some(tap)) = (reader, tap.as_mut()) {
+                    dropped = tap.read_latest(RATE as usize / 100, &mut window).dropped;
+                }
+            }
+            if let (Reader::Stalled, Some(tap)) = (reader, tap.as_mut()) {
+                dropped = tap.read_latest(RATE as usize / 100, &mut window).dropped;
+            }
+            let shared = rig.handle.attached_tap();
+            Work {
+                written: shared.as_ref().map_or(0, |s| s.written_samples()),
+                publishes: shared.as_ref().map_or(0, |s| s.publish_count()),
+                dropped,
+            }
+        }
+        let callbacks = 2_000;
+        let absent = run(Reader::Absent, callbacks);
+        let keeping = run(Reader::Keeping, callbacks);
+        let stalled = run(Reader::Stalled, callbacks);
+        assert_eq!((absent.written, absent.publishes), (0, 0));
+        assert_eq!(keeping.written, callbacks as u64 * RATE * CHANNELS / 100);
+        assert_eq!(keeping.publishes, callbacks as u64);
+        assert_eq!(stalled.written, keeping.written);
+        assert_eq!(stalled.publishes, keeping.publishes);
+        assert_eq!(keeping.dropped, 0);
+        assert!(stalled.dropped > 0);
+    }
+
+    #[test]
+    #[ignore = "timing: run on a quiet host with --ignored"]
     fn the_callback_time_with_a_stalled_tap_reader_is_within_the_run_to_run_spread_of_no_tap() {
         const RUN: Duration = Duration::from_secs(20);
         const PERIOD: Duration = Duration::from_millis(10);
@@ -407,7 +433,8 @@ mod tests {
             };
             let mut window = Vec::new();
             let mut times = Vec::with_capacity(callbacks);
-            let mut buffer = vec![0.0f32; (RATE * CHANNELS * PERIOD.as_millis() as u64 / 1000) as usize];
+            let mut buffer =
+                vec![0.0f32; (RATE * CHANNELS * PERIOD.as_millis() as u64 / 1000) as usize];
             for _ in 0..callbacks {
                 rig.feed_ms(PERIOD.as_millis() as u64);
                 let began = std::time::Instant::now();
@@ -435,7 +462,10 @@ mod tests {
             sorted.sort();
             let low = sorted.first().copied().unwrap_or_default();
             let high = sorted.last().copied().unwrap_or_default();
-            (sorted.get(sorted.len() / 2).copied().unwrap_or_default(), high - low)
+            (
+                sorted.get(sorted.len() / 2).copied().unwrap_or_default(),
+                high - low,
+            )
         };
         let (none, spread) = summary(&medians[0]);
         let (keeping, keeping_spread) = summary(&medians[1]);
