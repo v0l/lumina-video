@@ -325,15 +325,23 @@ mod tests {
         assert!(rig.tolerance() <= Duration::from_millis(40));
     }
 
-    use crate::audio::DEVICE_CALLBACK_FRAMES;
+    use crate::audio::{DEVICE_CALLBACK_FRAMES, DEVICE_DELAY_FRAMES};
 
     #[test]
     fn the_clock_moves_with_the_wall_between_device_callbacks_and_never_passes_what_was_delivered()
     {
         let read_every_us = 1_000u64;
         let sample = Duration::from_micros(1_000_000 / RATE + 1);
-        for frames in DEVICE_CALLBACK_FRAMES {
+        for (frames, delay_frames) in DEVICE_CALLBACK_FRAMES
+            .into_iter()
+            .flat_map(|f| DEVICE_DELAY_FRAMES.map(|d| (f, d)))
+        {
+            let case = format!("{frames} frame callbacks, {delay_frames} frames of device delay");
             let mut rig = Rig::new();
+            rig.pump.set_device_delay(
+                Duration::from_micros(delay_frames * 1_000_000 / RATE),
+                delay_frames * CHANNELS,
+            );
             let period_us = frames * 1_000_000 / RATE;
             let mut delivered = Duration::ZERO;
             let mut last = Duration::ZERO;
@@ -348,19 +356,20 @@ mod tests {
                     rig.wall.advance(step);
                     waited += step;
                     let now = rig.handle.position();
-                    assert!(now >= last, "{frames} frames: {now:?} after {last:?}");
+                    assert!(now >= last, "{case}: {now:?} after {last:?}");
                     assert!(
                         now <= delivered,
-                        "{frames} frames: {now:?} is past the delivered {delivered:?}"
+                        "{case}: {now:?} is past the delivered {delivered:?}"
                     );
-                    let wanted = before + Duration::from_micros(waited);
+                    let wanted = (before + Duration::from_micros(waited)).min(delivered);
                     assert!(
                         now.abs_diff(wanted) <= sample,
-                        "{frames} frames: {waited} us into the callback the clock reads {now:?}, wall gives {wanted:?}"
+                        "{case}: {waited} us into the callback the clock reads {now:?}, wall gives {wanted:?}"
                     );
                     last = now;
                 }
             }
+            assert!(delivered > Duration::ZERO, "{case}");
         }
     }
 

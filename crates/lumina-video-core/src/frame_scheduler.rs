@@ -445,6 +445,7 @@ mod tests {
     fn shown_on_a_stepping_device(
         (num, den): (u64, u64),
         callback_frames: u64,
+        delay_frames: u64,
         refresh_hz: u64,
     ) -> Vec<(u64, Duration)> {
         use std::sync::atomic::Ordering;
@@ -456,6 +457,8 @@ mod tests {
         audio.set_audio_format(RATE as u32, 2);
         audio.set_audio_base_pts(start);
         audio.bound_to_wall_clock();
+        audio.set_output_delay(Duration::from_micros(delay_frames * 1_000_000 / RATE));
+        let mut reported = 0u64;
         let mut scheduler = FrameScheduler::new();
         scheduler.set_audio_handle(audio.clone());
         scheduler.start_at(Duration::from_micros(began));
@@ -489,29 +492,37 @@ mod tests {
                 callbacks += 1;
                 audio.note_callback_frames(callback_frames as usize);
                 audio.note_callback_start();
-                audio.add_samples_played(callback_frames * 2);
+                let audible = (callbacks * callback_frames).saturating_sub(delay_frames);
+                audio.add_samples_played((audible - reported) * 2);
+                reported = audible;
             }
         }
     }
 
     #[test]
-    fn every_frame_is_shown_once_at_the_source_cadence_whatever_the_device_callback_size() {
-        for fps in SOURCE_FPS {
-            for callback_frames in crate::audio::DEVICE_CALLBACK_FRAMES {
+    fn every_frame_is_shown_once_at_the_source_cadence_whatever_the_device_callback_and_delay() {
+        let devices = crate::audio::DEVICE_CALLBACK_FRAMES
+            .into_iter()
+            .flat_map(|c| crate::audio::DEVICE_DELAY_FRAMES.map(|d| (c, d)));
+        for (callback_frames, delay_frames) in devices {
+            for fps in SOURCE_FPS {
                 for refresh_hz in REFRESH_HZ.into_iter().filter(|hz| hz * fps.1 > fps.0) {
                     let case = format!(
-                        "{}/{} fps, {callback_frames} frame callbacks, {refresh_hz} Hz",
+                        "{}/{} fps, {callback_frames} frame callbacks, {delay_frames} frames of device delay, {refresh_hz} Hz",
                         fps.0, fps.1
                     );
-                    let shown = shown_on_a_stepping_device(fps, callback_frames, refresh_hz);
+                    let shown =
+                        shown_on_a_stepping_device(fps, callback_frames, delay_frames, refresh_hz);
                     let period = Duration::from_nanos(fps.1 * 1_000_000_000 / fps.0);
                     let tick = Duration::from_micros(1_000_000 / refresh_hz + 1);
                     let sample = Duration::from_micros(1_000_000 / RATE + 1);
+                    let delay = Duration::from_micros(delay_frames * 1_000_000 / RATE);
                     assert!(
                         shown.len() as u64 >= 3 * fps.0 / fps.1,
                         "{case}: {}",
                         shown.len()
                     );
+                    let mut handovers = 0;
                     for pair in shown.windows(2) {
                         let pts_gap = pair[1].1 - pair[0].1;
                         assert!(
@@ -519,11 +530,19 @@ mod tests {
                             "{case}: a frame was skipped, {pair:?}"
                         );
                         let wall_gap = Duration::from_micros(pair[1].0 - pair[0].0);
+                        if wall_gap.abs_diff(period) <= tick + sample {
+                            continue;
+                        }
+                        handovers += 1;
                         assert!(
-                            wall_gap.abs_diff(period) <= tick + sample,
+                            wall_gap > period && wall_gap <= period + delay + tick + sample,
                             "{case}: {wall_gap:?} between frames {period:?} apart, {pair:?}"
                         );
                     }
+                    assert!(
+                        handovers <= usize::from(delay_frames > 0),
+                        "{case}: {handovers} holds, only the hand over to a delayed device may hold"
+                    );
                 }
             }
         }

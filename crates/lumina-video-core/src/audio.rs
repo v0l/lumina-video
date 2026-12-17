@@ -1702,6 +1702,9 @@ pub fn fill_interleaved<T: Copy>(
 pub(crate) const DEVICE_CALLBACK_FRAMES: [u64; 7] = [128, 240, 480, 1024, 2048, 3072, 4800];
 
 #[cfg(test)]
+pub(crate) const DEVICE_DELAY_FRAMES: [u64; 3] = [0, 672, 4800];
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
