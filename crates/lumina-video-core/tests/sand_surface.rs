@@ -234,6 +234,69 @@ fn render(
 }
 
 #[test]
+fn a_linear_p010_dmabuf_surface_renders_the_same_pixels_as_the_cpu_route() {
+    let (width, height) = (64u32, 48u32);
+    let stride = width as usize * 2;
+    let samples = |rows: usize, salt: usize| -> Vec<u8> {
+        gradient(width as usize, rows, 10, salt)
+            .into_iter()
+            .flat_map(|v| (v << 6).to_le_bytes())
+            .collect()
+    };
+    let luma = samples(height as usize, 5);
+    let chroma = samples(height as usize / 2, 11);
+    let cpu = DecodedFrame::Cpu(CpuFrame::new(
+        PixelFormat::P010,
+        width,
+        height,
+        vec![
+            Plane {
+                data: luma.clone(),
+                stride,
+            },
+            Plane {
+                data: chroma.clone(),
+                stride,
+            },
+        ],
+    ));
+    let fds = [memfd(&luma), memfd(&chroma)];
+    let planes = fds
+        .iter()
+        .zip([&luma, &chroma])
+        .map(|(fd, bytes)| DmaBufPlane {
+            fd: fd.as_raw_fd(),
+            offset: 0,
+            stride: stride as u32,
+            size: bytes.len() as u64,
+        })
+        .collect();
+    // SAFETY: the owner holds both memfds for as long as the surface lives.
+    let surface = DecodedFrame::Linux(unsafe {
+        LinuxGpuSurface::new(
+            planes,
+            width,
+            height,
+            PixelFormat::P010,
+            0,
+            false,
+            None,
+            Arc::new(fds),
+        )
+    });
+    let (device, queue) = lavapipe(true);
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    renderer.set_color_params(&queue, ColorParams::default());
+    let (from_cpu, _) = render(&device, &queue, &renderer, &cpu, width, height);
+    let (from_dmabuf, zero_copy) = render(&device, &queue, &renderer, &surface, width, height);
+    assert!(zero_copy, "the P010 DMABuf took a CPU copy");
+    assert!(
+        from_cpu == from_dmabuf,
+        "the P010 DMABuf renders differently from the CPU route"
+    );
+}
+
+#[test]
 fn a_sand_dmabuf_surface_renders_the_same_pixels_as_the_cpu_route() {
     for sixteen_bit in [true, false] {
         let (device, queue) = lavapipe(sixteen_bit);

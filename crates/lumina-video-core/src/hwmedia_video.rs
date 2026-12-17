@@ -33,17 +33,34 @@ const STALL_LIMIT: Duration = Duration::from_secs(5);
 #[cfg(not(target_arch = "wasm32"))]
 const PENDING_LIMIT: usize = 32;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const MAX_DEPTH: u8 = 8;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const MAX_DEPTH_LABEL: &str = "8 bit";
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-const MAX_DEPTH: u8 = 10;
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-const MAX_DEPTH_LABEL: &str = "8 and 10 bit";
+const ROUTE_FRAME_FORMATS: [(u8, HwFormat); 2] = [(8, HwFormat::Nv12), (10, HwFormat::P010)];
+
+fn route_format_for(depth: u8) -> Result<(u8, HwFormat), String> {
+    ROUTE_FRAME_FORMATS
+        .iter()
+        .copied()
+        .find(|(bits, _)| depth <= *bits)
+        .ok_or_else(|| {
+            let offered = ROUTE_FRAME_FORMATS
+                .iter()
+                .map(|(bits, format)| format!("{format:?} ({bits} bit)"))
+                .collect::<Vec<_>>()
+                .join(" and ");
+            format!("hwmedia route turns frames into {offered}, this stream is {depth} bit")
+        })
+}
+
+fn cpu_format_for(bit_depth: u8) -> HwFormat {
+    route_format_for(bit_depth).map_or(HwFormat::P010, |(_, format)| format)
+}
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn output_for(_bit_depth: u8, _native_frames: bool) -> OutputPreference {
+fn output_for(bit_depth: u8, _native_frames: bool) -> OutputPreference {
+    let sixteen_bit_planes =
+        crate::capabilities::opened_gpu().is_some_and(|g| g.texture_format_16bit_norm);
+    if bit_depth > 8 && !sixteen_bit_planes {
+        return OutputPreference::Cpu(cpu_format_for(bit_depth));
+    }
     OutputPreference::Native
 }
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -51,11 +68,7 @@ fn output_for(bit_depth: u8, native_frames: bool) -> OutputPreference {
     if native_frames {
         return OutputPreference::Native;
     }
-    OutputPreference::Cpu(if bit_depth > 8 {
-        HwFormat::P010
-    } else {
-        HwFormat::Nv12
-    })
+    OutputPreference::Cpu(cpu_format_for(bit_depth))
 }
 
 use crate::annexb::{headers_of, AnnexB, NalCodec as Kind};
@@ -80,12 +93,7 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
         .as_ref()
         .map_or(0, |h| h.bit_depth)
         .max(stream.bit_depth.unwrap_or(8));
-    if depth > MAX_DEPTH {
-        return Err(format!(
-            "hwmedia route plays {MAX_DEPTH_LABEL} video, this stream is {depth} bit"
-        ));
-    }
-    let bit_depth = if depth > 8 { 10 } else { 8 };
+    let (bit_depth, _) = route_format_for(depth)?;
     let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
     let config = VideoDecoderConfig {
         codec: hw_codec(kind),
@@ -188,6 +196,7 @@ fn drm_pixel_format(fourcc: u32, modifier: u64) -> Option<PixelFormat> {
     }
     match &fourcc.to_le_bytes() {
         b"NV12" => Some(PixelFormat::Nv12),
+        b"P010" => Some(PixelFormat::P010),
         b"YU12" => Some(PixelFormat::Yuv420p),
         b"AR24" | b"XR24" => Some(PixelFormat::Bgra),
         b"AB24" | b"XB24" => Some(PixelFormat::Rgba),
@@ -248,13 +257,14 @@ fn native_surface(
                 .owner
                 .clone()
                 .ok_or_else(|| MediaError::Decode("native frame without an owner".into()))?;
+            let format = io_surface_pixel_format(surface)?;
             // SAFETY: the owner keeps the CVPixelBuffer, and with it the IOSurface, alive for the surface's lifetime.
             let surface = unsafe {
                 MacOSGpuSurface::new(
                     surface as *mut std::ffi::c_void,
                     width,
                     height,
-                    PixelFormat::Nv12,
+                    format,
                     None,
                     owner,
                 )
@@ -263,6 +273,29 @@ fn native_surface(
         }
         kind => Err(MediaError::Unsupported(format!(
             "hwmedia {kind:?} frames ({width}x{height}) are not imported on this platform yet"
+        ))),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn io_surface_pixel_format(handle: usize) -> Result<PixelFormat, MediaError> {
+    use objc2_core_video::{
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+    };
+    // SAFETY: the handle is a live IOSurfaceRef taken from a frame whose owner is still held.
+    let code = unsafe { &*(handle as *const objc2_io_surface::IOSurfaceRef) }.pixel_format();
+    #[allow(non_upper_case_globals)]
+    match code {
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        | kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => Ok(PixelFormat::Nv12),
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        | kCVPixelFormatType_420YpCbCr10BiPlanarFullRange => Ok(PixelFormat::P010),
+        other => Err(MediaError::Unsupported(format!(
+            "IOSurface pixel format {:?} has no lumina pixel format",
+            String::from_utf8_lossy(&other.to_be_bytes())
         ))),
     }
 }
@@ -515,5 +548,100 @@ impl VideoDecode for HwmediaVideoDecode {
         self.pending.clear();
         self.flush = None;
         self.draining = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media_backend::StreamKind;
+    use hwmedia::fake::{FakeBackend, Script};
+    use hwmedia::{Capabilities, CodecCaps, Implementation};
+
+    fn hevc(bit_depth: u8) -> StreamInfo {
+        StreamInfo {
+            index: 0,
+            kind: StreamKind::Video,
+            codec: "hevc".into(),
+            extradata: Vec::new(),
+            native: Default::default(),
+            profile: None,
+            bit_depth: Some(bit_depth),
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            bitmap_subtitle: false,
+            width: 3840,
+            height: 1604,
+            frame_rate: None,
+            pixel_aspect_ratio: None,
+            channels: 0,
+            sample_rate: 0,
+            bit_rate: 0,
+            time_base: (1, 90_000),
+            start_time: None,
+        }
+    }
+
+    fn provider_offering(depths: &[u8]) -> HwmediaVideoProvider {
+        let mut caps = Capabilities::empty("fake");
+        let mut entry = CodecCaps::new(
+            Media::Video,
+            Direction::Decode,
+            Codec::Hevc,
+            Implementation::Hardware,
+        );
+        entry.provider = "nvdec".into();
+        entry.bit_depths = depths.to_vec();
+        caps.entries.push(entry);
+        HwmediaVideoProvider::with_backend(FakeBackend::shared(Script::new(caps)))
+    }
+
+    #[test]
+    fn ten_bit_streams_follow_the_backend_capability_table() {
+        for (offered, depth, playable) in [
+            (&[8u8, 10][..], 10u8, true),
+            (&[8, 10], 8, true),
+            (&[8], 10, false),
+            (&[8], 8, true),
+            (&[10], 10, true),
+            (&[], 10, true),
+        ] {
+            let result = provider_offering(offered).supports(&hevc(depth));
+            assert_eq!(
+                result.is_ok(),
+                playable,
+                "offered {offered:?}, stream {depth} bit: {result:?}"
+            );
+            if let Err(why) = result {
+                assert!(why.contains("bit depth 10"), "{why}");
+            }
+        }
+    }
+
+    #[test]
+    fn route_frame_format_matches_the_planned_depth() {
+        for (depth, planned, format) in [
+            (8u8, 8u8, HwFormat::Nv12),
+            (9, 10, HwFormat::P010),
+            (10, 10, HwFormat::P010),
+        ] {
+            let Ok(plan) = plan_for(&hevc(depth)) else {
+                panic!("{depth} bit has no plan");
+            };
+            assert_eq!(plan.config.bit_depth, planned, "{depth} bit");
+            assert_eq!(cpu_format_for(plan.config.bit_depth), format, "{depth} bit");
+        }
+    }
+
+    #[test]
+    fn a_depth_beyond_every_route_format_names_the_formats_it_has() {
+        let result = provider_offering(&[8, 10, 12]).supports(&hevc(12));
+        assert_eq!(
+            result,
+            Err("hwmedia route turns frames into Nv12 (8 bit) and P010 (10 bit), this stream is 12 bit".to_string())
+        );
     }
 }

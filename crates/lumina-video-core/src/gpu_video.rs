@@ -678,18 +678,17 @@ impl VideoRenderer {
                 .map_err(err)?;
                 [t, dummy(), dummy()]
             }
-            PixelFormat::Nv12 => {
+            PixelFormat::Nv12 | PixelFormat::P010 => {
+                if surface.format == PixelFormat::P010 && !self.sixteen_bit_planes {
+                    return Err(GpuVideoError::Unsupported(
+                        "P010 IOSurface planes need TEXTURE_FORMAT_16BIT_NORM, which this device lacks".into(),
+                    ));
+                }
+                let [luma, chroma, _] = plane_formats(surface.format, false);
                 let (w, h) = (surface.width, surface.height);
                 // SAFETY: the surface's owner keeps the IOSurface alive.
                 let y = unsafe {
-                    zc::import_iosurface_plane(
-                        device,
-                        surface.io_surface,
-                        0,
-                        w,
-                        h,
-                        wgpu::TextureFormat::R8Unorm,
-                    )
+                    zc::import_iosurface_plane(device, surface.io_surface, 0, w, h, luma)
                 }
                 .map_err(err)?;
                 // SAFETY: the surface's owner keeps the IOSurface alive.
@@ -700,7 +699,7 @@ impl VideoRenderer {
                         1,
                         w.div_ceil(2),
                         h.div_ceil(2),
-                        wgpu::TextureFormat::Rg8Unorm,
+                        chroma,
                     )
                 }
                 .map_err(err)?;
@@ -854,7 +853,12 @@ impl VideoRenderer {
                 .map_err(err)?;
                 [t, dummy(), dummy()]
             }
-            PixelFormat::Nv12 | PixelFormat::Yuv420p => {
+            PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::P010 => {
+                if surface.format == PixelFormat::P010 && !self.sixteen_bit_planes {
+                    return Err(GpuVideoError::Unsupported(
+                        "P010 DMABuf planes need TEXTURE_FORMAT_16BIT_NORM, which this device lacks".into(),
+                    ));
+                }
                 let textures = if surface.is_single_fd {
                     unsafe {
                         zc::import_dmabuf_single_fd_multi_plane(
@@ -882,7 +886,9 @@ impl VideoRenderer {
                 .map_err(err)?;
                 let mut it = textures.into_iter();
                 match (surface.format, it.next(), it.next(), it.next()) {
-                    (PixelFormat::Nv12, Some(y), Some(uv), _) => [y, uv, dummy()],
+                    (PixelFormat::Nv12 | PixelFormat::P010, Some(y), Some(uv), _) => {
+                        [y, uv, dummy()]
+                    }
                     (PixelFormat::Yuv420p, Some(y), Some(u), Some(v)) => [y, u, v],
                     _ => return Err(GpuVideoError::Import("missing planes".into())),
                 }
@@ -890,8 +896,10 @@ impl VideoRenderer {
             PixelFormat::Rgb24 => {
                 return Err(GpuVideoError::Unsupported("rgb24 dmabuf".into()));
             }
-            PixelFormat::P010 | PixelFormat::Yuv420p10 => {
-                return Err(GpuVideoError::Unsupported("10 bit dmabuf import".into()));
+            PixelFormat::Yuv420p10 => {
+                return Err(GpuVideoError::Unsupported(
+                    "planar 10 bit dmabuf import".into(),
+                ));
             }
         };
         let mut texture = self.with_planes(
