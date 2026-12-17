@@ -2906,6 +2906,7 @@ version = "0.2.2"
 dependencies = [
  "android-activity",
  "ash",
+ "base64",
  "block2 0.6.2",
  "bytemuck",
  "cpal",
