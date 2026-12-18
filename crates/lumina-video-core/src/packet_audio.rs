@@ -341,7 +341,8 @@ impl PacketAudio {
     }
 
     pub fn clock_ready(&self) -> bool {
-        self.shared.decoded().feed.producer().flush_applied()
+        let decoded = self.shared.decoded();
+        decoded.feed.producer().flush_applied() && !decoded.feed.awaiting_first()
     }
 
     pub fn metrics(&self) -> crate::audio_ring_buffer::RingBufferMetrics {
@@ -704,6 +705,54 @@ mod tests {
         a.push(packet()).unwrap();
         settle(&a);
         assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn the_clock_is_not_ready_until_the_first_decoded_block_has_set_its_base() {
+        let (producer, _consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        struct Held(Arc<std::sync::atomic::AtomicBool>, bool);
+        impl AudioDecode for Held {
+            fn send(&mut self, _packet: &Packet) -> Result<(), MediaError> {
+                while self.0.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                self.1 = true;
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                Ok(if std::mem::take(&mut self.1) {
+                    Receive::Item(AudioSamples {
+                        data: vec![0.25; 1024 * 2],
+                        sample_rate: OUTPUT_RATE,
+                        channels: 2,
+                        pts: Duration::from_secs(1291),
+                    })
+                } else {
+                    Receive::NeedInput
+                })
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _sample_rate: u32) {}
+            fn set_output_channels(&mut self, _channels: u16) {}
+        }
+        let mut a = PacketAudio::new(
+            Box::new(Held(gate.clone(), false)),
+            producer,
+            AudioHandle::new(),
+            Box::new(Log::default()),
+        );
+        a.push(packet()).unwrap();
+        a.start();
+        assert!(
+            !a.clock_ready(),
+            "a clock with no audio base would time the first video frames wrongly"
+        );
+        gate.store(false, std::sync::atomic::Ordering::Release);
+        settle(&a);
+        assert!(a.clock_ready());
+        assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_secs(1291)));
     }
 
     #[test]
