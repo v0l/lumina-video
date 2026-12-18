@@ -9,6 +9,56 @@ pub const UNBOUNDED: u32 = u32::MAX;
     target_os = "android",
     target_os = "ios"
 ))]
+pub fn deinterlace_caps_unmeasured(device: &wgpu::Device) -> crate::playback_plan::DeinterlaceCaps {
+    crate::playback_plan::DeinterlaceCaps {
+        sampled_textures_per_stage: device.limits().max_sampled_textures_per_shader_stage,
+        adaptive_ms_per_megapixel: None,
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn deinterlace_caps(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+) -> crate::playback_plan::DeinterlaceCaps {
+    let mut caps = deinterlace_caps_unmeasured(device);
+    if caps.sampled_textures_per_stage < crate::playback_plan::FIELD_TEXTURES {
+        return caps;
+    }
+    let measured = crate::gpu_video::VideoRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm)
+        .and_then(|r| {
+            r.measure_field_ms(
+                device,
+                queue,
+                width,
+                height,
+                crate::playback_plan::DeinterlaceMethod::MotionAdaptive,
+            )
+        });
+    match measured {
+        Ok(ms) => {
+            let megapixels =
+                f64::from(width) * f64::from(height) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
+            caps.adaptive_ms_per_megapixel = (megapixels > 0.0).then(|| ms / megapixels);
+        }
+        Err(e) => tracing::warn!("deinterlace cost not measured: {e}"),
+    }
+    caps
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
 pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playback_plan::GpuCaps {
     let features = device.features();
     let rgb10 = adapter
@@ -50,7 +100,7 @@ pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64,
     let took = pass
         .measure(device, queue, layout, side, side, WideSamples::for_device(device))
         .map_err(|e| e.to_string())?;
-    let megapixels = f64::from(side) * f64::from(side) / MEASURE_PIXELS_PER_MEGAPIXEL;
+    let megapixels = f64::from(side) * f64::from(side) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
     Ok(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels)
 }
 
@@ -83,8 +133,6 @@ pub fn gpu_caps_measured(
 const MEASURE_SIDE_DIVISOR: u32 = 4;
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 const MEASURE_BIT_DEPTH: u8 = 10;
-#[cfg(all(target_os = "linux", feature = "hwmedia"))]
-const MEASURE_PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 const MEASURE_MS_PER_SECOND: f64 = 1000.0;
 
@@ -428,7 +476,7 @@ mod tests {
                 width,
                 height,
                 frame_rate: 23.976,
-                interlaced: false,
+                field_order: FieldOrder::Progressive,
                 colour: ColourInfo {
                     bit_depth,
                     ..Default::default()
@@ -467,6 +515,7 @@ mod tests {
             preferred_language: None,
             buffer_history: Default::default(),
             decoders_not_offered: decoders_not_offered(caps, absent),
+            deinterlacer: Default::default(),
         }
     }
 

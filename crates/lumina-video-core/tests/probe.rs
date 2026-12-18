@@ -46,6 +46,103 @@ fn av_clip(tag: &str, seconds: u32) -> Option<std::path::PathBuf> {
     ok.then_some(path)
 }
 
+fn interlaced_clip(tag: &str, seconds: u32) -> Option<std::path::PathBuf> {
+    let path =
+        std::env::temp_dir().join(format!("lumina-probe-i25-{tag}-{}.ts", std::process::id()));
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!("testsrc2=s=320x180:r=50:d={seconds}"))
+        .args(["-vf", "tinterlace=mode=interleave_top,setfield=tff"])
+        .args([
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-flags",
+            "+ildct+ilme",
+            "-x264-params",
+            "tff=1",
+        ])
+        .arg(&path)
+        .status()
+        .ok()?
+        .success();
+    ok.then_some(path)
+}
+
+#[test]
+fn check_of_an_interlaced_clip_times_each_stage_and_counts_frames_once_and_fields_twice() {
+    lavapipe();
+    let Some(clip) = interlaced_clip("stages", 3) else {
+        common::fixture_failed("ffmpeg could not make the interlaced clip");
+        return;
+    };
+    let report = check(
+        clip.to_str().unwrap(),
+        &CheckOptions {
+            probe: ProbeOptions {
+                output_size: Some((160, 90)),
+                ..masked()
+            },
+            seconds: 2.0,
+            null_audio: true,
+            software: true,
+            pause_for: None,
+            prepared: false,
+        },
+    )
+    .expect("check");
+    let j = &report.json;
+    assert_eq!(
+        j["plan"]["video"]["deinterlace"]["first_field"], "top",
+        "{j}"
+    );
+    for stage in [
+        "pull_ms",
+        "import_ms",
+        "first_field_ms",
+        "second_field_ms",
+        "present_ms",
+    ] {
+        assert!(
+            j["stage_timings_ms"][stage]["frames"].as_u64().unwrap_or(0) > 0,
+            "{stage} has no samples: {j}"
+        );
+    }
+    let shown = j["video"]["frames_shown"].as_u64().unwrap();
+    let decoded = j["video"]["frames_decoded"].as_u64().unwrap();
+    let fields = &j["deinterlace"]["fields"];
+    assert_eq!(
+        j["deinterlace"]["route"], "Direct",
+        "a downscaled field is drawn at the output size: {j}"
+    );
+    let fields_shown = fields["fields_shown"].as_u64().unwrap();
+    let missed = fields["second_fields_missed"].as_u64().unwrap();
+    assert!(shown <= decoded, "{j}");
+    assert!(
+        (2 * shown - 1..=2 * shown).contains(&(fields_shown + missed)),
+        "{j}"
+    );
+    assert_eq!(
+        j["deinterlace"]["output_size"],
+        serde_json::json!([160, 90]),
+        "{j}"
+    );
+    assert!(
+        j["gpu_validation_errors"].as_array().unwrap().is_empty(),
+        "{j}"
+    );
+    let _ = std::fs::remove_file(clip);
+}
+
 #[test]
 fn prepared_check_times_prepare_and_start_apart_with_no_sound_before_start() {
     lavapipe();

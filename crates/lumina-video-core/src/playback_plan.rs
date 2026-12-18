@@ -43,7 +43,7 @@ pub const DMABUF: &str = "DmaBuf";
 pub const CUDA_DEVICE: &str = "CudaDevice";
 pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
 
-const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
+pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 const MS_PER_SECOND: f64 = 1000.0;
 
 pub fn detile_refusal(
@@ -160,13 +160,51 @@ pub struct SinkRange {
     pub buffer_frames: Option<(u32, u32)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldOrder {
+    #[default]
+    Unknown,
+    Progressive,
+    TopFirst,
+    BottomFirst,
+}
+
+impl FieldOrder {
+    pub fn interlaced(self) -> bool {
+        matches!(self, FieldOrder::TopFirst | FieldOrder::BottomFirst)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeinterlaceMethod {
+    Bob,
+    MotionAdaptive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deinterlace {
+    None,
+    Fields {
+        method: DeinterlaceMethod,
+        bottom_first: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DeinterlaceCaps {
+    pub sampled_textures_per_stage: u32,
+    pub adaptive_ms_per_megapixel: Option<f64>,
+}
+
+pub use crate::video::{FIELDS_PER_FRAME, FIELD_TEXTURES};
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoSource {
     pub codec: String,
     pub width: u32,
     pub height: u32,
     pub frame_rate: f32,
-    pub interlaced: bool,
+    pub field_order: FieldOrder,
     pub colour: ColourInfo,
 }
 
@@ -190,6 +228,7 @@ pub struct PlaybackInputs {
     pub preferred_language: Option<String>,
     pub buffer_history: crate::audio_buffer::BufferHistory,
     pub decoders_not_offered: Vec<Rejected>,
+    pub deinterlacer: DeinterlaceCaps,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,7 +254,7 @@ pub struct Refusal {
 pub struct VideoPlan {
     pub decoder: DecoderCaps,
     pub frames: FrameRoute,
-    pub deinterlace: bool,
+    pub deinterlace: Deinterlace,
     pub planes: [PlaneFormat; 2],
     pub texture_bit_depth: u8,
     pub colour_path: ColourPath,
@@ -412,16 +451,76 @@ fn plan_video(
         });
     }
     let refresh_mhz = pick_refresh(v.frame_rate, &inputs.display.refresh_mhz, rejected);
+    let deinterlace = plan_deinterlace(v, &inputs.deinterlacer, &inputs.gpu.name, rejected);
     Ok(VideoPlan {
         decoder,
         frames,
-        deinterlace: v.interlaced,
+        deinterlace,
         planes,
         texture_bit_depth,
         colour_path,
         render,
         refresh_mhz,
     })
+}
+
+pub fn plan_deinterlace(
+    v: &VideoSource,
+    caps: &DeinterlaceCaps,
+    gpu: &str,
+    rejected: &mut Vec<Rejected>,
+) -> Deinterlace {
+    let mut reject = |method: &str, reason: String| {
+        rejected.push(Rejected {
+            stage: "deinterlace",
+            option: method.into(),
+            reason,
+        })
+    };
+    let bottom_first = match v.field_order {
+        FieldOrder::Progressive => return Deinterlace::None,
+        FieldOrder::Unknown => {
+            reject(
+                "bob",
+                "the stream does not state a field order, it is shown as progressive".into(),
+            );
+            return Deinterlace::None;
+        }
+        FieldOrder::TopFirst => false,
+        FieldOrder::BottomFirst => true,
+    };
+    if caps.sampled_textures_per_stage < FIELD_TEXTURES {
+        reject(
+            "bob",
+            format!(
+                "{gpu} samples {} textures per shader stage, the field pass needs {FIELD_TEXTURES}",
+                caps.sampled_textures_per_stage
+            ),
+        );
+        return Deinterlace::None;
+    }
+    let fields = |method| Deinterlace::Fields {
+        method,
+        bottom_first,
+    };
+    if let Some(rate) = caps
+        .adaptive_ms_per_megapixel
+        .filter(|_| v.frame_rate > 0.0)
+    {
+        let cost = rate * f64::from(v.width) * f64::from(v.height) / PIXELS_PER_MEGAPIXEL;
+        let budget = MS_PER_SECOND / (f64::from(v.frame_rate) * f64::from(FIELDS_PER_FRAME));
+        if cost > budget {
+            reject(
+                "motion adaptive",
+                format!(
+                    "a {}x{} field takes {cost:.1} ms on {gpu}, longer than the {budget:.1} ms field interval",
+                    v.width, v.height
+                ),
+            );
+            return fields(DeinterlaceMethod::Bob);
+        }
+    }
+    fields(DeinterlaceMethod::MotionAdaptive)
 }
 
 fn pick_decoder(

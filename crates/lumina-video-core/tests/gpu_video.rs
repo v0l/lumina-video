@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use lumina_video_core::gpu_video::{ColorParams, Placement, VideoRenderer};
 use lumina_video_core::media_info::AspectMode;
+use lumina_video_core::playback_plan::DeinterlaceMethod;
 use lumina_video_core::player::CorePlayer;
 use lumina_video_core::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoState};
 
@@ -625,6 +626,131 @@ fn cpu_nv12_frame_renders_expected_colour_on_callers_device() {
         .expect("import");
     let px = render_pixel(&device, &queue, &renderer, &tex);
     assert!(close(px, [255, 0, 0], 12), "got {px:?}");
+}
+
+fn striped_fields_frame(w: u32, h: u32, top: u8, bottom: u8) -> DecodedFrame {
+    let mut y = vec![0u8; (w * h) as usize];
+    for (row, line) in y.chunks_mut(w as usize).enumerate() {
+        line.fill(if row % 2 == 0 { top } else { bottom });
+    }
+    let chroma = || Plane {
+        data: vec![128; (w / 2 * h / 2) as usize],
+        stride: (w / 2) as usize,
+    };
+    DecodedFrame::Cpu(CpuFrame::new(
+        PixelFormat::Yuv420p,
+        w,
+        h,
+        vec![
+            Plane {
+                data: y,
+                stride: w as usize,
+            },
+            chroma(),
+            chroma(),
+        ],
+    ))
+}
+
+fn row_values(data: &[u8], x: u32) -> Vec<u8> {
+    (0..SIZE).map(|y| pixel_at(data, x, y)[1]).collect()
+}
+
+#[test]
+fn each_field_of_a_striped_frame_fills_the_picture_with_its_own_lines_on_both_routes() {
+    let Some((device, queue)) = headless_device() else {
+        eprintln!("no lavapipe adapter, skipping");
+        return;
+    };
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    renderer.set_color_params(&queue, ColorParams::default());
+    let frame = striped_fields_frame(SIZE, SIZE, 235, 16);
+    let tex = renderer
+        .import_frame(&device, &queue, &frame, None)
+        .expect("import");
+    let moved = striped_fields_frame(SIZE, SIZE, 16, 235);
+    let moved = renderer
+        .import_frame(&device, &queue, &moved, None)
+        .expect("import");
+    for method in [DeinterlaceMethod::Bob, DeinterlaceMethod::MotionAdaptive] {
+        for bottom_first in [false, true] {
+            let pair = renderer
+                .field_pair(&device, &queue, &tex, Some(&moved), method, bottom_first)
+                .expect("field pair");
+            let picture = renderer.field_picture(&device, &pair);
+            for second in [false, true] {
+                let shows_top_lines = bottom_first == second;
+                let want: u8 = if shows_top_lines { 255 } else { 0 };
+                let direct = render_target(&device, &queue, |pass| {
+                    renderer.draw_field(pass, &pair, second)
+                });
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_field_picture(&mut enc, &pair, second, &picture);
+                queue.submit([enc.finish()]);
+                let via_picture =
+                    render_target(&device, &queue, |pass| renderer.draw(pass, &picture));
+                for (route, data) in [("direct", &direct), ("picture", &via_picture)] {
+                    let rows = row_values(data, SIZE / 2);
+                    assert!(
+                        rows.iter()
+                            .all(|v| (i32::from(*v) - i32::from(want)).abs() <= 2),
+                        "{method:?} bottom_first={bottom_first} second={second} {route}: {rows:?}"
+                    );
+                }
+            }
+        }
+    }
+    let still = renderer
+        .field_pair(
+            &device,
+            &queue,
+            &tex,
+            Some(&tex),
+            DeinterlaceMethod::MotionAdaptive,
+            false,
+        )
+        .expect("field pair");
+    let woven = render_target(&device, &queue, |pass| {
+        renderer.draw_field(pass, &still, false)
+    });
+    let rows = row_values(&woven, SIZE / 2);
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(y, v)| *v == if y % 2 == 0 { 255 } else { 0 }),
+        "a still picture keeps both fields under motion adaptive: {rows:?}"
+    );
+}
+
+#[test]
+fn the_field_route_draws_at_the_output_size_unless_a_source_sized_picture_shades_fewer_pixels() {
+    use lumina_video_core::gpu_video::{field_route, FieldRoute, FIELD_TAPS_PER_OUTPUT_PIXEL};
+    let sides = [1u32, 90, 180, 320, 540, 720, 1080, 1920, 2160, 3840];
+    for sw in sides {
+        for sh in sides {
+            for tw in sides {
+                for th in sides {
+                    let source = u64::from(sw) * u64::from(sh);
+                    let target = u64::from(tw) * u64::from(th);
+                    let direct = target * FIELD_TAPS_PER_OUTPUT_PIXEL;
+                    let picture = source + target;
+                    let want = if direct <= picture {
+                        FieldRoute::Direct
+                    } else {
+                        FieldRoute::Picture
+                    };
+                    assert_eq!(
+                        field_route((sw, sh), (tw, th)),
+                        want,
+                        "{sw}x{sh} into {tw}x{th}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(field_route((1920, 1080), (320, 180)), FieldRoute::Direct);
+    assert_eq!(field_route((1920, 1080), (1920, 1080)), FieldRoute::Picture);
+    assert_eq!(field_route((720, 576), (3840, 2160)), FieldRoute::Picture);
 }
 
 #[test]

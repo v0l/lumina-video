@@ -44,6 +44,15 @@ pub struct ShownReading {
     pub unexpected_held: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FieldReading {
+    pub fields_shown: u64,
+    pub fields_missed: u64,
+    pub interval_p50_ms: f32,
+    pub interval_p95_ms: f32,
+    pub interval_max_ms: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HeldFrame {
     pub pts_s: f64,
@@ -84,6 +93,11 @@ pub struct VideoPresentMeter {
     pub held_frames: Vec<HeldFrame>,
     source_fps: Option<f32>,
     refresh_hz: Option<f32>,
+    fields_shown: u64,
+    fields_missed: u64,
+    second_field_of: Option<u64>,
+    last_field_at: Option<f64>,
+    field_intervals: std::collections::VecDeque<(f64, f32)>,
 }
 
 impl VideoPresentMeter {
@@ -106,6 +120,36 @@ impl VideoPresentMeter {
 
     pub fn drawn(&mut self, serial: u64, now: f64) {
         self.drawn_frame(serial, now, None);
+    }
+
+    pub fn drawn_field(&mut self, serial: u64, second: bool, now: f64, due: Option<(f64, f64)>) {
+        if second {
+            if self.last_serial != Some(serial) || self.second_field_of == Some(serial) {
+                return;
+            }
+            self.second_field_of = Some(serial);
+        } else {
+            if self.last_serial == Some(serial) {
+                return;
+            }
+            if self.last_serial.is_some() && self.second_field_of != self.last_serial {
+                self.fields_missed += 1;
+            }
+            self.drawn_frame(serial, now, due);
+        }
+        self.fields_shown += 1;
+        if let Some(t) = self.last_field_at {
+            self.field_intervals
+                .push_back((now, ((now - t) * 1000.0) as f32));
+        }
+        while self
+            .field_intervals
+            .front()
+            .is_some_and(|(t, _)| now - t > SHOWN_WINDOW_SECS)
+        {
+            self.field_intervals.pop_front();
+        }
+        self.last_field_at = Some(now);
     }
 
     pub fn drawn_frame(&mut self, serial: u64, now: f64, due: Option<(f64, f64)>) {
@@ -140,6 +184,21 @@ impl VideoPresentMeter {
         self.shown += 1;
         self.last_serial = Some(serial);
         self.last_at = Some(now);
+    }
+
+    pub fn field_reading(&self) -> Option<FieldReading> {
+        if self.fields_shown == 0 {
+            return None;
+        }
+        let ms: Vec<f32> = self.field_intervals.iter().map(|(_, v)| *v).collect();
+        let stats = (!ms.is_empty()).then(|| wait_stats(&ms));
+        Some(FieldReading {
+            fields_shown: self.fields_shown,
+            fields_missed: self.fields_missed,
+            interval_p50_ms: stats.map(|s| s.median_ms).unwrap_or(0.0),
+            interval_p95_ms: stats.map(|s| s.p95_ms).unwrap_or(0.0),
+            interval_max_ms: ms.iter().copied().fold(0.0, f32::max),
+        })
     }
 
     pub fn reading(&self, decoded: u64) -> Option<ShownReading> {
@@ -261,6 +320,44 @@ mod tests {
         assert!(
             (h.late_ms - 100.0).abs() < 0.1 && (h.pts_s - 0.4).abs() < 1e-9,
             "{h:?}"
+        );
+    }
+
+    #[test]
+    fn a_field_paced_source_counts_each_frame_once_and_both_fields() {
+        let mut m = VideoPresentMeter::default();
+        m.set_source_fps(Some(25.0));
+        for serial in 1..=50u64 {
+            let at = serial as f64 * 0.040;
+            m.drawn_field(serial, false, at, None);
+            m.drawn_field(serial, true, at + 0.020, None);
+        }
+        let r = m.reading(50).unwrap();
+        let f = m.field_reading().unwrap();
+        assert_eq!(
+            (r.shown, f.fields_shown, r.unseen, r.held),
+            (50, 100, 0, 0),
+            "{r:?}"
+        );
+        assert!((r.interval_p95_ms - 40.0).abs() < 0.5, "{r:?}");
+        assert!((f.interval_p95_ms - 20.0).abs() < 0.5, "{f:?}");
+    }
+
+    #[test]
+    fn a_missed_second_field_is_counted_and_the_frame_still_once() {
+        let mut m = VideoPresentMeter::default();
+        m.set_source_fps(Some(25.0));
+        m.drawn_field(1, false, 0.0, None);
+        m.drawn_field(1, true, 0.020, None);
+        m.drawn_field(2, false, 0.040, None);
+        m.drawn_field(3, false, 0.080, None);
+        m.drawn_field(3, true, 0.100, None);
+        let r = m.reading(3).unwrap();
+        let f = m.field_reading().unwrap();
+        assert_eq!(
+            (r.shown, f.fields_shown, f.fields_missed),
+            (3, 5, 1),
+            "{f:?}"
         );
     }
 

@@ -37,6 +37,8 @@ pub struct ProbeOptions {
     pub sink_max_channels: Option<u32>,
     pub start_secs: f64,
     pub variant_height: Option<u32>,
+    pub output_size: Option<(u32, u32)>,
+    pub field_route: Option<crate::gpu_video::FieldRoute>,
     pub null_audio_frames: Option<u32>,
 }
 
@@ -445,11 +447,13 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         width: s.width,
         height: s.height,
         frame_rate: s.frame_rate.unwrap_or(0.0),
-        interlaced: false,
+        field_order: crate::ffmpeg_media::stream_field_order(s),
         colour: colour.clone().unwrap_or_default(),
     });
-    if video.is_some() {
-        notes.push("interlace: the container does not say, planned as progressive".into());
+    if let Some(v) = &video {
+        if v.field_order == crate::playback_plan::FieldOrder::Unknown {
+            notes.push("interlace: the container does not say, planned as progressive".into());
+        }
     }
     let tracks: Vec<TrackDesc> = info
         .streams_of(StreamKind::Audio)
@@ -473,6 +477,10 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let (adapter, device, queue) = open_gpu(&instance, None, &options.selection)
         .map_err(|e| format!("gpu: {e}"))?;
     let gpu = crate::capabilities::gpu_caps_measured(&adapter, &device, &queue);
+    let deinterlacer = match video.as_ref().filter(|v| v.field_order.interlaced()) {
+        Some(v) => crate::capabilities::deinterlace_caps(&device, &queue, v.width, v.height),
+        None => crate::capabilities::deinterlace_caps_unmeasured(&device),
+    };
     let display = pick_display(options, video.as_ref(), &mut notes);
     let (mut sink, sink_unread) = match pick_sink(&mut notes) {
         Ok(r) => (r, None),
@@ -521,6 +529,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             preferred_language: options.preferred_language.clone(),
             buffer_history: crate::audio_buffer::load_history(options.audio_history.as_deref()),
             decoders_not_offered,
+            deinterlacer,
         },
         colour,
         notes,
@@ -528,13 +537,29 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
 }
 
 
+fn deinterlace_json(d: crate::playback_plan::Deinterlace) -> Value {
+    match d {
+        crate::playback_plan::Deinterlace::None => json!("none"),
+        crate::playback_plan::Deinterlace::Fields {
+            method,
+            bottom_first,
+        } => json!({
+            "method": match method {
+                crate::playback_plan::DeinterlaceMethod::Bob => "bob",
+                crate::playback_plan::DeinterlaceMethod::MotionAdaptive => "motion adaptive",
+            },
+            "first_field": if bottom_first { "bottom" } else { "top" },
+        }),
+    }
+}
+
 fn plan_json(p: &PlaybackPlan) -> Value {
     json!({
         "video": p.video.as_ref().map(|v| match v {
             Ok(v) => json!({
                 "decoder": dec_json(&v.decoder),
                 "frames": format!("{:?}", v.frames),
-                "deinterlace": v.deinterlace,
+                "deinterlace": deinterlace_json(v.deinterlace),
                 "planes": format!("{:?}", v.planes),
                 "texture_bit_depth": v.texture_bit_depth,
                 "colour_path": format!("{:?}", v.colour_path),
@@ -897,7 +922,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         });
     }
     let instance = wgpu::Instance::default();
-    let (_adapter, device, queue) = open_gpu(&instance, None, &options.probe.selection)
+    let (adapter, device, queue) = open_gpu(&instance, None, &options.probe.selection)
         .map_err(|e| format!("gpu: {e}"))?;
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = errors.clone();
@@ -943,27 +968,31 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     if let Some(p) = params {
         renderer.set_color_params(&queue, p);
     }
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("probe target"),
-        size: wgpu::Extent3d {
-            width: 64,
-            height: 64,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
+    let target = ProbeTarget::new(
+        &device,
+        options.probe.output_size.unwrap_or(PROBE_TARGET_SIZE),
+    );
+    let deinterlace = match &planned.video {
+        Some(Ok(v)) => v.deinterlace,
+        _ => crate::playback_plan::Deinterlace::None,
+    };
+    let field_route = options.probe.field_route.unwrap_or_else(|| {
+        let source = probed
+            .inputs
+            .video
+            .as_ref()
+            .map_or((0, 0), |v| (v.width, v.height));
+        let [w, h] = target.size();
+        crate::gpu_video::field_route(source, (w, h))
     });
-    let view = target.create_view(&Default::default());
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: 64 * 4 * 64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
+    let mut fields = FieldPresenter {
+        renderer: &renderer,
+        device: &device,
+        queue: &queue,
+        target: &target,
+        route: field_route,
+        picture: None,
+    };
     let mut meter = VideoPresentMeter::default();
     meter.set_source_fps(player.frame_rate());
     if let Some(mhz) = planned
@@ -985,10 +1014,22 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut failure: Option<String> = None;
     let mut centre: Option<[u8; 4]> = None;
     let mut reuse = None;
+    let mut previous: Option<crate::gpu_video::VideoTexture> = None;
+    let mut pending_second: Option<(crate::gpu_video::FieldPair, u64, Instant)> = None;
+    let field_interval = player.frame_rate().filter(|f| *f > 0.0).map(|f| {
+        Duration::from_secs_f64(
+            1.0 / (f64::from(f) * f64::from(crate::playback_plan::FIELDS_PER_FRAME)),
+        )
+    });
     let mut zero_copy_frames = 0u64;
+    let mut pull_ms: Vec<f64> = Vec::new();
     let mut import_ms: Vec<f64> = Vec::new();
     let mut detile_ms: Vec<f64> = Vec::new();
     let mut render_ms: Vec<f64> = Vec::new();
+    let mut first_field_ms: Vec<f64> = Vec::new();
+    let mut second_field_ms: Vec<f64> = Vec::new();
+    let mut present_ms: Vec<f64> = Vec::new();
+    let mut field_failure: Option<String> = None;
     let mut copied_frames = 0u64;
     let mut last_pts = Duration::ZERO;
     let mut tap = player.audio_tap(TAP_CAPACITY_FRAMES);
@@ -1013,10 +1054,23 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             failure = Some(format!("playback: {e:?}"));
             break;
         }
+        if let Some((pair, serial, due)) = pending_second.take() {
+            if Instant::now() >= due {
+                let field = fields.show(&pair, true);
+                second_field_ms.push(field.field_ms);
+                present_ms.push(field.present_ms);
+                centre = field.centre.or(centre);
+                meter.drawn_field(serial, true, play_start.elapsed().as_secs_f64(), None);
+            } else {
+                pending_second = Some((pair, serial, due));
+            }
+        }
+        let pull_started = Instant::now();
         let Some(frame) = player.poll_new_frame() else {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         };
+        pull_ms.push(pull_started.elapsed().as_secs_f64() * 1000.0);
         if first_frame_ms.is_none() {
             first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1036,56 +1090,51 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 } else {
                     copied_frames += 1;
                 }
-                let mut enc = device.create_command_encoder(&Default::default());
-                {
-                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: None,
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view: &view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-                    renderer.draw(&mut pass, &tex);
+                let serial = player.scheduler().frame_serial();
+                let due = Some((frame.pts.as_secs_f64(), player.position().as_secs_f64()));
+                let pair = match deinterlace {
+                    crate::playback_plan::Deinterlace::Fields {
+                        method,
+                        bottom_first,
+                    } => match renderer.field_pair(
+                        &device,
+                        &queue,
+                        &tex,
+                        previous.as_ref(),
+                        method,
+                        bottom_first,
+                    ) {
+                        Ok(pair) => Some(pair),
+                        Err(e) => {
+                            field_failure.get_or_insert_with(|| e.to_string());
+                            None
+                        }
+                    },
+                    crate::playback_plan::Deinterlace::None => None,
+                };
+                match pair {
+                    Some(pair) => {
+                        let field = fields.show(&pair, false);
+                        first_field_ms.push(field.field_ms);
+                        present_ms.push(field.present_ms);
+                        centre = field.centre.or(centre);
+                        meter.drawn_field(serial, false, play_start.elapsed().as_secs_f64(), due);
+                        pending_second = field_interval.map(|i| (pair, serial, Instant::now() + i));
+                    }
+                    None => {
+                        let present_started = Instant::now();
+                        centre = target
+                            .present(&device, &queue, |pass| renderer.draw(pass, &tex))
+                            .or(centre);
+                        present_ms.push(present_started.elapsed().as_secs_f64() * 1000.0);
+                        meter.drawn_frame(serial, play_start.elapsed().as_secs_f64(), due);
+                    }
                 }
-                enc.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &target,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer: &readback,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(64 * 4),
-                            rows_per_image: Some(64),
-                        },
-                    },
-                    wgpu::Extent3d {
-                        width: 64,
-                        height: 64,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                queue.submit([enc.finish()]);
-                meter.drawn_frame(
-                    player.scheduler().frame_serial(),
-                    play_start.elapsed().as_secs_f64(),
-                    Some((frame.pts.as_secs_f64(), player.position().as_secs_f64())),
-                );
-                centre = read_centre(&device, &readback);
                 render_ms.push(render_started.elapsed().as_secs_f64() * 1000.0);
-                reuse = Some(tex);
+                reuse = match deinterlace {
+                    crate::playback_plan::Deinterlace::None => Some(tex),
+                    crate::playback_plan::Deinterlace::Fields { .. } => previous.replace(tex),
+                };
             }
             Err(e) => {
                 failure = Some(format!("render: {e}"));
@@ -1104,6 +1153,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         json: json!({
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
+            "adapter": {
+                "name": adapter.get_info().name,
+                "pci_bus": adapter.get_info().device_pci_bus_id,
+                "backend": format!("{:?}", adapter.get_info().backend),
+            },
             "opened_ms": opened_ms,
             "open_phases_ms": {
                 "open_master": hls.as_ref().map(|h| h.master_fetch_ms),
@@ -1128,9 +1182,27 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "first_frame_ms": first_frame_ms,
             "last_pts_s": last_pts.as_secs_f64(),
             "stage_timings_ms": {
+                "pull_ms": percentiles(&pull_ms),
                 "import_ms": percentiles(&import_ms),
                 "detile_ms": percentiles(&detile_ms),
+                "first_field_ms": percentiles(&first_field_ms),
+                "second_field_ms": percentiles(&second_field_ms),
+                "present_ms": percentiles(&present_ms),
                 "render_ms": percentiles(&render_ms),
+            },
+            "deinterlace": {
+                "plan": deinterlace_json(deinterlace),
+                "route": matches!(deinterlace, crate::playback_plan::Deinterlace::Fields { .. })
+                    .then(|| format!("{field_route:?}")),
+                "output_size": target.size(),
+                "fields": meter.field_reading().map(|f| json!({
+                    "fields_shown": f.fields_shown,
+                    "second_fields_missed": f.fields_missed,
+                    "interval_p50_ms": f.interval_p50_ms,
+                    "interval_p95_ms": f.interval_p95_ms,
+                    "interval_max_ms": f.interval_max_ms,
+                })),
+                "failure": field_failure,
             },
             "video": shown.map(|s| json!({
                 "frames_decoded": s.decoded,
@@ -1278,10 +1350,170 @@ fn read_centre(device: &wgpu::Device, readback: &wgpu::Buffer) -> Option<[u8; 4]
     device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
     rx.recv().ok()?.ok()?;
     let data = slice.get_mapped_range().ok()?;
-    let at = (32 * 64 + 32) * 4;
-    let px = [data[at], data[at + 1], data[at + 2], data[at + 3]];
+    let px = [*data.first()?, *data.get(1)?, *data.get(2)?, *data.get(3)?];
     drop(data);
     readback.unmap();
     Some(px)
+}
+
+const PROBE_TARGET_SIZE: (u32, u32) = (64, 64);
+
+struct ProbeTarget {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    readback: wgpu::Buffer,
+}
+
+impl ProbeTarget {
+    fn new(device: &wgpu::Device, (width, height): (u32, u32)) -> ProbeTarget {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("probe target"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("probe centre pixel"),
+            size: u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        ProbeTarget {
+            texture,
+            view,
+            readback,
+        }
+    }
+
+    fn size(&self) -> [u32; 2] {
+        [self.texture.width(), self.texture.height()]
+    }
+
+    fn present(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        draw: impl FnOnce(&mut wgpu::RenderPass<'_>),
+    ) -> Option<[u8; 4]> {
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("probe present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            draw(&mut pass);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: self.texture.width() / 2,
+                    y: self.texture.height() / 2,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        read_centre(device, &self.readback)
+    }
+}
+
+struct FieldShown {
+    field_ms: f64,
+    present_ms: f64,
+    centre: Option<[u8; 4]>,
+}
+
+struct FieldPresenter<'a> {
+    renderer: &'a crate::gpu_video::VideoRenderer,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    target: &'a ProbeTarget,
+    route: crate::gpu_video::FieldRoute,
+    picture: Option<crate::gpu_video::VideoTexture>,
+}
+
+impl FieldPresenter<'_> {
+    fn show(&mut self, pair: &crate::gpu_video::FieldPair, second: bool) -> FieldShown {
+        let (renderer, device, queue, target) =
+            (self.renderer, self.device, self.queue, self.target);
+        let started = Instant::now();
+        match self.route {
+            crate::gpu_video::FieldRoute::Direct => {
+                let centre = target.present(device, queue, |pass| {
+                    renderer.draw_field(pass, pair, second)
+                });
+                FieldShown {
+                    field_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    present_ms: 0.0,
+                    centre,
+                }
+            }
+            crate::gpu_video::FieldRoute::Picture => {
+                let stale = self
+                    .picture
+                    .as_ref()
+                    .is_none_or(|p| p.dimensions() != pair.dimensions());
+                if stale {
+                    self.picture = Some(renderer.field_picture(device, pair));
+                }
+                let Some(out) = self.picture.as_ref() else {
+                    return FieldShown {
+                        field_ms: 0.0,
+                        present_ms: 0.0,
+                        centre: None,
+                    };
+                };
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_field_picture(&mut enc, pair, second, out);
+                queue.submit([enc.finish()]);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let field_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let presented = Instant::now();
+                let centre = target.present(device, queue, |pass| renderer.draw(pass, out));
+                FieldShown {
+                    field_ms,
+                    present_ms: presented.elapsed().as_secs_f64() * 1000.0,
+                    centre,
+                }
+            }
+        }
+    }
 }
 
