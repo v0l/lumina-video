@@ -921,7 +921,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         });
     }
     let instance = wgpu::Instance::default();
-    let (_adapter, device, queue) = open_gpu(&instance, None, &options.probe.selection)
+    let (adapter, device, queue) = open_gpu(&instance, None, &options.probe.selection)
         .map_err(|e| format!("gpu: {e}"))?;
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = errors.clone();
@@ -1158,6 +1158,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         json: json!({
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
+            "adapter": {
+                "name": adapter.get_info().name,
+                "pci_bus": adapter.get_info().device_pci_bus_id,
+                "backend": format!("{:?}", adapter.get_info().backend),
+            },
             "opened_ms": opened_ms,
             "open_phases_ms": {
                 "open_master": hls.as_ref().map(|h| h.master_fetch_ms),
