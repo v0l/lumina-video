@@ -418,6 +418,12 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         if is_network_location(location) {
             options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
             options.set("timeout", NETWORK_READ_TIMEOUT_US);
+            if is_plain_http_location(location) {
+                options.set("reconnect", "1");
+                options.set("reconnect_on_network_error", "1");
+                options.set("reconnect_delay_max", "4");
+                options.set("reconnect_max_retries", "5");
+            }
         }
         if location.starts_with("data:") {
             options.set("allowed_extensions", "ALL");

@@ -14,6 +14,10 @@ pub const AVIO_BUFFER_BYTES: usize = 32 * 1024;
 
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
+const MAX_CONSECUTIVE_READ_FAILURES: u32 = 5;
+
+const RETRY_PAUSE: Duration = Duration::from_millis(200);
+
 #[derive(Debug)]
 pub enum RangedOpenError {
     Unsupported(String),
@@ -101,6 +105,7 @@ pub struct RangedHttp {
     read_timeout: Duration,
     cancel: Arc<AtomicBool>,
     requests: u64,
+    failures: u32,
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -144,6 +149,7 @@ impl RangedHttp {
             read_timeout,
             cancel,
             requests: 0,
+            failures: 0,
         };
         reader.open_first_window()?;
         Ok(reader)
@@ -338,22 +344,67 @@ impl Read for RangedHttp {
                 return Ok(n);
             }
             if self.window.as_ref().is_some_and(|w| self.pos >= w.ends_at) {
+                self.failures = 0;
                 self.finish_window();
             }
-            if self.window.is_none() {
-                self.open_window_at(self.pos)?;
+            if let Err(e) = self.fill_chunk() {
+                self.recover(e)?;
             }
-            match self.next_chunk()? {
-                Some(chunk) => self.chunk = chunk,
-                None => {
-                    let ended_early = self.window.as_ref().is_some_and(|w| self.pos < w.ends_at);
-                    self.window = None;
-                    if ended_early {
-                        return Err(io_error("the connection closed before the range ended"));
-                    }
+        }
+    }
+}
+
+impl RangedHttp {
+    fn fill_chunk(&mut self) -> io::Result<()> {
+        if self.window.is_none() {
+            self.open_window_at(self.pos)?;
+        }
+        match self.next_chunk()? {
+            Some(chunk) => {
+                self.chunk = chunk;
+            }
+            None => {
+                let ended_early = self.window.as_ref().is_some_and(|w| self.pos < w.ends_at);
+                self.window = None;
+                if ended_early {
+                    return Err(io_error("the connection closed before the range ended"));
                 }
             }
         }
+        Ok(())
+    }
+
+    fn recover(&mut self, error: io::Error) -> io::Result<()> {
+        if error.kind() == io::ErrorKind::Interrupted || self.cancel.load(Ordering::Acquire) {
+            return Err(error);
+        }
+        self.failures += 1;
+        if self.failures > MAX_CONSECUTIVE_READ_FAILURES {
+            tracing::error!(
+                "ranged http read at {} of {} bytes gave up after {} consecutive failures: {error}",
+                self.pos,
+                self.total,
+                self.failures - 1
+            );
+            return Err(error);
+        }
+        tracing::warn!(
+            "ranged http read failed at {} of {} bytes ({error}), retry {} of {}",
+            self.pos,
+            self.total,
+            self.failures,
+            MAX_CONSECUTIVE_READ_FAILURES
+        );
+        self.close_window();
+        let pause = RETRY_PAUSE * self.failures;
+        let resume = Instant::now() + pause;
+        while Instant::now() < resume {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            std::thread::sleep(CANCEL_POLL.min(pause));
+        }
+        Ok(())
     }
 }
 
@@ -414,6 +465,81 @@ mod tests {
         plan.record(FIRST * 4, ms(900), ms(950));
         assert_eq!(plan.ceiling(), Some(FIRST));
         assert_eq!(plan.window(FIRST * 3), FIRST * 3);
+    }
+
+    fn serve_ranges(body: Vec<u8>, cut_requests: Vec<usize>) -> u16 {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            let mut count = 0usize;
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { continue };
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let Some(range) = text.lines().find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_string)
+                }) else {
+                    continue;
+                };
+                let (a, b) = range.split_once('-').unwrap_or(("0", "0"));
+                let first: usize = a.trim().parse().unwrap_or(0);
+                let last: usize = b.trim().parse().unwrap_or(0).min(body.len() - 1);
+                let slice = &body[first..=last];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    slice.len()
+                );
+                count += 1;
+                let _ = socket.write_all(head.as_bytes());
+                if cut_requests.contains(&count) {
+                    let _ = socket.write_all(&slice[..slice.len() / 2]);
+                } else {
+                    let _ = socket.write_all(slice);
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_connection_cut_mid_window_does_not_end_the_read() {
+        let body: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8).collect();
+        let port = serve_ranges(body.clone(), vec![4, 6, 7]);
+        let mut reader = RangedHttp::open(
+            &format!("http://127.0.0.1:{port}/a.mp3"),
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("open");
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).expect("read to the end");
+        assert_eq!(got.len(), body.len());
+        assert!(got == body);
+    }
+
+    #[test]
+    fn a_connection_that_always_fails_ends_the_read_with_an_error() {
+        let body: Vec<u8> = vec![7; 900_000];
+        let port = serve_ranges(body, (2..200).collect());
+        let mut reader = RangedHttp::open(
+            &format!("http://127.0.0.1:{port}/a.mp3"),
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("open");
+        let mut got = Vec::new();
+        assert!(reader.read_to_end(&mut got).is_err());
     }
 
     #[test]
