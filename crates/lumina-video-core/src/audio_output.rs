@@ -27,6 +27,43 @@ pub fn set_host(id: Option<cpal::HostId>) {
     *PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()) = id;
 }
 
+static REJECTED_HOSTS: Mutex<Vec<cpal::HostId>> = Mutex::new(Vec::new());
+
+fn usable_host(wanted: cpal::HostId, available: &[cpal::HostId], rejected: &[cpal::HostId]) -> cpal::HostId {
+    if !rejected.contains(&wanted) {
+        return wanted;
+    }
+    available
+        .iter()
+        .copied()
+        .find(|h| !rejected.contains(h))
+        .unwrap_or(wanted)
+}
+
+fn reject(rejected: &mut Vec<cpal::HostId>, id: cpal::HostId, available: &[cpal::HostId]) -> bool {
+    if !rejected.contains(&id) {
+        rejected.push(id);
+    }
+    available.iter().any(|h| !rejected.contains(h))
+}
+
+pub fn reject_host(id: cpal::HostId, reason: &str) -> bool {
+    let mut rejected = REJECTED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    let another_left = reject(&mut rejected, id, &cpal::available_hosts());
+    tracing::warn!(
+        "Audio host {} rejected: {reason}; {}",
+        id.name(),
+        if another_left { "trying the next host" } else { "no host left to try" }
+    );
+    another_left
+}
+
+fn replace_rejected(wanted: cpal::HostId) -> cpal::Host {
+    let rejected = REJECTED_HOSTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let id = usable_host(wanted, &cpal::available_hosts(), &rejected);
+    cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
+}
+
 fn forced_host() -> Option<cpal::Host> {
     let id = (*PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()))?;
     match cpal::host_from_id(id) {
@@ -191,12 +228,12 @@ pub fn system_host() -> cpal::Host {
         }
         chosen
     });
-    cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
+    replace_rejected(id)
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn system_host() -> cpal::Host {
-    forced_host().unwrap_or_else(cpal::default_host)
+    forced_host().unwrap_or_else(|| replace_rejected(cpal::default_host().id()))
 }
 
 pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, String> {
@@ -294,6 +331,26 @@ mod tests {
                 Err(format!("{}: no such socket", p.display()))
             }
         }
+    }
+
+    #[test]
+    fn a_host_whose_stream_failed_is_replaced_by_the_next_available_one() {
+        use cpal::HostId::{Alsa, PulseAudio};
+        let available = [PulseAudio, Alsa];
+        assert_eq!(usable_host(PulseAudio, &available, &[]), PulseAudio);
+        assert_eq!(usable_host(PulseAudio, &available, &[PulseAudio]), Alsa);
+        assert_eq!(usable_host(PulseAudio, &available, &[PulseAudio, Alsa]), PulseAudio);
+    }
+
+    #[test]
+    fn rejecting_a_host_reports_whether_another_is_left() {
+        use cpal::HostId::{Alsa, PulseAudio};
+        let mut rejected = Vec::new();
+        assert!(reject(&mut rejected, PulseAudio, &[PulseAudio, Alsa]));
+        assert!(!reject(&mut rejected, Alsa, &[PulseAudio, Alsa]));
+        assert_eq!(rejected, vec![PulseAudio, Alsa]);
+        let mut only = Vec::new();
+        assert!(!reject(&mut only, Alsa, &[Alsa]));
     }
 
     #[cfg(target_os = "linux")]

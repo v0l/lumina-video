@@ -1133,16 +1133,29 @@ mod cpal_impl {
             wanted_channels: u16,
             policy: &crate::audio_buffer::AudioBufferPolicy,
         ) -> Result<(Self, RingBufferProducer), String> {
-            let host = crate::audio_output::system_host();
-            let device = crate::audio_output::open_output_device(&host)?;
-            Self::new_ring_buffer_on_device(
-                device,
-                ring_config,
-                external_handle,
-                output_sample_rate,
-                wanted_channels,
-                policy,
-            )
+            loop {
+                let host = crate::audio_output::system_host();
+                let host_id = host.id();
+                let device = crate::audio_output::open_output_device(&host);
+                let result = device.and_then(|device| {
+                    Self::new_ring_buffer_on_device(
+                        device,
+                        ring_config.clone(),
+                        external_handle.clone(),
+                        output_sample_rate,
+                        wanted_channels,
+                        policy,
+                    )
+                });
+                match result {
+                    Ok(built) => return Ok(built),
+                    Err(error) => {
+                        if !crate::audio_output::reject_host(host_id, &error) {
+                            return Err(error);
+                        }
+                    }
+                }
+            }
         }
 
         pub fn new_ring_buffer_on_device(
