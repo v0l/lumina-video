@@ -30,6 +30,15 @@ pub enum SinkEvent {
     Ended,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PollCost {
+    pub total: Duration,
+    pub pump: Duration,
+    pub audio_decode: Duration,
+    pub audio_packets: u32,
+    pub video_packets: u32,
+}
+
 pub trait PacketSink {
     fn stream(&self) -> usize;
     fn offer(&mut self, packet: &Packet) -> Result<Offer, String>;
@@ -115,6 +124,7 @@ pub struct PacketPlayer<S: PacketSink> {
     audio_ended: bool,
     position_us: i64,
     clock: MediaClock,
+    poll_cost: PollCost,
     wall0: std::time::Instant,
     paused: bool,
     finished: bool,
@@ -191,11 +201,16 @@ impl<S: PacketSink> PacketPlayer<S> {
             demux_done: false,
             position_us: start_us,
             clock: MediaClock::new(),
+            poll_cost: PollCost::default(),
             wall0: std::time::Instant::now(),
             paused: false,
             finished: false,
             events,
         }
+    }
+
+    pub fn last_poll_cost(&self) -> PollCost {
+        self.poll_cost
     }
 
     pub fn info(&self) -> &ContainerInfo {
@@ -288,7 +303,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             if !audio.has_room() {
                 return Ok(Some(packet));
             }
+            let began = std::time::Instant::now();
             audio.push(&packet).map_err(|e| e.to_string())?;
+            self.poll_cost.audio_decode += began.elapsed();
+            self.poll_cost.audio_packets += 1;
             self.audio_packets += 1;
             if !self.audio_started {
                 self.audio_started = true;
@@ -313,6 +331,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         match sink.offer(&packet)? {
             Offer::Taken { pts_us } => {
+                self.poll_cost.video_packets += 1;
                 self.clock
                     .anchor_at_first_frame(self.wall0.elapsed(), Duration::from_micros(pts_us.max(0) as u64));
                 if self.audio.is_none() {
@@ -453,8 +472,12 @@ impl<S: PacketSink> PacketPlayer<S> {
         if self.finished {
             return Ok(self.events.drain(..).collect());
         }
+        let began = std::time::Instant::now();
+        self.poll_cost = PollCost::default();
         self.pump()?;
+        self.poll_cost.pump = began.elapsed();
         self.drain_sink()?;
+        self.poll_cost.total = began.elapsed();
         self.watch_silence();
         if let Some(audio) = self.audio.as_mut() {
             audio.tune();
