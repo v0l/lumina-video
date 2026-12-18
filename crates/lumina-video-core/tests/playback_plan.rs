@@ -70,6 +70,7 @@ fn decoder(name: &str, hardware: bool, codec: &str, depths: &[u8], side: u32) ->
         max_height: side,
         bit_depths: depths.to_vec(),
         native: vec![],
+        pci_bus_id: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn gpus() -> Vec<GpuCaps> {
                     max_texture_dimension: side,
                     dmabuf_import: Err("no import".into()),
                     detile_ms_per_megapixel: None,
+                    pci_bus_id: None,
                 });
             }
         }
@@ -579,6 +581,81 @@ fn a_gpu_whose_probe_import_passed_plans_the_dmabuf_route() {
     let planned = plan(&hevc10_inputs(Ok(())), &[]);
     assert!(planned.rejected.iter().all(|r| r.stage != "frames"));
     assert_eq!(planned.video.unwrap().unwrap().frames, FrameRoute::DmaBuf);
+}
+
+const NVDEC_BUS: &str = "0000:21:00.0";
+
+fn nvdec_decoder(native: &[&str], bus: Option<&str>) -> DecoderCaps {
+    let mut d = decoder("nvidia hevc", true, "hevc", &[8, 10], 8192);
+    d.native = native.iter().map(|k| k.to_string()).collect();
+    d.pci_bus_id = bus.map(str::to_string);
+    d
+}
+
+#[test]
+fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken() {
+    let decoder_native: [&[&str]; 4] =
+        [&[], &["CudaDevice"], &["DmaBuf"], &["CudaDevice", "DmaBuf"]];
+    let buses = [None, Some(NVDEC_BUS), Some("0000:01:00.0")];
+    let imports: [Result<(), String>; 2] = [Ok(()), Err("no heap".into())];
+    let mut cells = 0;
+    for native in decoder_native {
+        for dec_bus in buses {
+            for gpu_bus in buses {
+                for import in &imports {
+                    for depth in [8u8, 10] {
+                        cells += 1;
+                        let v = sources()
+                            .into_iter()
+                            .find(|v| v.codec == "hevc" && v.colour.bit_depth == depth)
+                            .unwrap();
+                        let mut inputs = base(Some(VideoSource {
+                            width: 1920,
+                            height: 1080,
+                            ..v
+                        }));
+                        inputs.video_decoders = vec![nvdec_decoder(native, dec_bus)];
+                        inputs.gpu.dmabuf_import = import.clone();
+                        inputs.gpu.pci_bus_id = gpu_bus.map(str::to_string);
+                        let label = format!("{native:?} dec={dec_bus:?} gpu={gpu_bus:?} import={import:?} depth={depth}");
+                        let planned = plan(&inputs, &[]);
+                        let video = planned.video.clone().expect(&label).expect(&label);
+                        let cuda = native.contains(&"CudaDevice");
+                        let same = dec_bus.is_some() && dec_bus == gpu_bus;
+                        let bridge = cuda && same && depth == 8;
+                        let dmabuf = native.contains(&"DmaBuf") && import.is_ok();
+                        let expected = if bridge {
+                            FrameRoute::CudaBridge
+                        } else if dmabuf {
+                            FrameRoute::DmaBuf
+                        } else {
+                            FrameRoute::CpuCopy
+                        };
+                        assert_eq!(video.frames, expected, "{label}");
+                        let frames_reason = planned
+                            .rejected
+                            .iter()
+                            .find(|r| r.stage == "frames")
+                            .map(|r| r.reason.clone());
+                        if expected == FrameRoute::CpuCopy && !native.is_empty() {
+                            let why = frames_reason.expect(&label);
+                            if cuda {
+                                assert!(why.contains("cuda bridge"), "{label}: {why}");
+                            }
+                            if cuda && depth > 8 {
+                                assert!(why.contains("10 bit"), "{label}: {why}");
+                            } else if cuda && !same {
+                                assert!(why.contains("refused"), "{label}: {why}");
+                            }
+                        } else {
+                            assert!(frames_reason.is_none(), "{label}: {frames_reason:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 4 * 3 * 3 * 2 * 2);
 }
 
 fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> PlaybackInputs {

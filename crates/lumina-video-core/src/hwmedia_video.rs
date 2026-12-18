@@ -24,7 +24,7 @@ use crate::video::MacOSGpuSurface;
 use crate::playback_plan::{frame_route, FrameRoute};
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 #[cfg(target_os = "linux")]
-use crate::video::{DmaBufPlane, LinuxGpuSurface};
+use crate::video::{CudaSurface, DmaBufPlane, LinuxGpuSurface};
 
 #[cfg(not(target_arch = "wasm32"))]
 const POLL_IDLE: Duration = Duration::from_micros(200);
@@ -119,6 +119,14 @@ fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
 fn map_frame(frame: HwFrame) -> Result<DecodedVideo, MediaError> {
     let pts = Duration::from_micros(frame.pts_us.max(0) as u64);
     let (width, height) = (frame.width, frame.height);
+    #[cfg(target_os = "linux")]
+    if matches!(&frame.data, FrameData::Native(n) if n.kind == NativeKind::CudaDevice) {
+        return Ok(DecodedVideo {
+            pts,
+            frame: DecodedFrame::Cuda(CudaSurface { frame }),
+            side: Default::default(),
+        });
+    }
     let format = match &frame.data {
         FrameData::Native(native) => {
             return Ok(DecodedVideo {
@@ -373,14 +381,22 @@ impl HwmediaVideoProvider {
     fn frame_route(&self, plan: &Plan) -> Result<FrameRoute, String> {
         let decoder = self.chosen_decoder(plan)?;
         let gpu = crate::capabilities::opened_gpu()
-            .ok_or("no GPU has been opened yet, so DMABuf import was not read")?;
-        frame_route(&decoder, &gpu)
+            .ok_or("no GPU has been opened yet, so the frame import routes were not read")?;
+        frame_route(&decoder, &gpu, plan.config.bit_depth)
+    }
+
+    fn route_note(&self, plan: &Plan) -> String {
+        match self.frame_route(plan) {
+            Ok(route) => format!("frames {route:?}"),
+            Err(why) => format!("frames {:?}: {why}", FrameRoute::CpuCopy),
+        }
     }
 
     fn chosen_decoder(&self, plan: &Plan) -> Result<crate::playback_plan::DecoderCaps, String> {
-        let Some((entry, provider)) = self.chosen_entry(plan) else {
+        let Some((mut entry, provider)) = self.chosen_entry(plan) else {
             return Err("no hardware entry fits the stream".into());
         };
+        entry.provider.clone_from(&provider);
         let mut caps = hwmedia::Capabilities::empty(provider);
         caps.entries.push(entry);
         crate::capabilities::hardware_decoders(&caps)
@@ -428,6 +444,11 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         Some(format!("hwmedia:{provider}"))
     }
 
+    fn frame_route_note(&self, stream: &StreamInfo) -> Option<String> {
+        let plan = plan_for(stream).ok()?;
+        Some(self.route_note(&plan))
+    }
+
     fn supports_raw(&self, _codec: RawCodec) -> Result<(), String> {
         Err("hwmedia does not decode live MoQ streams yet".into())
     }
@@ -446,8 +467,11 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         let mut plan = plan_for(stream).map_err(MediaError::Unsupported)?;
         self.capable(&plan).map_err(MediaError::Unsupported)?;
         let route = self.frame_route(&plan);
-        tracing::info!("hwmedia frame route for {}: {route:?}", stream.codec);
-        plan.config.output = output_for(plan.config.bit_depth, route == Ok(FrameRoute::DmaBuf));
+        tracing::info!("hwmedia {} {}", stream.codec, self.route_note(&plan));
+        plan.config.output = output_for(
+            plan.config.bit_depth,
+            matches!(route, Ok(FrameRoute::DmaBuf | FrameRoute::CudaBridge)),
+        );
         let decoder = self
             .backend()
             .open_video_decoder(plan.config)
