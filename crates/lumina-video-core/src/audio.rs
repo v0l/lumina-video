@@ -13,9 +13,11 @@
 //! Audio serves as the master clock for A/V sync - video frames are
 //! presented relative to the audio playback position.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use crate::audio_tap::SNAPSHOT_ATTEMPTS;
 
 /// Audio playback state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +75,9 @@ struct AudioHandleInner {
     paced_anchor_wall_us: AtomicU64,
     paced_anchor_pos_us: AtomicU64,
     largest_callback_us: AtomicU64,
+    callback_wall_us: AtomicU64,
+    callback_base_q16: AtomicU64,
+    callback_seq: AtomicU64,
     fastest_speed_bits: AtomicU32,
     /// Volume level (0-100)
     volume: AtomicU32,
@@ -182,6 +187,9 @@ impl AudioHandle {
                 paced_anchor_wall_us: AtomicU64::new(0),
                 paced_anchor_pos_us: AtomicU64::new(0),
                 largest_callback_us: AtomicU64::new(0),
+                callback_wall_us: AtomicU64::new(0),
+                callback_base_q16: AtomicU64::new(0),
+                callback_seq: AtomicU64::new(0),
                 fastest_speed_bits: AtomicU32::new(1.0f32.to_bits()),
                 volume: AtomicU32::new(100),
                 muted: AtomicBool::new(false),
@@ -272,6 +280,14 @@ impl AudioHandle {
     /// Returns Duration::ZERO if playback epoch hasn't started (video not ready)
     /// or if base PTS hasn't been set yet.
     pub fn position(&self) -> Duration {
+        self.position_after(|| self.media_elapsed())
+    }
+
+    pub fn delivered_position(&self) -> Duration {
+        self.position_after(|| self.wall_bound(self.delivered_media_elapsed()))
+    }
+
+    fn position_after(&self, elapsed: impl Fn() -> Duration) -> Duration {
         // Gate on playback epoch - don't advance until video starts
         if self.inner.playback_epoch_us.load(Ordering::Acquire) == 0 {
             return Duration::ZERO;
@@ -290,7 +306,7 @@ impl AudioHandle {
         }
 
         let base = Duration::from_micros(base_plus1 - 1);
-        let position = base + self.media_elapsed();
+        let position = base + elapsed();
         let user = self.inner.user_delay_us.load(Ordering::Relaxed);
         if user >= 0 {
             position + Duration::from_micros(user as u64)
@@ -537,13 +553,69 @@ impl AudioHandle {
         self.inner.largest_callback_us.fetch_max(us, Ordering::Relaxed);
     }
 
+    pub fn largest_callback(&self) -> Duration {
+        Duration::from_micros(self.inner.largest_callback_us.load(Ordering::Relaxed))
+    }
+
     pub fn clock_tolerance(&self) -> Duration {
-        let callback = Duration::from_micros(self.inner.largest_callback_us.load(Ordering::Relaxed));
-        callback * 2 + self.output_delay()
+        self.largest_callback() * 2 + self.output_delay()
+    }
+
+    pub fn note_callback_start(&self) {
+        let now = self.inner.wall.now_us().max(1);
+        let delivered = self.inner.media_elapsed_q16.load(Ordering::Relaxed);
+        self.set_callback_anchor(now, delivered);
+    }
+
+    fn set_callback_anchor(&self, wall_us: u64, base_q16: u64) {
+        let seq = self.inner.callback_seq.load(Ordering::Relaxed);
+        self.inner
+            .callback_seq
+            .store(seq.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.inner
+            .callback_base_q16
+            .store(base_q16, Ordering::Relaxed);
+        self.inner.callback_wall_us.store(wall_us, Ordering::Relaxed);
+        self.inner
+            .callback_seq
+            .store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    fn audible_q16_at(&self, now_us: u64) -> u64 {
+        let mut audible = 0;
+        for _ in 0..SNAPSHOT_ATTEMPTS {
+            let delivered = self.inner.media_elapsed_q16.load(Ordering::Relaxed);
+            let before = self.inner.callback_seq.load(Ordering::Acquire);
+            let wall = self.inner.callback_wall_us.load(Ordering::Relaxed);
+            let base = self.inner.callback_base_q16.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            audible = if wall == 0 || !self.inner.wall_bounded.load(Ordering::Relaxed) {
+                delivered
+            } else {
+                base.saturating_add(self.media_q16_in(now_us.saturating_sub(wall)))
+                    .min(delivered)
+            };
+            if before & 1 == 0 && before == self.inner.callback_seq.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        audible
+    }
+
+    fn media_q16_in(&self, wall_us: u64) -> u64 {
+        let per_second = u128::from(self.inner.sample_rate.load(Ordering::Relaxed))
+            * u128::from(self.inner.channels.load(Ordering::Relaxed));
+        let speed_q16 = (self.speed().max(0.0) as f64 * 65536.0) as u128;
+        let q16 = u128::from(wall_us) * per_second * speed_q16 / 1_000_000;
+        q16.min(u128::from(u64::MAX)) as u64
     }
 
     fn media_elapsed(&self) -> Duration {
-        let raw = self.unbounded_media_elapsed();
+        self.wall_bound(self.audible_media_elapsed())
+    }
+
+    fn wall_bound(&self, raw: Duration) -> Duration {
         let anchor = self.inner.clock_anchor_us.load(Ordering::Acquire);
         if anchor == 0 || !self.inner.wall_bounded.load(Ordering::Relaxed) {
             return raw;
@@ -554,15 +626,22 @@ impl AudioHandle {
         raw.min(bound)
     }
 
-    fn unbounded_media_elapsed(&self) -> Duration {
+    fn q16_to_media(&self, q16: u64) -> Duration {
         let sample_rate = self.inner.sample_rate.load(Ordering::Relaxed) as u128;
         let channels = self.inner.channels.load(Ordering::Relaxed) as u128;
         if sample_rate == 0 || channels == 0 {
             return Duration::ZERO;
         }
-        let q16 = self.inner.media_elapsed_q16.load(Ordering::Relaxed) as u128;
-        let us = q16 * 1_000_000 / ((sample_rate * channels) << 16);
+        let us = q16 as u128 * 1_000_000 / ((sample_rate * channels) << 16);
         Duration::from_micros(us.min(u64::MAX as u128) as u64)
+    }
+
+    fn delivered_media_elapsed(&self) -> Duration {
+        self.q16_to_media(self.inner.media_elapsed_q16.load(Ordering::Relaxed))
+    }
+
+    fn audible_media_elapsed(&self) -> Duration {
+        self.q16_to_media(self.audible_q16_at(self.inner.wall.now_us()))
     }
 
     pub fn speed(&self) -> f32 {
@@ -1618,6 +1697,12 @@ pub fn fill_interleaved<T: Copy>(
     }
     any_whole
 }
+
+#[cfg(test)]
+pub(crate) const DEVICE_CALLBACK_FRAMES: [u64; 7] = [128, 240, 480, 1024, 2048, 3072, 4800];
+
+#[cfg(test)]
+pub(crate) const DEVICE_DELAY_FRAMES: [u64; 3] = [0, 672, 4800];
 
 #[cfg(test)]
 mod tests {

@@ -18,9 +18,9 @@ file or http url
   -> FrameQueue -> FrameScheduler::get_next_frame -> gpu_video::VideoRenderer::import_frame on the caller's wgpu device
 ```
 
-`HwmediaVideoProvider` (`hwmedia_video.rs`, feature `hwmedia`) is a `VideoDecoderProvider` pushed onto `MediaProviders::hardware_video` by `default_providers()`. Its `supports` builds a `VideoDecoderConfig` from the stream (codec, size, 8 bit, Annex B) and asks `Capabilities::check` against `hwmedia::default_backend()`. Its `open` opens the hwmedia `VideoDecoder`. `send` turns each packet into a `Chunk` (length prefixed NAL units to Annex B, parameter sets from avcC or hvcC put in front of every key frame) and `receive` polls the hwmedia instance and maps NV12 to a `CpuFrame`. It does not touch the container: the demuxer is FFmpeg for MKV, MP4, HLS and everything else FFmpeg opens.
+`HwmediaVideoProvider` (`hwmedia_video.rs`, feature `hwmedia`) is a `VideoDecoderProvider` pushed onto `MediaProviders::hardware_video` by `default_providers()`. Its `supports` builds a `VideoDecoderConfig` from the stream (codec, size, the stream's bit depth, Annex B) and asks `Capabilities::check` against `hwmedia::default_backend()`. Its `open` opens the hwmedia `VideoDecoder`. `send` turns each packet into a `Chunk` (length prefixed NAL units to Annex B, parameter sets from avcC or hvcC put in front of every key frame) and `receive` polls the hwmedia instance and maps NV12 or P010 to a `CpuFrame`, or a native DMABuf or IOSurface frame to a GPU surface. The bit depth decides the frame format: 8 bit plays as NV12, 10 bit as P010, and anything deeper plays in software. Which depths each backend offers is in docs/PLATFORMS.md. It does not touch the container: the demuxer is FFmpeg for MKV, MP4, HLS and everything else FFmpeg opens.
 
-`decode_path` reports `Hardware { backend: "hwmedia:<provider>" }` when hwmedia decodes (the provider is the entry hwmedia's capability table names: nvidia, vaapi, v4l2, webos, or the platform one) and `Software` with the reason when FFmpeg decodes: no hardware for the codec, a 10 bit stream, hwmedia refused the config, the host turned hardware off, or the hardware failed to open. `FallbackDecoder` in `decode_path.rs` is the same hand over used when hardware fails.
+`decode_path` reports `Hardware { backend: "hwmedia:<provider>" }` when hwmedia decodes (the provider is the entry hwmedia's capability table names: nvidia, vaapi, v4l2, webos, or the platform one) and `Software` with the reason when FFmpeg decodes: no hardware for the codec, a bit depth the backend's capability table does not list or one deeper than 10 bit, hwmedia refused the config, the host turned hardware off, or the hardware failed to open. `FallbackDecoder` in `decode_path.rs` is the same hand over used when hardware fails.
 
 ## Audio track choice
 
@@ -125,7 +125,8 @@ What is still in the path: the final copy out of the pinned slot into the frame'
 | H.264 and HEVC counter streams decode in hardware, `decode_path` is `Hardware { backend: "hwmedia:..." }` | NVDEC on GPU1 |
 | Frame numbers 0 to 29 in order, FNV hash of the NV12 equals ffmpeg's own decode, counter read back from lavapipe pixels | pass |
 | Empty hwmedia backend: plays in software, reason names hwmedia | pass |
-| 10 bit HEVC: plays in software, reason names the depth | pass |
+| 10 bit HEVC: hardware when the backend offers 10 bit, else software with the depth in the reason | pass |
+| Fake backend offering 8 and 10 bit HEVC: the 10 bit file is `Hardware { backend: "hwmedia:nvdec" }`; offering only 8: software, reason `bit depth 10 is not in [8]` | pass |
 | Host turns hardware off: software, `HardwareDisabledByHost` | pass |
 | `CorePlayer` plays the file and `decode_path()` says hardware | pass |
 

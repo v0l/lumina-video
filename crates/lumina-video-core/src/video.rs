@@ -687,6 +687,12 @@ unsafe impl Send for LinuxGpuSurface {}
 #[cfg(target_os = "linux")]
 unsafe impl Sync for LinuxGpuSurface {}
 
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+#[derive(Debug, Clone)]
+pub struct CudaSurface {
+    pub frame: hwmedia::VideoFrame,
+}
+
 /// Represents the current state of video playback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoState {
@@ -894,6 +900,9 @@ pub enum DecodedFrame {
     /// Linux GPU surface for zero-copy rendering via DMABuf → Vulkan
     #[cfg(target_os = "linux")]
     Linux(LinuxGpuSurface),
+
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    Cuda(CudaSurface),
 }
 
 impl DecodedFrame {
@@ -909,6 +918,8 @@ impl DecodedFrame {
             DecodedFrame::Android(surface) => (surface.width, surface.height),
             #[cfg(target_os = "linux")]
             DecodedFrame::Linux(surface) => (surface.width, surface.height),
+            #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+            DecodedFrame::Cuda(surface) => (surface.frame.width, surface.frame.height),
         }
     }
 
@@ -924,6 +935,8 @@ impl DecodedFrame {
             DecodedFrame::Android(surface) => surface.format,
             #[cfg(target_os = "linux")]
             DecodedFrame::Linux(surface) => surface.format,
+            #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+            DecodedFrame::Cuda(_) => PixelFormat::Nv12,
         }
     }
 
@@ -939,6 +952,8 @@ impl DecodedFrame {
             DecodedFrame::Android(_) => None,
             #[cfg(target_os = "linux")]
             DecodedFrame::Linux(_) => None,
+            #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+            DecodedFrame::Cuda(_) => None,
         }
     }
 
@@ -990,6 +1005,8 @@ impl DecodedFrame {
             DecodedFrame::Android(_) => true,
             #[cfg(target_os = "linux")]
             DecodedFrame::Linux(_) => true,
+            #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+            DecodedFrame::Cuda(_) => true,
         }
     }
 }

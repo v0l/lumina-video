@@ -197,6 +197,18 @@ FFmpeg is built in by default on Linux, macOS and Windows (the `ffmpeg` feature 
 
 To turn it off, depend on `lumina-video-core` with `default-features = false`; the macOS and Windows fallbacks then return an error instead of playing.
 
+### Formats the hwmedia route plays
+
+The route plays a stream in hardware when the backend's capability table lists its codec and bit depth, and turns every frame into NV12 (8 bit) or P010 (10 bit). Deeper streams, and depths the backend does not list, play in FFmpeg with the reason in `decode_path`.
+
+| Backend | Bit depths offered | Frames reach the GPU as |
+|---------|--------------------|-------------------------|
+| NVDEC (Linux) | What `cuvidGetDecoderCaps` reports for each codec and depth (HEVC 10 on the GPUs measured) | CPU NV12 or P010, uploaded |
+| VA-API (Linux) | H.264 and HEVC 8 | CPU NV12, uploaded |
+| V4L2 stateful and stateless (Linux) | What the driver lists | DMABuf NV12, P010 or SAND imported without a copy; CPU NV12 or P010 otherwise |
+| VideoToolbox (macOS, iOS) | H.264 8; HEVC 8 and 10 | IOSurface NV12 or P010 imported without a copy; P010 needs `TEXTURE_FORMAT_16BIT_NORM`, else CPU P010 |
+| Media Foundation (Windows) | The depths the decoder MFT accepts when probed | CPU NV12 or P010, uploaded |
+
 ## Packaging Recommendations
 
 **End users should never need to install separate video dependencies.**

@@ -422,6 +422,165 @@ mod tests {
         assert!(last <= first + ms(1_000), "video raced to {last:?}");
     }
 
+    struct StepWall(std::sync::atomic::AtomicU64);
+
+    impl crate::audio::WallClock for StepWall {
+        fn now_us(&self) -> u64 {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    const SOURCE_FPS: [(u64, u64); 8] = [
+        (24_000, 1_001),
+        (24, 1),
+        (25, 1),
+        (30_000, 1_001),
+        (30, 1),
+        (50, 1),
+        (60_000, 1_001),
+        (60, 1),
+    ];
+    const REFRESH_HZ: [u64; 3] = [60, 120, 144];
+
+    fn shown_on_a_stepping_device(
+        (num, den): (u64, u64),
+        callback_frames: u64,
+        delay_frames: u64,
+        refresh_hz: u64,
+    ) -> Vec<(u64, Duration)> {
+        use std::sync::atomic::Ordering;
+        let start = ms(4_569_648);
+        let began = 1_000_000u64;
+        let wall = Arc::new(StepWall(began.into()));
+        let audio = AudioHandle::with_wall_clock(wall.clone());
+        audio.set_available(true);
+        audio.set_audio_format(RATE as u32, 2);
+        audio.set_audio_base_pts(start);
+        audio.bound_to_wall_clock();
+        audio.set_output_delay(Duration::from_micros(delay_frames * 1_000_000 / RATE));
+        let mut reported = 0u64;
+        let mut scheduler = FrameScheduler::new();
+        scheduler.set_audio_handle(audio.clone());
+        scheduler.start_at(Duration::from_micros(began));
+        let queue = FrameQueue::new(4096);
+        let frames = 4 * num / den;
+        let pts_of = |i: u64| start + Duration::from_nanos(i * den * 1_000_000_000 / num);
+        for i in 0..frames {
+            queue.push(frame(pts_of(i)));
+        }
+        let mut shown = Vec::new();
+        let (mut callbacks, mut ticks) = (0u64, 0u64);
+        let end = began + 4_000_000;
+        loop {
+            let next_callback = began + callbacks * callback_frames * 1_000_000 / RATE;
+            let next_tick = began + ticks * 1_000_000 / refresh_hz;
+            let now = next_callback.min(next_tick);
+            if now >= end {
+                return shown;
+            }
+            wall.0.store(now, Ordering::Relaxed);
+            if next_tick <= next_callback {
+                ticks += 1;
+                let before = scheduler.frame_serial();
+                let pts = scheduler
+                    .get_next_frame_at(&queue, Duration::from_micros(now))
+                    .map(|f| f.pts);
+                if scheduler.frame_serial() != before {
+                    shown.extend(pts.map(|p| (now, p)));
+                }
+            } else {
+                callbacks += 1;
+                audio.note_callback_frames(callback_frames as usize);
+                audio.note_callback_start();
+                let audible = (callbacks * callback_frames).saturating_sub(delay_frames);
+                audio.add_samples_played((audible - reported) * 2);
+                reported = audible;
+            }
+        }
+    }
+
+    #[test]
+    fn every_frame_is_shown_once_at_the_source_cadence_whatever_the_device_callback_and_delay() {
+        let devices = crate::audio::DEVICE_CALLBACK_FRAMES
+            .into_iter()
+            .flat_map(|c| crate::audio::DEVICE_DELAY_FRAMES.map(|d| (c, d)));
+        for (callback_frames, delay_frames) in devices {
+            for fps in SOURCE_FPS {
+                for refresh_hz in REFRESH_HZ.into_iter().filter(|hz| hz * fps.1 > fps.0) {
+                    let case = format!(
+                        "{}/{} fps, {callback_frames} frame callbacks, {delay_frames} frames of device delay, {refresh_hz} Hz",
+                        fps.0, fps.1
+                    );
+                    let shown =
+                        shown_on_a_stepping_device(fps, callback_frames, delay_frames, refresh_hz);
+                    let period = Duration::from_nanos(fps.1 * 1_000_000_000 / fps.0);
+                    let tick = Duration::from_micros(1_000_000 / refresh_hz + 1);
+                    let sample = Duration::from_micros(1_000_000 / RATE + 1);
+                    let delay = Duration::from_micros(delay_frames * 1_000_000 / RATE);
+                    assert!(
+                        shown.len() as u64 >= 3 * fps.0 / fps.1,
+                        "{case}: {}",
+                        shown.len()
+                    );
+                    let mut handovers = 0;
+                    for pair in shown.windows(2) {
+                        let pts_gap = pair[1].1 - pair[0].1;
+                        assert!(
+                            pts_gap.abs_diff(period) <= Duration::from_nanos(1),
+                            "{case}: a frame was skipped, {pair:?}"
+                        );
+                        let wall_gap = Duration::from_micros(pair[1].0 - pair[0].0);
+                        if wall_gap.abs_diff(period) <= tick + sample {
+                            continue;
+                        }
+                        handovers += 1;
+                        assert!(
+                            wall_gap > period && wall_gap <= period + delay + tick + sample,
+                            "{case}: {wall_gap:?} between frames {period:?} apart, {pair:?}"
+                        );
+                    }
+                    assert!(
+                        handovers <= usize::from(delay_frames > 0),
+                        "{case}: {handovers} holds, only the hand over to a delayed device may hold"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_sink_that_never_consumes_at_4569_s_shows_every_frame_at_the_source_cadence() {
+        let first = ms(4_569_648);
+        let mut rig = Rig::new(first, Some(first - ms(625)));
+        rig.decode(400);
+        assert_eq!(rig.present(), Some(first));
+        let tick = Duration::from_micros(8_333);
+        let mut shown = vec![(rig.wall, first)];
+        for _ in 0..1_200 {
+            rig.advance(tick, false);
+            let before = rig.scheduler.frame_serial();
+            let pts = rig.present().unwrap();
+            if rig.scheduler.frame_serial() != before {
+                shown.push((rig.wall, pts));
+            }
+        }
+        let span = shown.last().unwrap().0 - shown[0].0;
+        let expected = span.as_nanos() / STEP.as_nanos();
+        assert!(
+            (shown.len() as u128).abs_diff(expected + 1) <= 1,
+            "shown {} frames in {span:?}, source cadence gives {}",
+            shown.len(),
+            expected + 1
+        );
+        for pair in shown.windows(2) {
+            let wall_gap = pair[1].0 - pair[0].0;
+            let pts_gap = pair[1].1 - pair[0].1;
+            assert_eq!(pts_gap, STEP, "{pair:?}");
+            assert!(wall_gap.abs_diff(STEP) <= tick, "{pair:?}");
+        }
+        assert!(rig.clock() >= first, "{:?}", rig.clock());
+    }
+
     #[test]
     fn audio_joined_2600_ms_late_hands_the_clock_to_the_device_without_a_burst() {
         let first = ms(36_000);

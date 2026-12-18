@@ -12,7 +12,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
 use parking_lot::Mutex;
 use poll_promise::Promise;
 

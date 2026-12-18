@@ -9,7 +9,7 @@ use lumina_video_core::probe::{
     caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--pause-for SECONDS] [--null-audio] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
+const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
 
 struct Parsed {
     command: String,
@@ -25,6 +25,8 @@ struct Parsed {
     variant_height: Option<u32>,
     output_size: Option<(u32, u32)>,
     field_route: Option<FieldRoute>,
+    start_secs: f64,
+    null_audio_frames: Option<u32>,
 }
 
 fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -50,6 +52,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         variant_height: None,
         output_size: None,
         field_route: None,
+        start_secs: 0.0,
+        null_audio_frames: None,
     };
     let set_source = |p: &mut Parsed, value: String| {
         if p.source.replace(value).is_some() {
@@ -107,6 +111,21 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     .and_then(|v| v.parse().ok())
                     .filter(|s: &f64| *s > 0.0)
                     .ok_or("--seconds needs a positive number")?
+            }
+            "--start" => {
+                p.start_secs = it
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|s: &f64| *s >= 0.0)
+                    .ok_or("--start needs a position in seconds")?
+            }
+            "--null-audio-frames" => {
+                p.null_audio_frames = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .filter(|frames: &u32| *frames > 0)
+                        .ok_or("--null-audio-frames needs a positive number of frames")?,
+                )
             }
             "--pause-for" => {
                 p.pause_for = Some(
@@ -208,6 +227,8 @@ fn run(p: Parsed) -> ExitCode {
         variant_height: p.variant_height,
         output_size: p.output_size,
         field_route: p.field_route,
+        start_secs: p.start_secs,
+        null_audio_frames: p.null_audio_frames,
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();

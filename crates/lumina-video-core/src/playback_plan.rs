@@ -24,6 +24,7 @@ pub struct GpuCaps {
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
     pub detile_ms_per_megapixel: Option<f64>,
+    pub pci_bus_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +36,12 @@ pub struct DecoderCaps {
     pub max_height: u32,
     pub bit_depths: Vec<u8>,
     pub native: Vec<String>,
+    pub pci_bus_id: Option<String>,
 }
 
 pub const DMABUF: &str = "DmaBuf";
+pub const CUDA_DEVICE: &str = "CudaDevice";
+pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
 
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 const MS_PER_SECOND: f64 = 1000.0;
@@ -70,16 +74,47 @@ pub fn detile_refusal(
 pub enum FrameRoute {
     CpuCopy,
     DmaBuf,
+    CudaBridge,
 }
 
-pub fn frame_route(decoder: &DecoderCaps, gpu: &GpuCaps) -> Result<FrameRoute, String> {
-    if !decoder.native.iter().any(|k| k == DMABUF) {
-        return Err(format!("{} delivers no DMABuf frames", decoder.name));
+fn cuda_bridge_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Option<String> {
+    if depth > CUDA_BRIDGE_BIT_DEPTH {
+        return Some(format!(
+            "cuda bridge carries {CUDA_BRIDGE_BIT_DEPTH} bit NV12, the stream is {depth} bit"
+        ));
     }
-    if let Err(why) = &gpu.dmabuf_import {
-        return Err(format!("dmabuf import refused: {why}"));
+    match (&decoder.pci_bus_id, &gpu.pci_bus_id) {
+        (Some(dec), Some(ren)) if dec.eq_ignore_ascii_case(ren) => None,
+        (Some(dec), Some(ren)) => Some(format!(
+            "cuda bridge refused: the decoder is on {dec} and the renderer on {ren}"
+        )),
+        (dec, ren) => Some(format!(
+            "cuda bridge refused: the device is unknown (decoder {dec:?}, renderer {ren:?})"
+        )),
     }
-    Ok(FrameRoute::DmaBuf)
+}
+
+pub fn frame_route(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Result<FrameRoute, String> {
+    let mut refused = Vec::new();
+    if decoder.native.iter().any(|k| k == CUDA_DEVICE) {
+        match cuda_bridge_refusal(decoder, gpu, depth) {
+            None => return Ok(FrameRoute::CudaBridge),
+            Some(why) => refused.push(why),
+        }
+    }
+    if decoder.native.iter().any(|k| k == DMABUF) {
+        match &gpu.dmabuf_import {
+            Ok(()) => return Ok(FrameRoute::DmaBuf),
+            Err(why) => refused.push(format!("dmabuf import refused: {why}")),
+        }
+    }
+    if refused.is_empty() {
+        return Err(format!(
+            "{} delivers no DMABuf or CUDA frames",
+            decoder.name
+        ));
+    }
+    Err(refused.join("; "))
 }
 
 impl DecoderCaps {
@@ -378,13 +413,13 @@ fn plan_video(
     let depth = v.colour.bit_depth.max(8);
     rejected.extend(inputs.decoders_not_offered.iter().cloned());
     let decoder = pick_decoder(v, depth, inputs, removed, rejected)?;
-    let frames = match frame_route(&decoder, &inputs.gpu) {
+    let frames = match frame_route(&decoder, &inputs.gpu, depth) {
         Ok(route) => route,
         Err(_) if decoder.native.is_empty() => FrameRoute::CpuCopy,
         Err(reason) => {
             rejected.push(Rejected {
                 stage: "frames",
-                option: DMABUF.into(),
+                option: decoder.native.join(" "),
                 reason,
             });
             FrameRoute::CpuCopy

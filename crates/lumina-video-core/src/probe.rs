@@ -39,6 +39,7 @@ pub struct ProbeOptions {
     pub variant_height: Option<u32>,
     pub output_size: Option<(u32, u32)>,
     pub field_route: Option<crate::gpu_video::FieldRoute>,
+    pub null_audio_frames: Option<u32>,
 }
 
 pub struct Report {
@@ -937,6 +938,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    if let Some(frames) = options.probe.null_audio_frames {
+        player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
+            crate::audio_buffer::BufferChoice::Fixed(frames),
+        ));
+    }
     player.set_variant_height(options.probe.variant_height);
     player.init_decoder();
     let init_deadline = Instant::now() + Duration::from_secs(60);
@@ -1229,6 +1235,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             },
             "audio": {
                 "null_output": options.null_audio,
+                "largest_callback_ms": handle.largest_callback().as_secs_f64() * 1000.0,
                 "monotonic": {
                     "backward_jumps": handle.played_order_violations(),
                     "worst_jump_us": handle.played_order_worst_us(),
@@ -1250,6 +1257,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "frames_imported_zero_copy": zero_copy_frames,
             "frames_copied_through_cpu": copied_frames,
+            "cuda_bridge": cuda_bridge_json(&renderer),
             "tone_mapped": params.and_then(|p| p.tone).map(|t| t.tone_map),
             "display": display_kind_label(display.kind),
             "centre_pixel_rgba": centre,
@@ -1298,6 +1306,24 @@ pub fn measure_audio(
     _history_file: Option<&std::path::Path>,
 ) -> Result<Report, String> {
     Err("measure-audio needs the device-audio feature".into())
+}
+
+#[cfg(all(target_pointer_width = "64", feature = "hwmedia"))]
+fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
+    match renderer.cuda_bridge_stats() {
+        Some(s) => json!({
+            "opaque_fd_frames": s.opaque_frames,
+            "pinned_cpu_frames": s.pinned_cpu_frames,
+            "refusals": s.refusals,
+            "last_refusal": s.last_refusal,
+        }),
+        None => Value::Null,
+    }
+}
+
+#[cfg(not(all(target_pointer_width = "64", feature = "hwmedia")))]
+fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
+    Value::Null
 }
 
 fn percentiles(samples: &[f64]) -> Value {
