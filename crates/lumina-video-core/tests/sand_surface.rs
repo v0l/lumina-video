@@ -122,14 +122,30 @@ fn cpu_frame(c: &Case) -> DecodedFrame {
 }
 
 fn sand_frame(c: &Case) -> DecodedFrame {
-    let fds = [memfd(&c.luma), memfd(&c.chroma)];
+    dmabuf_frame(
+        [&c.luma, &c.chroma],
+        (c.layout.col_height * c.layout.column_bytes()) as u32,
+        (c.width, c.height),
+        format_of(c.layout),
+        drm_modifier(c.layout.col_height),
+    )
+}
+
+fn dmabuf_frame(
+    bytes: [&Vec<u8>; 2],
+    stride: u32,
+    (width, height): (u32, u32),
+    format: PixelFormat,
+    modifier: u64,
+) -> DecodedFrame {
+    let fds = bytes.map(|b| memfd(b));
     let planes = fds
         .iter()
-        .zip([&c.luma, &c.chroma])
+        .zip(bytes)
         .map(|(fd, bytes)| DmaBufPlane {
             fd: fd.as_raw_fd(),
             offset: 0,
-            stride: (c.layout.col_height * c.layout.column_bytes()) as u32,
+            stride,
             size: bytes.len() as u64,
         })
         .collect();
@@ -137,10 +153,10 @@ fn sand_frame(c: &Case) -> DecodedFrame {
     let surface = unsafe {
         LinuxGpuSurface::new(
             planes,
-            c.width,
-            c.height,
-            format_of(c.layout),
-            drm_modifier(c.layout.col_height),
+            width,
+            height,
+            format,
+            modifier,
             false,
             None,
             Arc::new(fds),
@@ -231,6 +247,52 @@ fn render(
     rx.recv().expect("map").expect("map ok");
     let pixels = slice.get_mapped_range().expect("mapped").to_vec();
     (pixels, zero_copy)
+}
+
+#[test]
+fn a_linear_p010_dmabuf_surface_renders_the_same_pixels_as_the_cpu_route() {
+    let (width, height) = (64u32, 48u32);
+    let stride = width as usize * 2;
+    let samples = |rows: usize, salt: usize| -> Vec<u8> {
+        gradient(width as usize, rows, 10, salt)
+            .into_iter()
+            .flat_map(|v| (v << 6).to_le_bytes())
+            .collect()
+    };
+    let luma = samples(height as usize, 5);
+    let chroma = samples(height as usize / 2, 11);
+    let cpu = DecodedFrame::Cpu(CpuFrame::new(
+        PixelFormat::P010,
+        width,
+        height,
+        vec![
+            Plane {
+                data: luma.clone(),
+                stride,
+            },
+            Plane {
+                data: chroma.clone(),
+                stride,
+            },
+        ],
+    ));
+    let surface = dmabuf_frame(
+        [&luma, &chroma],
+        stride as u32,
+        (width, height),
+        PixelFormat::P010,
+        0,
+    );
+    let (device, queue) = lavapipe(true);
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    renderer.set_color_params(&queue, ColorParams::default());
+    let (from_cpu, _) = render(&device, &queue, &renderer, &cpu, width, height);
+    let (from_dmabuf, zero_copy) = render(&device, &queue, &renderer, &surface, width, height);
+    assert!(zero_copy, "the P010 DMABuf took a CPU copy");
+    assert!(
+        from_cpu == from_dmabuf,
+        "the P010 DMABuf renders differently from the CPU route"
+    );
 }
 
 #[test]

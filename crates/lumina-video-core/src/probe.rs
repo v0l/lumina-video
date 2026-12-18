@@ -37,6 +37,7 @@ pub struct ProbeOptions {
     pub sink_max_channels: Option<u32>,
     pub start_secs: f64,
     pub variant_height: Option<u32>,
+    pub null_audio_frames: Option<u32>,
 }
 
 pub struct Report {
@@ -582,7 +583,103 @@ pub struct CheckOptions {
     pub seconds: f64,
     pub null_audio: bool,
     pub software: bool,
+    pub pause_for: Option<f64>,
     pub prepared: bool,
+}
+
+enum PausePhase {
+    Playing,
+    Paused(Instant),
+    Resumed(Instant),
+    Done,
+}
+
+struct PauseWalk {
+    pause_for: Option<Duration>,
+    phase: PausePhase,
+    started_at: Option<Instant>,
+    last_pts: Option<Duration>,
+    first_after_resume: bool,
+    gap_after_resume: Option<Duration>,
+    backwards: u32,
+    frames_after_resume: u64,
+}
+
+const PAUSE_AFTER: Duration = Duration::from_secs(1);
+
+impl PauseWalk {
+    fn new(pause_for: Option<f64>) -> Self {
+        Self {
+            pause_for: pause_for.map(Duration::from_secs_f64),
+            phase: PausePhase::Playing,
+            started_at: None,
+            last_pts: None,
+            first_after_resume: false,
+            gap_after_resume: None,
+            backwards: 0,
+            frames_after_resume: 0,
+        }
+    }
+
+    fn total(&self) -> Duration {
+        self.pause_for.unwrap_or(Duration::ZERO)
+    }
+
+    fn holding(&self) -> bool {
+        matches!(self.phase, PausePhase::Paused(_))
+    }
+
+    fn step(&mut self, player: &mut crate::player::CorePlayer, played: Duration) {
+        let Some(pause_for) = self.pause_for else {
+            return;
+        };
+        match self.phase {
+            PausePhase::Playing if played >= PAUSE_AFTER => {
+                player.pause();
+                self.phase = PausePhase::Paused(Instant::now());
+            }
+            PausePhase::Paused(at) if at.elapsed() >= pause_for => {
+                player.play_with_muted(false);
+                let now = Instant::now();
+                self.started_at = Some(now);
+                self.first_after_resume = true;
+                self.phase = PausePhase::Resumed(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn frame(&mut self, pts: Duration) {
+        if self.pause_for.is_none() {
+            return;
+        }
+        if self.last_pts.is_some_and(|last| pts < last) {
+            self.backwards += 1;
+        }
+        self.last_pts = Some(pts);
+        if let (PausePhase::Resumed(at), true) = (&self.phase, self.first_after_resume) {
+            self.gap_after_resume = Some(at.elapsed());
+            self.first_after_resume = false;
+            self.phase = PausePhase::Done;
+        }
+        if matches!(self.phase, PausePhase::Done) {
+            self.frames_after_resume += 1;
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self.pause_for {
+            None => Value::Null,
+            Some(d) => json!({
+                "pause_for_s": d.as_secs_f64(),
+                "resumed": self.started_at.is_some(),
+                "gap_after_resume_ms": self.gap_after_resume.map(|g| g.as_secs_f64() * 1000.0),
+                "monotonic": self.backwards == 0,
+                "backwards_steps": self.backwards,
+                "frames_after_resume": self.frames_after_resume,
+            }),
+        }
+    }
 }
 
 fn display_kind_label(k: DisplayKind) -> String {
@@ -715,6 +812,61 @@ pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<F
     }
 }
 
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
+    crate::audio_output::set_null_output(null_audio);
+    let Some(thread) = crate::frame_queue::AudioThread::on_timeline(
+        &url_of(source),
+        crate::frame_queue::VideoTimeline {
+            start_time: None,
+            origin: None,
+        },
+        None,
+        Default::default(),
+        None,
+        crate::audio_buffer::AudioBufferPolicy::from_environment(),
+    ) else {
+        return json!({ "error": "the audio thread did not start" });
+    };
+    let handle = thread.handle();
+    handle.enable_playback_epoch();
+    thread.play();
+    let limit = Duration::from_secs_f64(seconds);
+    let started = Instant::now();
+    while started.elapsed() < limit && !thread.exited() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let status = handle.status();
+    json!({
+        "error": status.error,
+        "stream_end": status.stream_end.map(|e| format!("{e:?}")),
+        "ended": status.ended,
+        "thread_exited": thread.exited(),
+        "codec": status.codec,
+        "source_rate": status.source_rate,
+        "source_channels": status.source_channels,
+    })
+}
+
+#[cfg(not(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+)))]
+fn play_audio_only(_source: &str, _seconds: f64, _null_audio: bool) -> Value {
+    json!({ "error": "audio playback needs the ffmpeg and device-audio features" })
+}
+
 const TAP_WINDOW_FRAMES: usize = 2048;
 const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
 
@@ -729,12 +881,14 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let probed = probe_source(source, &options.probe)?;
     let planned = negotiate(&probed.inputs, &[]);
     if probed.inputs.video.is_none() {
+        let audio = play_audio_only(source, options.seconds, options.null_audio);
         return Ok(Report {
             json: json!({
                 "source": redact_credentials(source),
                 "plan": plan_json(&planned),
                 "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
                 "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
+                "audio": audio,
                 "open_ms": first.as_ref().map(|f| f.open_ms),
                 "first_block_ms": first.as_ref().map(|f| f.first_block_ms),
                 "prepared": prepared,
@@ -755,9 +909,15 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     if hardware_disabled {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     }
+    #[cfg(feature = "device-audio")]
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    if let Some(frames) = options.probe.null_audio_frames {
+        player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
+            crate::audio_buffer::BufferChoice::Fixed(frames),
+        ));
+    }
     player.set_variant_height(options.probe.variant_height);
     player.init_decoder();
     let init_deadline = Instant::now() + Duration::from_secs(60);
@@ -834,7 +994,13 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut tap = player.audio_tap(TAP_CAPACITY_FRAMES);
     let mut tap_window = Vec::new();
     let mut tap_info = crate::audio_tap::TapInfo::default();
-    while play_start.elapsed() < limit && !player.is_eos() {
+    let mut pause_state = PauseWalk::new(options.pause_for);
+    while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
+        pause_state.step(&mut player, play_start.elapsed());
+        if pause_state.holding() {
+            std::thread::sleep(Duration::from_millis(2));
+            continue;
+        }
         let latest = tap.read_latest(TAP_WINDOW_FRAMES, &mut tap_window);
         if latest.sample_rate != 0 {
             tap_info = latest;
@@ -854,6 +1020,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         if first_frame_ms.is_none() {
             first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
+        pause_state.frame(frame.pts);
         last_pts = frame.pts;
         let import_started = Instant::now();
         match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
@@ -957,6 +1124,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "hardware_disabled": hardware_disabled,
             "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
+            "pause": pause_state.json(),
             "first_frame_ms": first_frame_ms,
             "last_pts_s": last_pts.as_secs_f64(),
             "stage_timings_ms": {
@@ -995,6 +1163,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             },
             "audio": {
                 "null_output": options.null_audio,
+                "largest_callback_ms": handle.largest_callback().as_secs_f64() * 1000.0,
                 "monotonic": {
                     "backward_jumps": handle.played_order_violations(),
                     "worst_jump_us": handle.played_order_worst_us(),
@@ -1016,6 +1185,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "frames_imported_zero_copy": zero_copy_frames,
             "frames_copied_through_cpu": copied_frames,
+            "cuda_bridge": cuda_bridge_json(&renderer),
             "tone_mapped": params.and_then(|p| p.tone).map(|t| t.tone_map),
             "display": display_kind_label(display.kind),
             "centre_pixel_rgba": centre,
@@ -1026,6 +1196,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     })
 }
 
+#[cfg(feature = "device-audio")]
 pub fn measure_audio(
     seconds_per_size: u64,
     history_file: Option<&std::path::Path>,
@@ -1055,6 +1226,32 @@ pub fn measure_audio(
             "saved": history_file.is_some(),
         }),
     })
+}
+
+#[cfg(not(feature = "device-audio"))]
+pub fn measure_audio(
+    _seconds_per_size: u64,
+    _history_file: Option<&std::path::Path>,
+) -> Result<Report, String> {
+    Err("measure-audio needs the device-audio feature".into())
+}
+
+#[cfg(all(target_pointer_width = "64", feature = "hwmedia"))]
+fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
+    match renderer.cuda_bridge_stats() {
+        Some(s) => json!({
+            "opaque_fd_frames": s.opaque_frames,
+            "pinned_cpu_frames": s.pinned_cpu_frames,
+            "refusals": s.refusals,
+            "last_refusal": s.last_refusal,
+        }),
+        None => Value::Null,
+    }
+}
+
+#[cfg(not(all(target_pointer_width = "64", feature = "hwmedia")))]
+fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
+    Value::Null
 }
 
 fn percentiles(samples: &[f64]) -> Value {

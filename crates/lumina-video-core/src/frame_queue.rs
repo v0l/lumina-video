@@ -1065,6 +1065,12 @@ impl AudioThread {
         self.stop_flag.store(true, Ordering::Release);
         let _ = self.command_tx.send(DecodeCommand::Stop);
     }
+
+    pub fn exited(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
+    }
 }
 
 #[cfg(all(
@@ -1225,6 +1231,43 @@ const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
         target_os = "windows"
     )
 ))]
+const RETRY_EXPANSION: usize = 2;
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn sample_period(sample_rate: u32, channels: u16) -> Duration {
+    let rate = u64::from(sample_rate.max(1)) * u64::from(channels.max(1));
+    Duration::from_nanos(1_000_000_000 / rate)
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn retry_delay(attempts: usize, period: Duration) -> Duration {
+    period
+        .saturating_mul(attempts.min(RETRY_EXPANSION) as u32)
+        .max(period)
+}
+
+#[cfg(all(
+    feature = "ffmpeg",
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
 struct AudioWorkerState {
     resume_at: Option<Duration>,
     playing: bool,
@@ -1333,6 +1376,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Continue(Some(false))
         }
         DecodeCommand::Seek(position) => {
+            handle.clear_stream_end();
             handle.update_status(|s| s.ended = false);
             feed.flush();
             feed.expect_start(Some(position));
@@ -1348,6 +1392,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
         | DecodeCommand::SelectSubtitle(_)
         | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
         DecodeCommand::SelectAudio(track) => {
+            handle.clear_stream_end();
             let resume = state.position(handle, feed.awaiting_first());
             let selected = decoder.select_track(track);
             if let Err(e) = &selected {
@@ -1581,7 +1626,13 @@ fn audio_thread_main(
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
         handle.set_available(true);
         handle.set_output_name(Some("null".to_string()));
-        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0);
+        let period = match buffer_policy.forced {
+            Some(crate::audio_buffer::BufferChoice::Fixed(frames)) => {
+                Duration::from_secs_f64(f64::from(frames) / f64::from(device_sample_rate))
+            }
+            _ => crate::packet_audio::NULL_OUTPUT_PERIOD,
+        };
+        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0, period);
         (Box::new(output), producer, 2)
     } else {
         match AudioPlayer::new_ring_buffer_with_channels(
@@ -1614,6 +1665,7 @@ fn audio_thread_main(
     let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), device_sample_rate);
     feed.expect_start(Some(Duration::ZERO));
     let mut state = AudioWorkerState::new();
+    let mut attempts = 0usize;
     if let Some(resume) = resume {
         let context = AudioCommandContext {
             media: &media,
@@ -1707,13 +1759,19 @@ fn audio_thread_main(
                     state.seeking = false;
                 }
                 state.empty_decode_count = 0;
+                attempts = 0;
                 samples
             }
             Ok(None) => {
                 let eof = decoder.is_eof();
                 if eof {
                     feed.finish();
-                    handle.update_status(|s| s.ended = true);
+                    handle.update_status(|s| {
+                        s.ended = true;
+                        if s.stream_end.is_none() {
+                            s.stream_end = Some(crate::audio::AudioStreamEnd::Ended);
+                        }
+                    });
                 }
                 state.on_empty_decode(eof);
                 if state.gave_up_before_first_sample(&feed) {
@@ -1723,11 +1781,20 @@ fn audio_thread_main(
                 continue;
             }
             Err(e) => {
-                tracing::error!("Audio decode error: {}", e);
                 if feed.awaiting_first() {
                     handle.report_start_failure(format!("audio decode failed before the first sample: {e}"));
+                    return;
                 }
-                thread::sleep(Duration::from_millis(10));
+                if e.is_stream_read() {
+                    tracing::error!("Audio stream read failed, playback stopped: {}", e);
+                    handle.report_stream_end(crate::audio::AudioStreamEnd::Errored(e.to_string()));
+                    return;
+                }
+                attempts += 1;
+                let period = sample_period(decoder.metadata().sample_rate, player_channels);
+                let delay = retry_delay(attempts, period);
+                tracing::warn!("Audio decode error, retry {} in {delay:?}: {e}", attempts);
+                thread::sleep(delay);
                 continue;
             }
         };
@@ -2061,6 +2128,16 @@ mod tests {
             state.on_empty_decode(true);
             assert!(!state.playing);
             assert!(!state.seeking);
+        }
+
+        #[test]
+        fn the_retry_backoff_grows_with_the_attempts_and_stays_bounded() {
+            let period = sample_period(48_000, 2);
+            assert_eq!(period, Duration::from_nanos(1_000_000_000 / 96_000));
+            assert_eq!(retry_delay(1, period), period);
+            assert_eq!(retry_delay(2, period), period * 2);
+            assert_eq!(retry_delay(3, period), period * 2);
+            assert_eq!(retry_delay(usize::MAX, period), period * 2);
         }
 
         #[test]

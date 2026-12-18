@@ -324,6 +324,9 @@ pub trait VideoDecoderProvider: Send + Sync {
     fn hardware_label(&self, _stream: &StreamInfo) -> Option<String> {
         None
     }
+    fn frame_route_note(&self, _stream: &StreamInfo) -> Option<String> {
+        None
+    }
     fn supports(&self, stream: &StreamInfo) -> Result<(), String>;
     fn supports_raw(&self, codec: RawCodec) -> Result<(), String>;
     fn open_raw(&self, spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError>;

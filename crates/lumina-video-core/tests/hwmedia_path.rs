@@ -239,6 +239,48 @@ fn ten_bit_stream_plays_software_when_only_eight_bit_is_offered() {
 }
 
 #[test]
+fn a_ten_bit_stream_follows_the_fake_backend_capability_table_in_the_decode_path() {
+    use hwmedia::fake::{FakeBackend, Script};
+    use hwmedia::{Capabilities, CodecCaps, Implementation};
+    for (offered, hardware) in [(vec![8u8, 10], true), (vec![8], false)] {
+        let mut caps = Capabilities::empty("fake");
+        let mut entry = CodecCaps::new(
+            Media::Video,
+            Direction::Decode,
+            Codec::Hevc,
+            Implementation::Hardware,
+        );
+        entry.provider = "nvdec".into();
+        entry.bit_depths = offered.clone();
+        caps.entries.push(entry);
+        let decoder = MediaVideoDecoder::open(
+            &fixture("counter_hevc_10bit.mkv"),
+            providers_with_backend(FakeBackend::shared(Script::new(caps))),
+        )
+        .expect("open");
+        let info = decoder.decode_path();
+        if hardware {
+            assert_eq!(
+                info.path,
+                DecodePath::Hardware {
+                    backend: "hwmedia:nvdec".into()
+                },
+                "{offered:?}: {:?}",
+                info.reason
+            );
+            continue;
+        }
+        assert_eq!(info.path, DecodePath::Software, "{offered:?}");
+        assert_eq!(
+            info.reason,
+            DecodePathReason::CapabilityQuery(
+                "hwmedia: Capability refused: Unsupported: bit depth 10 is not in [8]".into()
+            )
+        );
+    }
+}
+
+#[test]
 fn a_stream_the_hardware_refuses_mid_playback_falls_back_to_software_with_hwmedia_s_reason() {
     use hwmedia::fake::{FakeBackend, Script};
     use hwmedia::{Capabilities, CodecCaps, Error, Implementation, Layer};

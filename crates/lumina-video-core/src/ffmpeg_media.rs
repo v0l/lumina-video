@@ -453,6 +453,11 @@ struct FfmpegDemuxer {
     info: ContainerInfo,
 }
 
+fn is_end_of_stream(error: &ffmpeg::Error) -> bool {
+    let message = error.to_string();
+    message.contains("End of file") || message.contains("EOF")
+}
+
 impl Demuxer for FfmpegDemuxer {
     fn info(&self) -> &ContainerInfo {
         &self.info
@@ -470,6 +475,7 @@ impl Demuxer for FfmpegDemuxer {
                 payload: Box::new(FfPacket(packet)),
             })),
             Err(ffmpeg::Error::Eof) => Ok(None),
+            Err(e) if is_end_of_stream(&e) => Ok(None),
             Err(e) => Err(MediaError::Decode(format!("read: {e}"))),
         }
     }
@@ -1003,22 +1009,26 @@ impl FfmpegAudioDecode {
     }
 
     fn ensure_resampler(&mut self, frame: &ffmpeg::frame::Audio) -> Result<(), MediaError> {
+        let layout = self.output_layout();
+        let rate = self.output.sample_rate.max(1);
+        let input = frame_layout_for(frame);
         let stale = self.resampler.as_ref().is_none_or(|r| {
             let i = r.input();
             i.format != frame.format()
                 || i.rate != frame.rate()
-                || i.channel_layout != frame.channel_layout()
+                || i.channel_layout != input
+                || r.output().rate != rate
+                || r.output().channel_layout != layout
         });
         if stale {
-            let layout = self.output_layout();
             self.resampler = Some(
                 ffmpeg::software::resampling::Context::get(
                     frame.format(),
-                    frame.channel_layout(),
+                    input,
                     frame.rate(),
                     ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
                     layout,
-                    self.output.sample_rate,
+                    rate,
                 )
                 .map_err(|e| MediaError::Decode(format!("resampler: {e}")))?,
             );
@@ -1081,6 +1091,16 @@ impl AudioDecode for FfmpegAudioDecode {
             Ok(()) => {
                 self.ensure_resampler(&frame)?;
                 let layout = self.output_layout();
+                let input = frame_layout_for(&frame);
+                if frame.channel_layout() != input {
+                    // SAFETY: the frame was just received and owns its layout; the replacement is derived from its own channel count.
+                    unsafe {
+                        let frame_ptr = frame.as_mut_ptr();
+                        let layout_ptr = &mut (*frame_ptr).ch_layout;
+                        ffi::av_channel_layout_uninit(layout_ptr);
+                        ffi::av_channel_layout_default(layout_ptr, input.channels());
+                    }
+                }
                 let Some(resampler) = self.resampler.as_mut() else {
                     return Err(MediaError::Decode("resampler missing".into()));
                 };
@@ -1093,9 +1113,17 @@ impl AudioDecode for FfmpegAudioDecode {
                     capacity,
                     layout,
                 );
+                let frame_layout = frame.channel_layout();
                 resampler
                     .run(&frame, &mut out)
-                    .map_err(|e| MediaError::Decode(format!("resample: {e}")))?;
+                    .map_err(|e| {
+                        MediaError::Decode(format!(
+                            "resample: {e} (frame {} Hz {frame_layout:?} ch, out {} Hz {} ch)",
+                            frame.rate(),
+                            self.output.sample_rate,
+                            self.output.channels
+                        ))
+                    })?;
                 let channels = self.output.channels.max(1) as usize;
                 let wanted = out.samples() * channels;
                 let data: Vec<f32> = out
@@ -1153,6 +1181,22 @@ fn ffmpeg_layout(channels: u16) -> ffmpeg::ChannelLayout {
         6 => ffmpeg::ChannelLayout::_5POINT1,
         8 => ffmpeg::ChannelLayout::_7POINT1,
         _ => ffmpeg::ChannelLayout::STEREO,
+    }
+}
+
+fn frame_layout_for(frame: &ffmpeg::frame::Audio) -> ffmpeg::ChannelLayout {
+    let layout = frame.channel_layout();
+    if !layout.is_empty() {
+        return layout;
+    }
+    let channels = u16::try_from(layout.channels()).unwrap_or(2);
+    match channels {
+        1 => ffmpeg::ChannelLayout::MONO,
+        2 => ffmpeg::ChannelLayout::STEREO,
+        4 => ffmpeg::ChannelLayout::QUAD,
+        6 => ffmpeg::ChannelLayout::_5POINT1,
+        8 => ffmpeg::ChannelLayout::_7POINT1,
+        n => ffmpeg::ChannelLayout::default(n as i32),
     }
 }
 

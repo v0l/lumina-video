@@ -82,6 +82,10 @@ case "$target_os" in
     macos)
         configure_args+=(--enable-securetransport)
         ;;
+    linux-aarch64)
+        configure_args+=(--enable-gnutls --enable-cross-compile --arch=aarch64 --target-os=linux
+            --cross-prefix=aarch64-linux-gnu- --pkg-config=pkg-config)
+        ;;
     *)
         configure_args+=(--enable-gnutls)
         ;;

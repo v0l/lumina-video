@@ -467,7 +467,11 @@ impl MediaVideoDecoder {
                         Ok(decoder) => {
                             let label =
                                 hw.hardware_label(video).unwrap_or_else(|| hw.name().into());
-                            return Ok((decoder, DecodePathInfo::hardware(label)));
+                            let mut info = DecodePathInfo::hardware(label);
+                            if let Some(note) = hw.frame_route_note(video) {
+                                info.reason = DecodePathReason::CapabilityQuery(note);
+                            }
+                            return Ok((decoder, info));
                         }
                         Err(e) => {
                             tracing::warn!("{} failed to open: {e}", hw.name());
@@ -1024,6 +1028,10 @@ pub struct MediaAudioDecoder {
     eof: bool,
     seeking: bool,
     empty_after_seek: u32,
+    read_error: Option<String>,
+    url: String,
+    last_pts: Option<Duration>,
+    reopened_at: Option<Duration>,
 }
 
 const MAX_EMPTY_AFTER_SEEK: u32 = 100;
@@ -1066,6 +1074,9 @@ impl MediaAudioDecoder {
         demuxer.set_active_streams(&[stream.index])?;
         Ok(Self {
             providers,
+            url: url.to_string(),
+            last_pts: None,
+            reopened_at: None,
             demuxer,
             decoder,
             stream,
@@ -1077,6 +1088,7 @@ impl MediaAudioDecoder {
             eof: false,
             seeking: false,
             empty_after_seek: 0,
+            read_error: None,
         })
     }
 
@@ -1132,7 +1144,12 @@ impl MediaAudioDecoder {
         self.stream = stream;
         self.eof = false;
         self.eof_sent = false;
+        self.read_error = None;
         Ok(())
+    }
+
+    pub fn read_error(&self) -> Option<&str> {
+        self.read_error.as_deref()
     }
 
     pub fn decode_next(&mut self) -> Result<Option<AudioSamples>, MediaError> {
@@ -1147,6 +1164,7 @@ impl MediaAudioDecoder {
                     if self.relative {
                         samples.pts = samples.pts.saturating_sub(self.origin);
                     }
+                    self.last_pts = Some(samples.pts);
                     return Ok(Some(samples));
                 }
                 Receive::Finished => {
@@ -1158,14 +1176,14 @@ impl MediaAudioDecoder {
                         self.eof = true;
                         return Ok(None);
                     }
-                    match self.demuxer.read()? {
-                        Some(p) if p.stream == self.stream.index => {
+                    match self.demuxer.read() {
+                        Ok(Some(p)) if p.stream == self.stream.index => {
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("audio packet rejected: {e}");
                             }
                         }
-                        Some(_) => {}
-                        None => {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
                             if self.seeking {
                                 self.empty_after_seek += 1;
                                 if self.empty_after_seek >= MAX_EMPTY_AFTER_SEEK {
@@ -1177,6 +1195,12 @@ impl MediaAudioDecoder {
                             self.decoder.drain();
                             self.eof_sent = true;
                         }
+                        Err(e) => {
+                            if let Err(e) = self.reopen_after(e) {
+                                self.read_error = Some(e.to_string());
+                                return Err(e);
+                            }
+                        }
                     }
                 }
             }
@@ -1185,6 +1209,21 @@ impl MediaAudioDecoder {
 
     pub fn is_eof(&self) -> bool {
         self.eof
+    }
+
+    fn reopen_after(&mut self, error: MediaError) -> Result<(), MediaError> {
+        let at = self.last_pts.unwrap_or(Duration::ZERO);
+        if !matches!(error, MediaError::Decode(_)) || self.reopened_at == Some(at) {
+            return Err(error);
+        }
+        self.reopened_at = Some(at);
+        let mut fresh = self.providers.demuxer.open(&self.url)?;
+        fresh.set_active_streams(&[self.stream.index])?;
+        fresh.seek(at.saturating_add(self.origin))?;
+        self.demuxer = fresh;
+        self.decoder.flush();
+        self.eof_sent = false;
+        Ok(())
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
@@ -1199,6 +1238,7 @@ impl MediaAudioDecoder {
         self.eof_sent = false;
         self.seeking = true;
         self.empty_after_seek = 0;
+        self.read_error = None;
         Ok(())
     }
 }

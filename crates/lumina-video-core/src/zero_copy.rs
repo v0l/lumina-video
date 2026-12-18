@@ -476,6 +476,8 @@ pub mod macos {
             wgpu::TextureFormat::Rgba8Unorm => Ok(MTLPixelFormat::RGBA8Unorm),
             wgpu::TextureFormat::R8Unorm => Ok(MTLPixelFormat::R8Unorm),
             wgpu::TextureFormat::Rg8Unorm => Ok(MTLPixelFormat::RG8Unorm),
+            wgpu::TextureFormat::R16Unorm => Ok(MTLPixelFormat::R16Unorm),
+            wgpu::TextureFormat::Rg16Unorm => Ok(MTLPixelFormat::RG16Unorm),
             wgpu::TextureFormat::Bgra8UnormSrgb => Ok(MTLPixelFormat::BGRA8Unorm_sRGB),
             wgpu::TextureFormat::Rgba8UnormSrgb => Ok(MTLPixelFormat::RGBA8Unorm_sRGB),
             _ => {
@@ -537,6 +539,28 @@ pub mod linux {
     use std::ffi::CStr;
     use std::os::fd::RawFd;
     use tracing::{debug, info, warn};
+
+    pub fn yuv_plane_specs(
+        format: super::super::video::PixelFormat,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<(u32, u32, wgpu::TextureFormat)>, ZeroCopyError> {
+        use super::super::video::PixelFormat;
+        use wgpu::TextureFormat as F;
+        let (cw, ch) = (width / 2, height / 2);
+        match format {
+            PixelFormat::Nv12 => Ok(vec![(width, height, F::R8Unorm), (cw, ch, F::Rg8Unorm)]),
+            PixelFormat::P010 => Ok(vec![(width, height, F::R16Unorm), (cw, ch, F::Rg16Unorm)]),
+            PixelFormat::Yuv420p => Ok(vec![
+                (width, height, F::R8Unorm),
+                (cw, ch, F::R8Unorm),
+                (cw, ch, F::R8Unorm),
+            ]),
+            other => Err(ZeroCopyError::InvalidResource(format!(
+                "Format {other:?} is not a multi-plane YUV format"
+            ))),
+        }
+    }
 
     /// Per-plane DMABuf metadata for multi-plane import.
     ///
@@ -898,7 +922,6 @@ pub mod linux {
     /// - `dmabuf` must contain a valid DMABuf file descriptor
     /// - The DMABuf must remain valid for the lifetime of the returned texture
     /// - The caller must ensure the DMABuf fd is not closed while the texture is in use
-    /// - The fd ownership IS transferred to Vulkan - do NOT close it after this call
     /// - The DMABuf content must match the specified width, height, and format
     ///
     /// # Required Vulkan Extensions
@@ -1099,9 +1122,18 @@ pub mod linux {
             let mem_requirements = vk_device.get_image_memory_requirements(vk_image);
 
             // Step 3: Import external memory from DMABuf fd
+            let imported_fd = libc::dup(dmabuf.fd());
+            if imported_fd < 0 {
+                vk_device.destroy_image(vk_image, None);
+                return Err(ZeroCopyError::InvalidResource(format!(
+                    "Failed to dup DMABuf fd {}: {}",
+                    dmabuf.fd(),
+                    std::io::Error::last_os_error()
+                )));
+            }
             let mut import_memory_info = vk::ImportMemoryFdInfoKHR::default()
                 .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
-                .fd(dmabuf.fd());
+                .fd(imported_fd);
 
             // Find suitable memory type (device local preferred)
             let memory_type_index = find_memory_type_index(
@@ -1122,6 +1154,7 @@ pub mod linux {
             .ok_or_else(|| {
                 // Clean up the image before returning error
                 vk_device.destroy_image(vk_image, None);
+                libc::close(imported_fd);
                 ZeroCopyError::TextureCreationFailed(
                     "No suitable memory type for DMABuf import".to_string(),
                 )
@@ -1136,6 +1169,7 @@ pub mod linux {
                 .allocate_memory(&memory_allocate_info, None)
                 .map_err(|e| {
                     vk_device.destroy_image(vk_image, None);
+                    libc::close(imported_fd);
                     ZeroCopyError::TextureCreationFailed(format!(
                         "vkAllocateMemory (DMABuf import) failed: {:?}",
                         e
@@ -1266,7 +1300,6 @@ pub mod linux {
     ///
     /// - `dmabuf` must contain valid DMABuf file descriptors for all planes
     /// - The DMABufs must remain valid for the lifetime of the returned textures
-    /// - The fd ownership IS transferred to Vulkan - do NOT close them after this call
     ///
     /// # Arguments
     ///
@@ -1310,7 +1343,7 @@ pub mod linux {
 
         // Validate plane count matches format
         let expected_planes = match format {
-            PixelFormat::Nv12 => 2,
+            PixelFormat::Nv12 | PixelFormat::P010 => 2,
             PixelFormat::Yuv420p => 3,
             _ => {
                 return Err(ZeroCopyError::InvalidResource(format!(
@@ -1366,26 +1399,7 @@ pub mod linux {
             dmabuf.num_planes()
         );
 
-        // Build per-plane import specifications
-        let plane_specs: Vec<(u32, u32, wgpu::TextureFormat)> = match format {
-            PixelFormat::Nv12 => vec![
-                // Plane 0: Y (luma) - full resolution, R8
-                (width, height, wgpu::TextureFormat::R8Unorm),
-                // Plane 1: UV (chroma) - half resolution, RG8 (interleaved)
-                (width / 2, height / 2, wgpu::TextureFormat::Rg8Unorm),
-            ],
-            PixelFormat::Yuv420p => vec![
-                // Plane 0: Y (luma) - full resolution, R8
-                (width, height, wgpu::TextureFormat::R8Unorm),
-                // Plane 1: U (Cb) - half resolution, R8
-                (width / 2, height / 2, wgpu::TextureFormat::R8Unorm),
-                // Plane 2: V (Cr) - half resolution, R8
-                (width / 2, height / 2, wgpu::TextureFormat::R8Unorm),
-            ],
-            _ => unreachable!(),
-        };
-
-        // Import each plane as a separate texture
+        let plane_specs = yuv_plane_specs(format, width, height)?;
         let mut textures = Vec::with_capacity(plane_specs.len());
 
         for (i, ((plane_width, plane_height, wgpu_format), plane)) in
@@ -1459,7 +1473,6 @@ pub mod linux {
     ///
     /// - `planes` must contain valid DMABuf plane handles with the same FD
     /// - The DMABuf must remain valid for the lifetime of the returned textures
-    /// - The fd ownership IS transferred to Vulkan - do NOT close it after this call
     ///
     /// # Arguments
     ///
@@ -1496,7 +1509,7 @@ pub mod linux {
 
         // Validate plane count matches format
         let expected_planes = match format {
-            PixelFormat::Nv12 => 2,
+            PixelFormat::Nv12 | PixelFormat::P010 => 2,
             PixelFormat::Yuv420p => 3,
             _ => {
                 return Err(ZeroCopyError::InvalidResource(format!(
@@ -1524,24 +1537,7 @@ pub mod linux {
             fd
         );
 
-        // Build per-plane import specifications
-        let plane_specs: Vec<(u32, u32, wgpu::TextureFormat)> = match format {
-            PixelFormat::Nv12 => vec![
-                // Plane 0: Y (luma) - full resolution, R8
-                (width, height, wgpu::TextureFormat::R8Unorm),
-                // Plane 1: UV (chroma) - half resolution, RG8 (interleaved)
-                (width / 2, height / 2, wgpu::TextureFormat::Rg8Unorm),
-            ],
-            PixelFormat::Yuv420p => vec![
-                // Plane 0: Y (luma) - full resolution, R8
-                (width, height, wgpu::TextureFormat::R8Unorm),
-                // Plane 1: U (Cb) - half resolution, R8
-                (width / 2, height / 2, wgpu::TextureFormat::R8Unorm),
-                // Plane 2: V (Cr) - half resolution, R8
-                (width / 2, height / 2, wgpu::TextureFormat::R8Unorm),
-            ],
-            _ => unreachable!(),
-        };
+        let plane_specs = yuv_plane_specs(format, width, height)?;
 
         // Import each plane as a separate texture using dup'd FD
         let mut textures = Vec::with_capacity(plane_specs.len());
@@ -1554,39 +1550,9 @@ pub mod linux {
                 i, plane_width, plane_height, wgpu_format, plane.offset, plane.stride, plane.size
             );
 
-            // Each plane import needs its own FD since Vulkan takes ownership
-            // For the first plane, we use the original fd
-            // For subsequent planes, we dup the fd
-            let plane_fd = if i == 0 {
-                fd
-            } else {
-                let dup_fd = libc::dup(fd);
-                if dup_fd < 0 {
-                    warn!(
-                        "Failed to dup DMABuf fd {} for plane {}: {}",
-                        fd,
-                        i,
-                        std::io::Error::last_os_error()
-                    );
-                    return Err(ZeroCopyError::InvalidResource(format!(
-                        "Failed to dup DMABuf fd for plane {}: {}",
-                        i,
-                        std::io::Error::last_os_error()
-                    )));
-                }
-                dup_fd
-            };
+            let single_plane_handle =
+                DmaBufHandle::single_plane(fd, plane.size, plane.offset, plane.stride, modifier);
 
-            // Create a single-plane handle for this plane with the correct offset
-            let single_plane_handle = DmaBufHandle::single_plane(
-                plane_fd,
-                plane.size,
-                plane.offset,
-                plane.stride,
-                modifier,
-            );
-
-            // Import using the existing single-plane function
             match import_dmabuf(
                 device,
                 single_plane_handle,
@@ -1598,14 +1564,6 @@ pub mod linux {
                     textures.push(texture);
                 }
                 Err(e) => {
-                    // Close the dup'd FD for this plane since import_dmabuf failed
-                    // (import_dmabuf takes ownership on success, but on failure we must clean up)
-                    // Note: plane 0 uses the original fd which caller owns, so only close if i > 0
-                    if i > 0 {
-                        unsafe {
-                            libc::close(plane_fd);
-                        }
-                    }
                     warn!(
                         "Failed to import plane {} from single-FD layout: {:?}",
                         i, e
@@ -1637,6 +1595,8 @@ pub mod linux {
             wgpu::TextureFormat::Rgba8Unorm => Ok(vk::Format::R8G8B8A8_UNORM),
             wgpu::TextureFormat::R8Unorm => Ok(vk::Format::R8_UNORM),
             wgpu::TextureFormat::Rg8Unorm => Ok(vk::Format::R8G8_UNORM),
+            wgpu::TextureFormat::R16Unorm => Ok(vk::Format::R16_UNORM),
+            wgpu::TextureFormat::Rg16Unorm => Ok(vk::Format::R16G16_UNORM),
             wgpu::TextureFormat::Bgra8UnormSrgb => Ok(vk::Format::B8G8R8A8_SRGB),
             wgpu::TextureFormat::Rgba8UnormSrgb => Ok(vk::Format::R8G8B8A8_SRGB),
             // NV12 is a multi-plane format (Y plane + interleaved UV plane) that requires

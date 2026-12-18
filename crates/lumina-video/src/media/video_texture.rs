@@ -673,7 +673,7 @@ impl VideoTexture {
     ) -> Result<Self, ZeroCopyError> {
         // Handle NV12 (2 planes) vs YUV420p (3 planes)
         let (y_texture, u_texture, v_texture) = match format {
-            PixelFormat::Nv12 => {
+            PixelFormat::Nv12 | PixelFormat::P010 => {
                 // NV12: Y (plane 0), UV interleaved (plane 1)
                 // The UV texture is used for both U and V bindings
                 // The shader will sample .r for U and .g for V from the RG8 texture
@@ -1102,7 +1102,14 @@ mod native_render_callback {
                     let mut texture_guard = self.texture.lock();
                     let mut imported_ok = false;
 
-                    let imported = if surface.format == PixelFormat::Nv12 {
+                    let sixteen_bit_planes = device
+                        .features()
+                        .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM);
+                    let biplanar = surface.format == PixelFormat::Nv12
+                        || (surface.format == PixelFormat::P010 && sixteen_bit_planes);
+                    let imported = if biplanar {
+                        let [luma, chroma, _] =
+                            lumina_video_core::gpu_video::plane_formats(surface.format, false);
                         let plane = |index: usize, w: u32, h: u32, f: wgpu::TextureFormat| unsafe {
                             zero_copy::macos::import_iosurface_plane(
                                 device,
@@ -1113,31 +1120,31 @@ mod native_render_callback {
                                 f,
                             )
                         };
-                        plane(
-                            0,
-                            surface.width,
-                            surface.height,
-                            wgpu::TextureFormat::R8Unorm,
-                        )
-                        .and_then(|y| {
-                            plane(
-                                1,
-                                surface.width.div_ceil(2),
-                                surface.height.div_ceil(2),
-                                wgpu::TextureFormat::Rg8Unorm,
-                            )
-                            .map(|uv| vec![y, uv])
-                        })
-                        .and_then(|planes| {
-                            VideoTexture::from_imported_yuv_planes(
-                                device,
-                                video_resources,
-                                planes,
-                                surface.width,
-                                surface.height,
-                                PixelFormat::Nv12,
-                            )
-                        })
+                        plane(0, surface.width, surface.height, luma)
+                            .and_then(|y| {
+                                plane(
+                                    1,
+                                    surface.width.div_ceil(2),
+                                    surface.height.div_ceil(2),
+                                    chroma,
+                                )
+                                .map(|uv| vec![y, uv])
+                            })
+                            .and_then(|planes| {
+                                VideoTexture::from_imported_yuv_planes(
+                                    device,
+                                    video_resources,
+                                    planes,
+                                    surface.width,
+                                    surface.height,
+                                    surface.format,
+                                )
+                            })
+                    } else if surface.format == PixelFormat::P010 {
+                        Err(zero_copy::ZeroCopyError::NotAvailable(
+                            "P010 IOSurface planes need TEXTURE_FORMAT_16BIT_NORM, which this device lacks"
+                                .to_string(),
+                        ))
                     } else {
                         unsafe {
                             zero_copy::macos::import_iosurface(
@@ -1641,8 +1648,12 @@ mod native_render_callback {
                         }
 
                         // Multi-plane formats: NV12, YUV420p
-                        PixelFormat::Nv12 | PixelFormat::Yuv420p => {
-                            // Convert LinuxGpuSurface planes to DmaBufPlaneHandle
+                        PixelFormat::Nv12 | PixelFormat::Yuv420p | PixelFormat::P010
+                            if surface.format != PixelFormat::P010
+                                || device
+                                    .features()
+                                    .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM) =>
+                        {
                             let plane_handles: Vec<_> = surface
                                 .planes
                                 .iter()
@@ -1794,7 +1805,7 @@ mod native_render_callback {
                         }
 
                         // Unsupported format: RGB24 (3-byte pixels not supported)
-                        PixelFormat::Rgb24 | PixelFormat::P010 | PixelFormat::Yuv420p10 => {
+                        _ => {
                             tracing::debug!(
                                 "Linux zero-copy: skipping {:?} format, using CPU path",
                                 surface.format

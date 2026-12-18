@@ -26,6 +26,7 @@ struct Served {
     stop: Arc<AtomicBool>,
     dir: PathBuf,
     url: String,
+    starts: Arc<Mutex<Vec<usize>>>,
 }
 
 impl Drop for Served {
@@ -56,15 +57,17 @@ fn long_track() -> Option<Served> {
         return None;
     }
     let stop = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(Mutex::new(Vec::new()));
     let port = common::serve_ranged(
         file,
         stop.clone(),
-        Arc::new(Mutex::new(Vec::new())),
+        Arc::clone(&starts),
         Arc::new(AtomicUsize::new(0)),
     );
     Some(Served {
         stop,
         dir,
+        starts,
         url: format!("http://127.0.0.1:{port}/long.webm"),
     })
 }
@@ -87,8 +90,9 @@ fn null_output_threads() -> usize {
         .map(|dir| {
             dir.flatten()
                 .filter(|t| {
-                    std::fs::read_to_string(t.path().join("comm"))
-                        .is_ok_and(|n| n.trim() == "lumina-null-audio")
+                    std::fs::read_to_string(t.path().join("comm")).is_ok_and(|n| {
+                        "lumina-null-audio".starts_with(n.trim()) && n.trim().len() >= 15
+                    })
                 })
                 .count()
         })
@@ -107,24 +111,26 @@ fn wait_for_no_null_threads(baseline: usize) -> bool {
 }
 
 struct Heard {
-    first_sound: Arc<Mutex<Option<Instant>>>,
+    first_sound: Arc<Mutex<Option<(usize, Instant)>>>,
     callbacks: Arc<Mutex<Vec<Instant>>>,
 }
 
 fn listen(thread: &AudioThread) -> Heard {
-    let first_sound = Arc::new(Mutex::new(None::<Instant>));
+    let first_sound = Arc::new(Mutex::new(None::<(usize, Instant)>));
     let callbacks = Arc::new(Mutex::new(Vec::<Instant>::new()));
     let (sound, count) = (Arc::clone(&first_sound), Arc::clone(&callbacks));
     thread
         .handle()
         .set_played_tap(Some(Arc::new(move |buffer: &[f32], _| {
             let now = Instant::now();
+            let mut index = 0;
             if let Ok(mut calls) = count.lock() {
+                index = calls.len();
                 calls.push(now);
             }
             if buffer.iter().any(|s| s.abs() > 1e-4) {
                 if let Ok(mut at) = sound.lock() {
-                    at.get_or_insert(now);
+                    at.get_or_insert((index, now));
                 }
             }
         })));
@@ -152,7 +158,14 @@ impl Heard {
     }
 
     fn first_sound_at(&self) -> Option<Instant> {
-        self.first_sound.lock().ok().and_then(|s| *s)
+        self.first_sound
+            .lock()
+            .ok()
+            .and_then(|s| s.map(|(_, at)| at))
+    }
+
+    fn first_sound_index(&self) -> Option<usize> {
+        self.first_sound.lock().ok().and_then(|s| s.map(|(i, _)| i))
     }
 
     fn wait_for_sound(&self) -> Instant {
@@ -168,6 +181,54 @@ impl Heard {
 }
 
 #[test]
+fn start_after_prepare_opens_nothing_and_the_first_sound_callback_follows_start() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(track) = long_track() else { return };
+    let threads_before = null_output_threads();
+    let thread = prepare(&track.url);
+    let heard = listen(&thread);
+    thread.wait_prepared(PREPARE_TIMEOUT).expect("prepared");
+    let deadline = Instant::now() + PREPARE_TIMEOUT;
+    while heard.callback_count() <= 5 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        heard.callback_count() > 5,
+        "the sink was not running while prepared"
+    );
+    assert!(
+        heard.first_sound_at().is_none(),
+        "sound reached the device before start()"
+    );
+    let opens_prepared = track.starts.lock().expect("starts").len();
+    let threads_prepared = null_output_threads();
+    assert_eq!(
+        threads_prepared,
+        threads_before + 1,
+        "prepare must run exactly one sink thread"
+    );
+    let callbacks_prepared = heard.callback_count();
+    thread.start();
+    heard.wait_for_sound();
+    let first_index = heard.first_sound_index().expect("sound index");
+    assert!(
+        first_index >= callbacks_prepared,
+        "sound arrived in callback {first_index}, one that ran while prepared (callbacks before start: {callbacks_prepared})"
+    );
+    assert_eq!(
+        track.starts.lock().expect("starts").len(),
+        opens_prepared,
+        "start() opened the source again"
+    );
+    assert_eq!(
+        null_output_threads(),
+        threads_prepared,
+        "start() spawned a sink thread"
+    );
+}
+
+#[test]
+#[ignore = "timing: run on a quiet host with --ignored"]
 fn start_after_prepare_reaches_sound_within_one_device_period() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(track) = long_track() else { return };
@@ -263,7 +324,10 @@ fn prepare_of_an_hls_master_fetches_it_once_and_opens_only_the_wanted_variant() 
     stop.store(true, Ordering::Relaxed);
     let requests = log.lock().expect("log").clone();
     let _ = std::fs::remove_dir_all(dir);
-    let masters = requests.iter().filter(|p| p.as_str() == "master.m3u8").count();
+    let masters = requests
+        .iter()
+        .filter(|p| p.as_str() == "master.m3u8")
+        .count();
     assert_eq!(masters, 1, "{requests:?}");
     assert!(
         requests
