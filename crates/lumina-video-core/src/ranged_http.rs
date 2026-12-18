@@ -123,6 +123,33 @@ fn io_error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
 
+const REFUSAL_STATUSES: [u16; 3] = [401, 403, 410];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeRefused {
+    pub status: u16,
+    pub pos: u64,
+    pub total: u64,
+}
+
+impl std::fmt::Display for RangeRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "range request at {} of {} bytes refused with HTTP status {}, the url will not serve more",
+            self.pos, self.total, self.status
+        )
+    }
+}
+
+impl std::error::Error for RangeRefused {}
+
+impl RangeRefused {
+    pub fn from_io(error: &io::Error) -> Option<&RangeRefused> {
+        error.get_ref()?.downcast_ref::<RangeRefused>()
+    }
+}
+
 impl RangedHttp {
     pub fn open(
         url: &str,
@@ -200,12 +227,12 @@ impl RangedHttp {
             (206, None) => {
                 return Err(RangedOpenError::Unsupported(
                     "partial response without a usable Content-Range".into(),
-                ))
+                ));
             }
             (200, _) => {
                 return Err(RangedOpenError::Unsupported(
                     "the server ignored the Range header".into(),
-                ))
+                ));
             }
             (other, _) => return Err(RangedOpenError::Failed(format!("HTTP status {other}"))),
         };
@@ -233,6 +260,13 @@ impl RangedHttp {
         let opened = Instant::now();
         let res = self.request(from, wanted).map_err(io_error)?;
         let status = res.status().as_u16();
+        if from > 0 && REFUSAL_STATUSES.contains(&status) {
+            return Err(io::Error::other(RangeRefused {
+                status,
+                pos: from,
+                total: self.total,
+            }));
+        }
         if status != 206 {
             return Err(io_error(format!(
                 "range request at {from} answered HTTP status {status}"
@@ -376,6 +410,16 @@ impl RangedHttp {
 
     fn recover(&mut self, error: io::Error) -> io::Result<()> {
         if error.kind() == io::ErrorKind::Interrupted || self.cancel.load(Ordering::Acquire) {
+            return Err(error);
+        }
+        if let Some(refused) = RangeRefused::from_io(&error) {
+            tracing::error!(
+                "ranged http host {} refused {} at {} of {} bytes, not retrying this url",
+                self.uri.host().unwrap_or("unknown"),
+                refused.status,
+                refused.pos,
+                refused.total
+            );
             return Err(error);
         }
         self.failures += 1;
@@ -540,6 +584,127 @@ mod tests {
         .expect("open");
         let mut got = Vec::new();
         assert!(reader.read_to_end(&mut got).is_err());
+    }
+
+    fn serve_until(
+        body: Vec<u8>,
+        serve_below: usize,
+        refusal: u16,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&refused);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut socket) = stream else { continue };
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let Some(range) = text.lines().find_map(|l| {
+                    l.to_ascii_lowercase()
+                        .strip_prefix("range: bytes=")
+                        .map(str::to_string)
+                }) else {
+                    continue;
+                };
+                let (a, b) = range.split_once('-').unwrap_or(("0", "0"));
+                let first: usize = a.trim().parse().unwrap_or(0);
+                let last: usize = b.trim().parse().unwrap_or(0).min(body.len() - 1);
+                if first >= serve_below {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let head = format!(
+                        "HTTP/1.1 {refusal} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(head.as_bytes());
+                    continue;
+                }
+                let slice = &body[first..=last];
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {first}-{last}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len(),
+                    slice.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(slice);
+            }
+        });
+        (port, refused)
+    }
+
+    fn open_local(port: u16, query: &str) -> RangedHttp {
+        RangedHttp::open(
+            &format!("http://127.0.0.1:{port}/a.mp3{query}"),
+            Duration::from_secs(5),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("open")
+    }
+
+    #[test]
+    fn a_refused_range_after_bytes_were_read_is_reported_and_not_retried() {
+        for status in [401u16, 403, 410] {
+            let body: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8).collect();
+            let (port, refusals) = serve_until(body, 100_000, status);
+            let mut reader = open_local(port, "");
+            let mut got = Vec::new();
+            let error = reader.read_to_end(&mut got).expect_err("read must fail");
+            let refused = RangeRefused::from_io(&error).expect("typed refusal");
+            assert_eq!(refused.status, status);
+            assert_eq!(refused.pos, got.len() as u64);
+            assert!(refused.pos >= 100_000);
+            assert_eq!(refused.total, 900_000);
+            assert!(error.to_string().contains(&status.to_string()));
+            assert_eq!(refusals.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn a_refused_range_log_line_has_no_query_string() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Sink {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                if let Ok(mut buf) = self.0.lock() {
+                    buf.extend_from_slice(data);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let body: Vec<u8> = vec![3; 900_000];
+        let (port, _) = serve_until(body, 100_000, 403);
+        tracing::subscriber::with_default(subscriber, || {
+            let mut reader = open_local(port, "?sig=SECRETVALUE&expire=1");
+            let mut got = Vec::new();
+            assert!(reader.read_to_end(&mut got).is_err());
+        });
+        let logged = String::from_utf8_lossy(&sink.0.lock().expect("log")).to_string();
+        assert!(logged.contains("refused 403"), "{logged}");
+        assert!(logged.contains("127.0.0.1"), "{logged}");
+        assert!(!logged.contains("SECRETVALUE"), "{logged}");
+        assert!(!logged.contains("sig="), "{logged}");
+        assert!(!logged.contains('?'), "{logged}");
     }
 
     #[test]
