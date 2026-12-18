@@ -122,14 +122,30 @@ fn cpu_frame(c: &Case) -> DecodedFrame {
 }
 
 fn sand_frame(c: &Case) -> DecodedFrame {
-    let fds = [memfd(&c.luma), memfd(&c.chroma)];
+    dmabuf_frame(
+        [&c.luma, &c.chroma],
+        (c.layout.col_height * c.layout.column_bytes()) as u32,
+        (c.width, c.height),
+        format_of(c.layout),
+        drm_modifier(c.layout.col_height),
+    )
+}
+
+fn dmabuf_frame(
+    bytes: [&Vec<u8>; 2],
+    stride: u32,
+    (width, height): (u32, u32),
+    format: PixelFormat,
+    modifier: u64,
+) -> DecodedFrame {
+    let fds = bytes.map(|b| memfd(b));
     let planes = fds
         .iter()
-        .zip([&c.luma, &c.chroma])
+        .zip(bytes)
         .map(|(fd, bytes)| DmaBufPlane {
             fd: fd.as_raw_fd(),
             offset: 0,
-            stride: (c.layout.col_height * c.layout.column_bytes()) as u32,
+            stride,
             size: bytes.len() as u64,
         })
         .collect();
@@ -137,10 +153,10 @@ fn sand_frame(c: &Case) -> DecodedFrame {
     let surface = unsafe {
         LinuxGpuSurface::new(
             planes,
-            c.width,
-            c.height,
-            format_of(c.layout),
-            drm_modifier(c.layout.col_height),
+            width,
+            height,
+            format,
+            modifier,
             false,
             None,
             Arc::new(fds),
@@ -260,30 +276,13 @@ fn a_linear_p010_dmabuf_surface_renders_the_same_pixels_as_the_cpu_route() {
             },
         ],
     ));
-    let fds = [memfd(&luma), memfd(&chroma)];
-    let planes = fds
-        .iter()
-        .zip([&luma, &chroma])
-        .map(|(fd, bytes)| DmaBufPlane {
-            fd: fd.as_raw_fd(),
-            offset: 0,
-            stride: stride as u32,
-            size: bytes.len() as u64,
-        })
-        .collect();
-    // SAFETY: the owner holds both memfds for as long as the surface lives.
-    let surface = DecodedFrame::Linux(unsafe {
-        LinuxGpuSurface::new(
-            planes,
-            width,
-            height,
-            PixelFormat::P010,
-            0,
-            false,
-            None,
-            Arc::new(fds),
-        )
-    });
+    let surface = dmabuf_frame(
+        [&luma, &chroma],
+        stride as u32,
+        (width, height),
+        PixelFormat::P010,
+        0,
+    );
     let (device, queue) = lavapipe(true);
     let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
     renderer.set_color_params(&queue, ColorParams::default());

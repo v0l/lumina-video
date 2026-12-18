@@ -922,7 +922,6 @@ pub mod linux {
     /// - `dmabuf` must contain a valid DMABuf file descriptor
     /// - The DMABuf must remain valid for the lifetime of the returned texture
     /// - The caller must ensure the DMABuf fd is not closed while the texture is in use
-    /// - The caller keeps ownership of the fd; Vulkan imports its own duplicate
     /// - The DMABuf content must match the specified width, height, and format
     ///
     /// # Required Vulkan Extensions
@@ -1301,7 +1300,6 @@ pub mod linux {
     ///
     /// - `dmabuf` must contain valid DMABuf file descriptors for all planes
     /// - The DMABufs must remain valid for the lifetime of the returned textures
-    /// - The caller keeps ownership of the fds; Vulkan imports its own duplicate
     ///
     /// # Arguments
     ///
@@ -1475,7 +1473,6 @@ pub mod linux {
     ///
     /// - `planes` must contain valid DMABuf plane handles with the same FD
     /// - The DMABuf must remain valid for the lifetime of the returned textures
-    /// - The caller keeps ownership of the fd; Vulkan imports its own duplicate
     ///
     /// # Arguments
     ///

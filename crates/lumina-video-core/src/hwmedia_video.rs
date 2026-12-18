@@ -257,9 +257,10 @@ fn native_surface(
                 .owner
                 .clone()
                 .ok_or_else(|| MediaError::Decode("native frame without an owner".into()))?;
-            let format = io_surface_pixel_format(surface)?;
             // SAFETY: the owner keeps the CVPixelBuffer, and with it the IOSurface, alive for the surface's lifetime.
             let surface = unsafe {
+                let format =
+                    io_surface_pixel_format(&*(surface as *const objc2_io_surface::IOSurfaceRef))?;
                 MacOSGpuSurface::new(
                     surface as *mut std::ffi::c_void,
                     width,
@@ -278,26 +279,30 @@ fn native_surface(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn io_surface_pixel_format(handle: usize) -> Result<PixelFormat, MediaError> {
+fn io_surface_pixel_format(
+    surface: &objc2_io_surface::IOSurfaceRef,
+) -> Result<PixelFormat, MediaError> {
     use objc2_core_video::{
-        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+        kCVPixelFormatType_420YpCbCr10BiPlanarFullRange as P010_FULL,
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange as P010_VIDEO,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as NV12_FULL,
+        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange as NV12_VIDEO,
     };
-    // SAFETY: the handle is a live IOSurfaceRef taken from a frame whose owner is still held.
-    let code = unsafe { &*(handle as *const objc2_io_surface::IOSurfaceRef) }.pixel_format();
-    #[allow(non_upper_case_globals)]
-    match code {
-        kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        | kCVPixelFormatType_420YpCbCr8BiPlanarFullRange => Ok(PixelFormat::Nv12),
-        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-        | kCVPixelFormatType_420YpCbCr10BiPlanarFullRange => Ok(PixelFormat::P010),
-        other => Err(MediaError::Unsupported(format!(
+    let code = surface.pixel_format();
+    [
+        (NV12_VIDEO, PixelFormat::Nv12),
+        (NV12_FULL, PixelFormat::Nv12),
+        (P010_VIDEO, PixelFormat::P010),
+        (P010_FULL, PixelFormat::P010),
+    ]
+    .into_iter()
+    .find_map(|(known, format)| (known == code).then_some(format))
+    .ok_or_else(|| {
+        MediaError::Unsupported(format!(
             "IOSurface pixel format {:?} has no lumina pixel format",
-            String::from_utf8_lossy(&other.to_be_bytes())
-        ))),
-    }
+            String::from_utf8_lossy(&code.to_be_bytes())
+        ))
+    })
 }
 
 fn media_error(what: &str, e: &hwmedia::Error) -> MediaError {
