@@ -11,7 +11,9 @@ pub const SINK_BACKLOG_WINDOW: Duration = Duration::from_secs(1);
 pub const SINK_BACKLOG_FLOOR: usize = 32;
 
 pub fn sink_backlog_limit(frame_rate: Option<f32>) -> usize {
-    let fps = frame_rate.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(60.0);
+    let fps = frame_rate
+        .filter(|f| f.is_finite() && *f > 0.0)
+        .unwrap_or(60.0);
     ((fps * SINK_BACKLOG_WINDOW.as_secs_f32()).ceil() as usize).max(SINK_BACKLOG_FLOOR)
 }
 pub const DRAINED_US: i64 = i64::MAX / 2;
@@ -276,9 +278,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         let wall = self.wall0.elapsed();
         let device = self.device_reading();
         self.clock.observe(wall, device);
-        self.clock
-            .now(wall, device)
-            .map(|t| t.as_micros() as i64)
+        self.clock.now(wall, device).map(|t| t.as_micros() as i64)
     }
 
     fn share_clock(&mut self) {
@@ -286,7 +286,10 @@ impl<S: PacketSink> PacketPlayer<S> {
         if !self.clock_noted {
             if let Some(c) = clock.filter(|c| *c < DRAINED_US) {
                 self.clock_noted = true;
-                let base = self.audio.as_ref().and_then(|a| a.handle().audio_base_pts());
+                let base = self
+                    .audio
+                    .as_ref()
+                    .and_then(|a| a.handle().audio_base_pts());
                 self.events.push_back(PacketEvent::Note(format!(
                     "audio clock ready at {c} us: origin {} us, audio base {:?}, last video position {} us",
                     self.origin.as_micros(),
@@ -301,6 +304,17 @@ impl<S: PacketSink> PacketPlayer<S> {
         if let Some(c) = clock.filter(|c| *c < DRAINED_US) {
             self.position_us = c;
         }
+    }
+
+    fn video_taken(&mut self, pts_us: i64) {
+        if self.audio.is_some() {
+            return;
+        }
+        self.clock.anchor_at_first_frame(
+            self.wall0.elapsed(),
+            Duration::from_micros(pts_us.max(0) as u64),
+        );
+        self.position_us = pts_us;
     }
 
     fn route(&mut self, packet: Packet) -> Result<Option<Packet>, String> {
@@ -341,11 +355,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         match sink.offer(&packet)? {
             Offer::Taken { pts_us } => {
                 self.poll_cost.video_packets += 1;
-                self.clock
-                    .anchor_at_first_frame(self.wall0.elapsed(), Duration::from_micros(pts_us.max(0) as u64));
-                if self.audio.is_none() {
-                    self.position_us = pts_us;
-                }
+                self.video_taken(pts_us);
                 Ok(None)
             }
             Offer::Busy => Ok(Some(packet)),
@@ -374,13 +384,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             }
             match sink.offer(packet)? {
                 Offer::Taken { pts_us } => {
-                    self.clock.anchor_at_first_frame(
-                        self.wall0.elapsed(),
-                        Duration::from_micros(pts_us.max(0) as u64),
-                    );
-                    if self.audio.is_none() {
-                        self.position_us = pts_us;
-                    }
+                    self.video_taken(pts_us);
                     self.video_queue.pop_front();
                 }
                 Offer::Skipped => {
@@ -856,7 +860,12 @@ mod tests {
         }
         let (producer, _consumer) =
             crate::audio_ring_buffer::audio_ring_buffer(PacketAudio::ring_config());
-        let audio = PacketAudio::new(Box::new(Steady(0)), producer, AudioHandle::new(), Box::new(Null));
+        let audio = PacketAudio::new(
+            Box::new(Steady(0)),
+            producer,
+            AudioHandle::new(),
+            Box::new(Null),
+        );
         let (d, _) = source(60);
         let log = Arc::new(Mutex::new(SinkLog {
             backlog: sink_backlog_limit(None) + 1,
@@ -890,14 +899,22 @@ mod tests {
     #[test]
     fn silence_is_reported_once_per_episode_with_its_reason() {
         let ms = Duration::from_millis;
-        let empty = |pushed, written, read| SilenceReading { fill: 0, packets_pushed: pushed, written, read };
+        let empty = |pushed, written, read| SilenceReading {
+            fill: 0,
+            packets_pushed: pushed,
+            written,
+            read,
+        };
         let mut w = SilenceWatch::default();
         assert!(w.observe(ms(0), empty(0, 0, 0)).is_none());
         assert!(w.observe(ms(900), empty(0, 0, 0)).is_none());
         let note = w.observe(ms(1_100), empty(0, 0, 0)).unwrap();
         assert!(note.contains("no audio packets were read"), "{note}");
         assert!(w.observe(ms(5_000), empty(0, 0, 0)).is_none());
-        let live = SilenceReading { fill: 10, ..SilenceReading::default() };
+        let live = SilenceReading {
+            fill: 10,
+            ..SilenceReading::default()
+        };
         assert!(w.observe(ms(5_100), live).is_none());
         assert!(w.observe(ms(5_200), empty(5, 100, 100)).is_none());
         let note = w.observe(ms(6_300), empty(9, 100, 100)).unwrap();
@@ -1083,6 +1100,68 @@ mod tests {
         pump.fill_with(&mut [0.0f32; 480], true, |s| s);
         let clock = p.media_clock_us().unwrap();
         assert!((100_000_000..100_100_000).contains(&clock), "{clock}");
+    }
+
+    #[test]
+    fn with_audio_the_sink_gets_no_clock_until_the_audio_clock_is_ready() {
+        let (producer, consumer) =
+            crate::audio_ring_buffer::audio_ring_buffer(PacketAudio::ring_config());
+        struct Null;
+        impl crate::packet_audio::Transport for Null {
+            fn play(&mut self) {}
+            fn pause(&mut self) {}
+        }
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        struct Held(Arc<std::sync::atomic::AtomicBool>, Option<Duration>);
+        impl AudioDecode for Held {
+            fn send(&mut self, p: &Packet) -> Result<(), MediaError> {
+                while self.0.load(std::sync::atomic::Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                self.1 = p.pts.map(|t| Duration::from_micros(t as u64));
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                Ok(match self.1.take() {
+                    Some(pts) => Receive::Item(AudioSamples {
+                        data: vec![0.1; 12_000 * 2],
+                        sample_rate: 48_000,
+                        channels: 2,
+                        pts,
+                    }),
+                    None => Receive::NeedInput,
+                })
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_output_channels(&mut self, _c: u16) {}
+        }
+        let handle = AudioHandle::new();
+        let audio = PacketAudio::new(
+            Box::new(Held(gate.clone(), None)),
+            producer,
+            handle.clone(),
+            Box::new(Null),
+        );
+        let mut pump = crate::audio_pump::OutputPump::new(consumer, handle, 2);
+        let (d, _) = source(0);
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log.clone())), Some((1, audio)));
+        p.route(packet(1, 0, true)).unwrap();
+        p.route(packet(0, 0, true)).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        p.share_clock();
+        assert_eq!(
+            log.lock().unwrap().clocks.last(),
+            Some(&None),
+            "a wall clock started on the first video chunk would run ahead of the sound"
+        );
+        gate.store(false, std::sync::atomic::Ordering::Release);
+        p.wait_for_audio_decode();
+        pump.fill_with(&mut vec![0.0f32; 6_000 * 2], true, |s| s);
+        p.share_clock();
+        assert_eq!(log.lock().unwrap().clocks.last(), Some(&Some(125_000)));
     }
 
     #[test]
