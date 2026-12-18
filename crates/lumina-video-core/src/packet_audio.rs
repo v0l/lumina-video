@@ -89,6 +89,22 @@ impl PacketAudio {
         ))
     }
 
+    pub fn open_platform(
+        decoder: Box<dyn AudioDecode>,
+        handle: AudioHandle,
+        sink: Box<dyn crate::platform_audio::PlatformPcmSink>,
+    ) -> PacketAudio {
+        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(Self::ring_config());
+        let output = crate::platform_audio::PlatformOutput::spawn(
+            consumer,
+            handle.clone(),
+            OUTPUT_RATE,
+            OUTPUT_CHANNELS,
+            sink,
+        );
+        PacketAudio::new(decoder, producer, handle, Box::new(output))
+    }
+
     pub fn handle(&self) -> &AudioHandle {
         self.feed.handle()
     }
