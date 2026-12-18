@@ -28,7 +28,7 @@ fn cpu_seconds() -> f64 {
     tv(usage.ru_utime) + tv(usage.ru_stime)
 }
 
-fn gpu_device() -> (wgpu::Device, wgpu::Queue, String) {
+fn gpu_device() -> (wgpu::Adapter, wgpu::Device, wgpu::Queue) {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -42,17 +42,32 @@ fn gpu_device() -> (wgpu::Device, wgpu::Queue, String) {
                 .eq_ignore_ascii_case(GPU1_BUS)
         })
         .expect("GPU1 adapter");
-    let name = adapter.get_info().name;
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .expect("device");
-    (device, queue, name)
+    (adapter, device, queue)
+}
+
+#[cfg(target_pointer_width = "64")]
+fn bridge_stats(renderer: &VideoRenderer) -> String {
+    match renderer.cuda_bridge_stats() {
+        Some(s) => format!(
+            "opaque_fd={} pinned_cpu={} refusals={} last_refusal={:?}",
+            s.opaque_frames, s.pinned_cpu_frames, s.refusals, s.last_refusal
+        ),
+        None => "not_opened".into(),
+    }
+}
+
+#[cfg(not(target_pointer_width = "64"))]
+fn bridge_stats(_renderer: &VideoRenderer) -> String {
+    "not_built".into()
 }
 
 fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     let renderer = VideoRenderer::new(device, TARGET).expect("renderer");
     let providers = Arc::new(default_providers().expect("providers"));
-    let hardware_disabled = route != "hwmedia";
+    let hardware_disabled = !route.starts_with("hwmedia");
     let mut dec = MediaVideoDecoder::open_with(url, providers, hardware_disabled).expect("open");
     let path = dec.decode_path();
     println!("DECODE_PATH route={route} {path:?}");
@@ -67,6 +82,7 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     let mut last_pts = Duration::ZERO;
     let mut bytes = 0usize;
     let mut misses = 0;
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
     let decode_only = std::env::var_os("BENCH_DECODE_ONLY").is_some();
     dec.resume().expect("resume");
     while frames < MAX_FRAMES {
@@ -79,6 +95,13 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
             continue;
         };
         decode.push(t.elapsed());
+        *kinds
+            .entry(match &frame.frame {
+                DecodedFrame::Cpu(_) => "cpu",
+                DecodedFrame::Cuda(_) => "cuda",
+                DecodedFrame::Linux(_) => "dmabuf",
+            })
+            .or_default() += 1;
         order_breaks += usize::from(frames > 0 && frame.pts <= last_pts);
         last_pts = frame.pts;
         if decode_only {
@@ -112,19 +135,23 @@ fn run(route: &str, url: &str, device: &wgpu::Device, queue: &wgpu::Queue) {
     let wall_s = wall.elapsed().as_secs_f64();
     let cpu_s = cpu_seconds() - cpu0;
     println!(
-        "RESULT route={route} frames={frames} order_breaks={order_breaks} fps={:.2} cpu_pct={:.1} frame_bytes={bytes} decode={} clone={} import={}",
+        "RESULT route={route} frames={frames} order_breaks={order_breaks} fps={:.2} cpu_pct={:.1} frame_bytes={bytes} decode={} clone={} import={} kinds={kinds:?} bridge={}",
         frames as f64 / wall_s,
         cpu_s / wall_s * 100.0,
         stats(&decode),
         stats(&deep_clone),
         stats(&import),
+        bridge_stats(&renderer),
     );
 }
 
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let (route, url) = (&args[1], &args[2]);
-    let (device, queue, name) = gpu_device();
-    eprintln!("adapter {name}");
+    let (adapter, device, queue) = gpu_device();
+    eprintln!("adapter {}", adapter.get_info().name);
+    if route != "hwmedia-cpu" {
+        lumina_video_core::capabilities::note_opened(&adapter, &device, &queue);
+    }
     run(route, url, &device, &queue);
 }

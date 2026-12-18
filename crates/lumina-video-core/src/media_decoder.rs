@@ -467,7 +467,11 @@ impl MediaVideoDecoder {
                         Ok(decoder) => {
                             let label =
                                 hw.hardware_label(video).unwrap_or_else(|| hw.name().into());
-                            return Ok((decoder, DecodePathInfo::hardware(label)));
+                            let mut info = DecodePathInfo::hardware(label);
+                            if let Some(note) = hw.frame_route_note(video) {
+                                info.reason = DecodePathReason::CapabilityQuery(note);
+                            }
+                            return Ok((decoder, info));
                         }
                         Err(e) => {
                             tracing::warn!("{} failed to open: {e}", hw.name());

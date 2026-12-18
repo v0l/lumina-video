@@ -1178,6 +1178,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "frames_imported_zero_copy": zero_copy_frames,
             "frames_copied_through_cpu": copied_frames,
+            "cuda_bridge": cuda_bridge_json(&renderer),
             "tone_mapped": params.and_then(|p| p.tone).map(|t| t.tone_map),
             "display": display_kind_label(display.kind),
             "centre_pixel_rgba": centre,
@@ -1226,6 +1227,24 @@ pub fn measure_audio(
     _history_file: Option<&std::path::Path>,
 ) -> Result<Report, String> {
     Err("measure-audio needs the device-audio feature".into())
+}
+
+#[cfg(all(target_pointer_width = "64", feature = "hwmedia"))]
+fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
+    match renderer.cuda_bridge_stats() {
+        Some(s) => json!({
+            "opaque_fd_frames": s.opaque_frames,
+            "pinned_cpu_frames": s.pinned_cpu_frames,
+            "refusals": s.refusals,
+            "last_refusal": s.last_refusal,
+        }),
+        None => Value::Null,
+    }
+}
+
+#[cfg(not(all(target_pointer_width = "64", feature = "hwmedia")))]
+fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
+    Value::Null
 }
 
 fn percentiles(samples: &[f64]) -> Value {

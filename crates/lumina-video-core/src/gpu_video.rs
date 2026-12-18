@@ -176,6 +176,34 @@ pub struct VideoRenderer {
     dummy: wgpu::Texture,
     #[cfg(all(target_os = "linux", feature = "hwmedia"))]
     sand: std::sync::OnceLock<Result<hwmedia::wgpu_import::sand::SandDetile, String>>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+    cuda: std::sync::OnceLock<Result<CudaBridge, String>>,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+struct CudaBridge {
+    bridge: hwmedia::nvidia::CudaWgpuBridge,
+    renderer: hwmedia::DeviceIdentity,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+impl CudaBridge {
+    fn open(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<Self, String> {
+        let renderer = hwmedia::wgpu_import::device_identity(device)
+            .ok_or("the renderer's wgpu device has no Vulkan identity to match a CUDA device")?;
+        let target = hwmedia::DeviceTarget {
+            uuid: renderer.uuid,
+            pci_bus_id: renderer.pci_bus_id.clone(),
+            luid: None,
+            registry_id: None,
+        };
+        let backend = hwmedia::NvidiaBackend::probe_device(&target).map_err(|e| e.to_string())?;
+        let bridge = backend
+            .wgpu_bridge(device, queue)
+            .map_err(|e| e.to_string())?;
+        tracing::info!("cuda bridge opened on {renderer}");
+        Ok(Self { bridge, renderer })
+    }
 }
 
 fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
@@ -447,7 +475,55 @@ impl VideoRenderer {
             sixteen_bit_planes,
             #[cfg(all(target_os = "linux", feature = "hwmedia"))]
             sand: std::sync::OnceLock::new(),
+            #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+            cuda: std::sync::OnceLock::new(),
         })
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+    pub fn cuda_bridge_stats(&self) -> Option<hwmedia::nvidia::BridgeStats> {
+        self.cuda.get()?.as_ref().ok().map(|c| c.bridge.stats())
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+    fn import_cuda(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &crate::video::CudaSurface,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        let cuda = self
+            .cuda
+            .get_or_init(|| CudaBridge::open(device, queue))
+            .as_ref()
+            .map_err(|e| GpuVideoError::Import(format!("cuda bridge: {e}")))?;
+        if let hwmedia::FrameData::Native(native) = &surface.frame.data {
+            if let Some(frame_device) = &native.device {
+                hwmedia::wgpu_import::ensure_same_device(frame_device, &cuda.renderer)
+                    .map_err(|e| GpuVideoError::Import(e.message))?;
+            }
+        }
+        let bridged = cuda
+            .bridge
+            .convert(surface.frame.clone())
+            .map_err(|e| GpuVideoError::Import(format!("cuda bridge: {}", e.message)))?;
+        let mut planes = bridged.imported.planes.iter().map(|p| p.texture.clone());
+        let (Some(luma), Some(chroma)) = (planes.next(), planes.next()) else {
+            return Err(GpuVideoError::Import(
+                "the cuda bridge gave fewer than two planes".into(),
+            ));
+        };
+        let (width, height) = (bridged.imported.width, bridged.imported.height);
+        let mut texture = self.with_planes(
+            device,
+            [luma, chroma, self.dummy.clone()],
+            width,
+            height,
+            PixelFormat::Nv12,
+            true,
+        );
+        texture.keepalive = Some(std::sync::Arc::new(bridged));
+        Ok(texture)
     }
 
     pub fn ten_bit_in_half_float_planes(&self) -> bool {
@@ -636,6 +712,8 @@ impl VideoRenderer {
                     None => Err(e),
                 },
             },
+            #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
+            DecodedFrame::Cuda(surface) => self.import_cuda(device, queue, surface),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             DecodedFrame::MacOS(surface) => match self.import_iosurface(device, surface) {
                 Ok(t) => Ok(t),

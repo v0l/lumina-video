@@ -22,7 +22,19 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
         detile_ms_per_megapixel: None,
+        pci_bus_id: pci_bus_id(&adapter.get_info().device_pci_bus_id),
     }
+}
+
+pub fn pci_bus_id(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    #[cfg(feature = "hwmedia")]
+    return Some(hwmedia::normalize_pci_bus_id(text));
+    #[cfg(not(feature = "hwmedia"))]
+    return Some(text.to_ascii_lowercase());
 }
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
@@ -203,6 +215,21 @@ fn entry_name(e: &hwmedia::CodecCaps) -> String {
 }
 
 #[cfg(feature = "hwmedia")]
+const NVDEC_PROVIDER: &str = "nvidia";
+
+#[cfg(feature = "hwmedia")]
+pub fn native_kinds(e: &hwmedia::CodecCaps) -> Vec<String> {
+    let mut kinds: Vec<String> = e.native.iter().map(|k| format!("{k:?}")).collect();
+    let nvdec =
+        e.provider == NVDEC_PROVIDER && cfg!(all(target_os = "linux", target_pointer_width = "64"));
+    let cuda = format!("{:?}", hwmedia::NativeKind::CudaDevice);
+    if nvdec && !kinds.contains(&cuda) {
+        kinds.push(cuda);
+    }
+    kinds
+}
+
+#[cfg(feature = "hwmedia")]
 pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
     caps.entries
         .iter()
@@ -214,7 +241,12 @@ pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
             max_width: if e.max_width == 0 { UNBOUNDED } else { e.max_width },
             max_height: if e.max_height == 0 { UNBOUNDED } else { e.max_height },
             bit_depths: e.bit_depths.clone(),
-            native: e.native.iter().map(|k| format!("{k:?}")).collect(),
+            native: native_kinds(e),
+            pci_bus_id: e
+                .device
+                .as_ref()
+                .and_then(|d| d.pci_bus_id.as_deref())
+                .and_then(pci_bus_id),
         })
         .collect()
 }
@@ -288,6 +320,7 @@ pub fn software_decoders() -> Vec<DecoderCaps> {
                 max_height: UNBOUNDED,
                 bit_depths: depths,
                 native: Vec::new(),
+                pci_bus_id: None,
             })
         })
         .collect()
@@ -415,6 +448,7 @@ mod tests {
                     Err("scripted refusal".into())
                 },
                 detile_ms_per_megapixel: None,
+                pci_bus_id: None,
             },
             display: DisplayModes {
                 caps: crate::colour::DisplayCaps::sdr(),
