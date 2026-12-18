@@ -1752,6 +1752,10 @@ fn audio_thread_main(
         }
 
         // Decode the next audio samples
+        if feed.pending_samples() > feed.capacity() {
+            thread::sleep(Duration::from_millis(5));
+            continue;
+        }
         let samples = match decoder.decode_next() {
             Ok(Some(samples)) => {
                 if state.seeking {
@@ -1764,7 +1768,17 @@ fn audio_thread_main(
             }
             Ok(None) => {
                 let eof = decoder.is_eof();
+                if eof && feed.pending_samples() > 0 {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
                 if eof {
+                    tracing::info!(
+                        reason = "decoder end of stream",
+                        decoded_to = ?handle.delivered_position(),
+                        duration = ?decoder.metadata().duration,
+                        "audio decode ended"
+                    );
                     feed.finish();
                     handle.update_status(|s| {
                         s.ended = true;
