@@ -362,7 +362,7 @@ pub struct MediaProviders {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub fn default_providers() -> Option<MediaProviders> {
@@ -376,7 +376,7 @@ pub fn default_providers() -> Option<MediaProviders> {
 }
 
 #[cfg(not(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 pub fn default_providers() -> Option<MediaProviders> {

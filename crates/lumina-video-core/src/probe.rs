@@ -213,7 +213,7 @@ fn eld_rows(asound: &Path) -> Vec<Value> {
         .collect()
 }
 
-#[cfg(feature = "device-audio")]
+#[cfg(device_audio_backend)]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
     use cpal::traits::HostTrait;
     let host = crate::audio_output::system_host();
@@ -242,17 +242,17 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
         .collect()
 }
 
-#[cfg(feature = "device-audio")]
+#[cfg(device_audio_backend)]
 fn audio_host_name() -> String {
     crate::audio_output::system_host().id().name().to_string()
 }
 
-#[cfg(not(feature = "device-audio"))]
+#[cfg(not(device_audio_backend))]
 fn audio_host_name() -> String {
     "none".to_string()
 }
 
-#[cfg(not(feature = "device-audio"))]
+#[cfg(not(device_audio_backend))]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
     unread.push("audio sinks: built without device audio".into());
     Vec::new()
@@ -414,7 +414,7 @@ fn pick_display(
 }
 
 fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
-    #[cfg(feature = "device-audio")]
+    #[cfg(device_audio_backend)]
     {
         let host = crate::audio_output::system_host();
         let device = crate::audio_output::open_output_device(&host)?;
@@ -424,7 +424,7 @@ fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
             format!("could not read the audio sink {name}: {why}")
         })
     }
-    #[cfg(not(feature = "device-audio"))]
+    #[cfg(not(device_audio_backend))]
     {
         let _ = notes;
         Err("built without device audio".into())
@@ -718,10 +718,10 @@ pub struct FirstSound {
     pub bytes_read_before_first_sound: Option<u64>,
 }
 
-#[cfg(feature = "device-audio")]
+#[cfg(device_audio_backend)]
 const PREPARED_SETTLE_CALLBACKS: u64 = 8;
 
-#[cfg(feature = "device-audio")]
+#[cfg(device_audio_backend)]
 pub fn prepared_open(
     source: &str,
     null_audio: bool,
@@ -794,7 +794,7 @@ pub fn prepared_open(
     }))
 }
 
-#[cfg(not(feature = "device-audio"))]
+#[cfg(not(device_audio_backend))]
 pub fn prepared_open(
     _source: &str,
     _null_audio: bool,
@@ -838,7 +838,7 @@ pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<F
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -881,7 +881,7 @@ fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
 }
 
 #[cfg(not(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -934,7 +934,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     if hardware_disabled {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     }
-    #[cfg(feature = "device-audio")]
+    #[cfg(device_audio_backend)]
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
@@ -1268,7 +1268,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     })
 }
 
-#[cfg(feature = "device-audio")]
+#[cfg(device_audio_backend)]
 pub fn measure_audio(
     seconds_per_size: u64,
     history_file: Option<&std::path::Path>,
@@ -1300,7 +1300,7 @@ pub fn measure_audio(
     })
 }
 
-#[cfg(not(feature = "device-audio"))]
+#[cfg(not(device_audio_backend))]
 pub fn measure_audio(
     _seconds_per_size: u64,
     _history_file: Option<&std::path::Path>,

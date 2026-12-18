@@ -17,7 +17,7 @@ use poll_promise::Promise;
 
 use crate::audio::AudioHandle;
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -33,7 +33,7 @@ use crate::sync_metrics::{SyncMetrics, SyncMetricsSnapshot};
 use crate::video::{VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoState};
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -48,7 +48,7 @@ pub(crate) enum AudioSelectionRoute {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -67,7 +67,7 @@ pub(crate) fn audio_selection_route(
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -140,7 +140,7 @@ pub struct CorePlayer {
     audio_handle: AudioHandle,
     /// Audio decode/playback thread (macOS FFmpeg audio)
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
@@ -151,7 +151,7 @@ pub struct CorePlayer {
     audio_output: crate::audio_passthrough::AudioOutputCaps,
     audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
@@ -199,7 +199,7 @@ impl CorePlayer {
             scheduler,
             audio_handle,
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -210,7 +210,7 @@ impl CorePlayer {
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -264,7 +264,7 @@ impl CorePlayer {
             scheduler,
             audio_handle,
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -275,7 +275,7 @@ impl CorePlayer {
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -306,7 +306,7 @@ impl CorePlayer {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
@@ -327,7 +327,7 @@ impl CorePlayer {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
     ))]
     pub fn attach_audio(&mut self) -> bool {
@@ -454,12 +454,12 @@ impl CorePlayer {
                 let ffmpeg =
                     |reason: &str| -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
                         tracing::info!("Using FFmpeg on Windows: {reason}");
-                        #[cfg(feature = "ffmpeg")]
+                        #[cfg(ffmpeg_backend)]
                         {
                             crate::video_decoder::FfmpegDecoder::new(&url)
                                 .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
                         }
-                        #[cfg(not(feature = "ffmpeg"))]
+                        #[cfg(not(ffmpeg_backend))]
                         {
                             Err(VideoError::DecoderInit(format!(
                                 "no FFmpeg backend built: {reason}"
@@ -579,7 +579,7 @@ impl CorePlayer {
 
                 // Start FFmpeg audio thread on macOS if decoder doesn't handle audio
                 #[cfg(all(
-                    feature = "ffmpeg",
+                    ffmpeg_backend,
                     any(
                         all(target_os = "linux", feature = "device-audio"),
                         target_os = "macos",
@@ -657,7 +657,7 @@ impl CorePlayer {
                 position: self.scheduler.position(),
             };
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -688,7 +688,7 @@ impl CorePlayer {
                 position: self.scheduler.position(),
             };
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -710,7 +710,7 @@ impl CorePlayer {
                 position: self.scheduler.position(),
             };
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -734,7 +734,7 @@ impl CorePlayer {
             self.scheduler.seek(position);
 
             #[cfg(all(
-                feature = "ffmpeg",
+                ffmpeg_backend,
                 any(
                     all(target_os = "linux", feature = "device-audio"),
                     target_os = "macos",
@@ -857,7 +857,7 @@ impl CorePlayer {
             thread.stop();
         }
         #[cfg(all(
-            feature = "ffmpeg",
+            ffmpeg_backend,
             any(
                 all(target_os = "linux", feature = "device-audio"),
                 target_os = "macos",
@@ -889,7 +889,7 @@ impl CorePlayer {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
     ))]
     fn audio_url(&self) -> String {
@@ -1081,7 +1081,7 @@ impl CorePlayer {
 
     pub fn select_audio_track(&mut self, index: u32) {
         #[cfg(all(
-            feature = "ffmpeg",
+            ffmpeg_backend,
             any(
                 all(target_os = "linux", feature = "device-audio"),
                 target_os = "macos",
@@ -1121,7 +1121,7 @@ impl CorePlayer {
             thread.set_speed(speed);
         }
         #[cfg(all(
-            feature = "ffmpeg",
+            ffmpeg_backend,
             any(
                 all(target_os = "linux", feature = "device-audio"),
                 target_os = "macos",
@@ -1291,7 +1291,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
@@ -1315,7 +1315,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",

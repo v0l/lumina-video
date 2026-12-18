@@ -13,7 +13,7 @@ use parking_lot::{Condvar, Mutex};
 
 use crate::audio::AudioHandle;
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -791,7 +791,7 @@ fn decode_loop<D: VideoDecoderBackend>(
 /// An audio decode thread that decodes audio and sends samples to a channel.
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -816,7 +816,7 @@ pub struct VideoTimeline {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1074,7 +1074,7 @@ impl AudioThread {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1092,7 +1092,7 @@ impl Drop for AudioThread {
 
 /// Processes a single audio command. Returns the result to apply.
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1105,7 +1105,7 @@ struct AudioCommandContext<'a> {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1120,7 +1120,7 @@ trait AudioSource {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1146,7 +1146,7 @@ impl AudioSource for AudioDecoder {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1159,7 +1159,7 @@ trait AudioTransport {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1177,7 +1177,7 @@ impl AudioTransport for crate::audio::AudioPlayer {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1195,7 +1195,7 @@ impl AudioTransport for Box<dyn AudioTransport> {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
 ))]
 impl AudioTransport for crate::packet_audio::NullOutput {
@@ -1209,12 +1209,12 @@ impl AudioTransport for crate::packet_audio::NullOutput {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
 ))]
 const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1224,7 +1224,7 @@ const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1234,7 +1234,7 @@ const MAX_EMPTY_DECODES_NORMAL: u32 = 10;
 const RETRY_EXPANSION: usize = 2;
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1247,7 +1247,7 @@ fn sample_period(sample_rate: u32, channels: u16) -> Duration {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1261,7 +1261,7 @@ fn retry_delay(attempts: usize, period: Duration) -> Duration {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1277,7 +1277,7 @@ struct AudioWorkerState {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1348,7 +1348,7 @@ impl AudioWorkerState {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1418,7 +1418,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1440,7 +1440,7 @@ fn publish_accepted_audio_track(
 
 /// The main audio thread function - creates player and runs decode loop.
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1455,7 +1455,7 @@ struct PcmResume {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1490,7 +1490,7 @@ fn run_passthrough(
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1504,7 +1504,7 @@ struct PcmOutput {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1542,7 +1542,7 @@ fn decode_prefill(
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(
         all(target_os = "linux", feature = "device-audio"),
         target_os = "macos",
@@ -1820,7 +1820,7 @@ fn audio_thread_main(
 #[cfg(test)]
 mod tests {
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
@@ -2176,7 +2176,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
@@ -2196,7 +2196,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(
             all(target_os = "linux", feature = "device-audio"),
             target_os = "macos",
