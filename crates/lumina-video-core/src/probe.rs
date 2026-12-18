@@ -979,6 +979,14 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         let [w, h] = target.size();
         crate::gpu_video::field_route(source, (w, h))
     });
+    let mut fields = FieldPresenter {
+        renderer: &renderer,
+        device: &device,
+        queue: &queue,
+        target: &target,
+        route: field_route,
+        picture: None,
+    };
     let mut meter = VideoPresentMeter::default();
     meter.set_source_fps(player.frame_rate());
     if let Some(mhz) = planned
@@ -1001,7 +1009,6 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut centre: Option<[u8; 4]> = None;
     let mut reuse = None;
     let mut previous: Option<crate::gpu_video::VideoTexture> = None;
-    let mut picture: Option<crate::gpu_video::VideoTexture> = None;
     let mut pending_second: Option<(crate::gpu_video::FieldPair, u64, Instant)> = None;
     let field_interval = player.frame_rate().filter(|f| *f > 0.0).map(|f| {
         Duration::from_secs_f64(
@@ -1043,16 +1050,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         }
         if let Some((pair, serial, due)) = pending_second.take() {
             if Instant::now() >= due {
-                let field = show_field(
-                    &renderer,
-                    &device,
-                    &queue,
-                    &target,
-                    &pair,
-                    true,
-                    field_route,
-                    &mut picture,
-                );
+                let field = fields.show(&pair, true);
                 second_field_ms.push(field.field_ms);
                 present_ms.push(field.present_ms);
                 centre = field.centre.or(centre);
@@ -1110,16 +1108,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 };
                 match pair {
                     Some(pair) => {
-                        let field = show_field(
-                            &renderer,
-                            &device,
-                            &queue,
-                            &target,
-                            &pair,
-                            false,
-                            field_route,
-                            &mut picture,
-                        );
+                        let field = fields.show(&pair, false);
                         first_field_ms.push(field.field_ms);
                         present_ms.push(field.present_ms);
                         centre = field.centre.or(centre);
@@ -1445,54 +1434,58 @@ struct FieldShown {
     centre: Option<[u8; 4]>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_field(
-    renderer: &crate::gpu_video::VideoRenderer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    target: &ProbeTarget,
-    pair: &crate::gpu_video::FieldPair,
-    second: bool,
+struct FieldPresenter<'a> {
+    renderer: &'a crate::gpu_video::VideoRenderer,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    target: &'a ProbeTarget,
     route: crate::gpu_video::FieldRoute,
-    picture: &mut Option<crate::gpu_video::VideoTexture>,
-) -> FieldShown {
-    let started = Instant::now();
-    match route {
-        crate::gpu_video::FieldRoute::Direct => {
-            let centre = target.present(device, queue, |pass| {
-                renderer.draw_field(pass, pair, second)
-            });
-            FieldShown {
-                field_ms: started.elapsed().as_secs_f64() * 1000.0,
-                present_ms: 0.0,
-                centre,
-            }
-        }
-        crate::gpu_video::FieldRoute::Picture => {
-            let stale = picture
-                .as_ref()
-                .is_none_or(|p| p.dimensions() != pair.dimensions());
-            if stale {
-                *picture = Some(renderer.field_picture(device, pair));
-            }
-            let Some(out) = picture.as_ref() else {
-                return FieldShown {
-                    field_ms: 0.0,
+    picture: Option<crate::gpu_video::VideoTexture>,
+}
+
+impl FieldPresenter<'_> {
+    fn show(&mut self, pair: &crate::gpu_video::FieldPair, second: bool) -> FieldShown {
+        let (renderer, device, queue, target) =
+            (self.renderer, self.device, self.queue, self.target);
+        let started = Instant::now();
+        match self.route {
+            crate::gpu_video::FieldRoute::Direct => {
+                let centre = target.present(device, queue, |pass| {
+                    renderer.draw_field(pass, pair, second)
+                });
+                FieldShown {
+                    field_ms: started.elapsed().as_secs_f64() * 1000.0,
                     present_ms: 0.0,
-                    centre: None,
+                    centre,
+                }
+            }
+            crate::gpu_video::FieldRoute::Picture => {
+                let stale = self
+                    .picture
+                    .as_ref()
+                    .is_none_or(|p| p.dimensions() != pair.dimensions());
+                if stale {
+                    self.picture = Some(renderer.field_picture(device, pair));
+                }
+                let Some(out) = self.picture.as_ref() else {
+                    return FieldShown {
+                        field_ms: 0.0,
+                        present_ms: 0.0,
+                        centre: None,
+                    };
                 };
-            };
-            let mut enc = device.create_command_encoder(&Default::default());
-            renderer.render_field_picture(&mut enc, pair, second, out);
-            queue.submit([enc.finish()]);
-            let _ = device.poll(wgpu::PollType::wait_indefinitely());
-            let field_ms = started.elapsed().as_secs_f64() * 1000.0;
-            let presented = Instant::now();
-            let centre = target.present(device, queue, |pass| renderer.draw(pass, out));
-            FieldShown {
-                field_ms,
-                present_ms: presented.elapsed().as_secs_f64() * 1000.0,
-                centre,
+                let mut enc = device.create_command_encoder(&Default::default());
+                renderer.render_field_picture(&mut enc, pair, second, out);
+                queue.submit([enc.finish()]);
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                let field_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let presented = Instant::now();
+                let centre = target.present(device, queue, |pass| renderer.draw(pass, out));
+                FieldShown {
+                    field_ms,
+                    present_ms: presented.elapsed().as_secs_f64() * 1000.0,
+                    centre,
+                }
             }
         }
     }
