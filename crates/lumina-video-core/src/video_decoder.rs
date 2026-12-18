@@ -40,7 +40,7 @@ impl HwAccelConfig {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 mod real_impl {
@@ -166,7 +166,7 @@ mod real_impl {
 }
 
 #[cfg(not(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 mod placeholder_impl {
@@ -289,13 +289,13 @@ mod placeholder_impl {
 }
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use real_impl::FfmpegDecoder;
 
 #[cfg(not(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 )))]
 pub use placeholder_impl::FfmpegDecoder;
@@ -373,7 +373,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         not(feature = "hwmedia"),
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     #[test]
@@ -434,7 +434,7 @@ mod tests {
     }
 
     #[cfg(not(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     )))]
     #[test]
@@ -444,7 +444,7 @@ mod tests {
     }
 
     #[cfg(not(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     )))]
     #[test]

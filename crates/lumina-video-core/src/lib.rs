@@ -45,7 +45,7 @@ pub mod capabilities;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_buffer;
 pub mod present_meter;
-#[cfg(all(target_os = "linux", feature = "ffmpeg"))]
+#[cfg(all(target_os = "linux", ffmpeg_backend))]
 pub mod probe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_attempts;
@@ -53,12 +53,12 @@ pub mod decode_attempts;
 pub mod gpu_memory;
 pub mod display_probe;
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ranged_http;

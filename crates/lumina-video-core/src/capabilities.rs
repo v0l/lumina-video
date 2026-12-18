@@ -1,4 +1,4 @@
-#[cfg(any(feature = "hwmedia", feature = "ffmpeg"))]
+#[cfg(any(feature = "hwmedia", ffmpeg_backend))]
 use crate::playback_plan::DecoderCaps;
 
 pub const UNBOUNDED: u32 = u32::MAX;
@@ -290,7 +290,7 @@ pub fn hwmedia_backend_report() -> (hwmedia::Capabilities, Vec<hwmedia::Error>) 
     }
 }
 
-#[cfg(feature = "ffmpeg")]
+#[cfg(ffmpeg_backend)]
 pub fn software_decoders() -> Vec<DecoderCaps> {
     use ffmpeg_next as ffmpeg;
     let ids = [
@@ -340,14 +340,14 @@ pub fn depth_of_format_name(name: &str) -> u8 {
     }
 }
 
-#[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+#[cfg(all(feature = "hwmedia", ffmpeg_backend))]
 pub fn video_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
     let mut out = hardware_decoders(caps);
     out.extend(software_decoders());
     out
 }
 
-#[cfg(feature = "device-audio")]
+#[cfg(device_audio_backend)]
 pub fn sink_range(
     device: &cpal::Device,
 ) -> Result<crate::playback_plan::SinkRange, String> {
@@ -412,7 +412,7 @@ mod tests {
         assert_eq!(found[0].max_width, UNBOUNDED);
     }
 
-    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    #[cfg(all(feature = "hwmedia", ffmpeg_backend))]
     fn inputs_for(
         caps: &hwmedia::Capabilities,
         absent: &[hwmedia::Error],
@@ -470,7 +470,7 @@ mod tests {
         }
     }
 
-    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    #[cfg(all(feature = "hwmedia", ffmpeg_backend))]
     #[test]
     fn a_hardware_only_hevc_set_still_plays_h264_through_the_builds_software_decoder() {
         use crate::playback_plan::*;
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(chosen.codec, "h264");
     }
 
-    #[cfg(all(feature = "hwmedia", feature = "ffmpeg"))]
+    #[cfg(all(feature = "hwmedia", ffmpeg_backend))]
     #[test]
     fn the_stateless_decoder_is_chosen_or_refused_with_a_reason_over_the_fake_device_matrix() {
         use crate::playback_plan::*;
@@ -570,7 +570,7 @@ mod tests {
         assert_eq!(cells, 3 * 2 * 2 * 2 * 2 * 3);
     }
 
-    #[cfg(feature = "ffmpeg")]
+    #[cfg(ffmpeg_backend)]
     #[test]
     fn the_build_lists_its_software_decoders_with_their_bit_depths() {
         let found = software_decoders();

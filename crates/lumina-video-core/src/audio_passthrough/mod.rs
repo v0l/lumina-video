@@ -4,13 +4,13 @@ mod eld;
 pub mod framing;
 mod iec61937;
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 mod thread;
 
 #[cfg(all(
-    feature = "ffmpeg",
+    ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub use thread::{PassthroughExit, PassthroughOutput, PassthroughThread};

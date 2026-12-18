@@ -514,7 +514,7 @@ impl MediaVideoDecoder {
     }
 
     #[cfg(all(
-        feature = "ffmpeg",
+        ffmpeg_backend,
         any(target_os = "linux", target_os = "macos", target_os = "windows")
     ))]
     pub fn colour(&self) -> Option<crate::colour::ColourInfo> {
