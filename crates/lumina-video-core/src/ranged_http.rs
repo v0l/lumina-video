@@ -648,8 +648,11 @@ mod tests {
         .expect("open")
     }
 
+    static REFUSAL_LOG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn a_refused_range_after_bytes_were_read_is_reported_and_not_retried() {
+        let _serial = REFUSAL_LOG.lock().unwrap_or_else(|e| e.into_inner());
         for status in [401u16, 403, 410] {
             let body: Vec<u8> = (0..900_000u32).map(|i| (i % 251) as u8).collect();
             let (port, refusals) = serve_until(body, 100_000, status);
@@ -668,6 +671,7 @@ mod tests {
 
     #[test]
     fn a_refused_range_log_line_has_no_query_string() {
+        let _serial = REFUSAL_LOG.lock().unwrap_or_else(|e| e.into_inner());
         #[derive(Clone, Default)]
         struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
         impl io::Write for Sink {
@@ -695,6 +699,7 @@ mod tests {
         let body: Vec<u8> = vec![3; 900_000];
         let (port, _) = serve_until(body, 100_000, 403);
         tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
             let mut reader = open_local(port, "?sig=SECRETVALUE&expire=1");
             let mut got = Vec::new();
             assert!(reader.read_to_end(&mut got).is_err());
