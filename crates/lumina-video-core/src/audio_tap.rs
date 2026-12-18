@@ -4,7 +4,7 @@ use std::time::Duration;
 
 pub const MAX_TAP_CHANNELS: usize = 8;
 
-const SNAPSHOT_ATTEMPTS: usize = 8;
+pub(crate) const SNAPSHOT_ATTEMPTS: usize = 8;
 const COPY_ATTEMPTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

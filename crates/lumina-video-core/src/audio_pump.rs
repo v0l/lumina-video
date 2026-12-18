@@ -80,6 +80,7 @@ impl OutputPump {
             data.fill(zero);
             return;
         }
+        self.handle.note_callback_start();
 
         let vol = self.handle.effective_volume();
         let source_wide = self.handle.channels() as usize;
@@ -168,7 +169,7 @@ impl OutputPump {
         if let Some(tap) = &self.tap {
             let speed = self.handle.speed();
             let queued = self.handle.output_delay().as_secs_f64() * f64::from(speed);
-            let end = self.handle.position().as_micros() as u64 + (queued * 1e6) as u64;
+            let end = self.handle.delivered_position().as_micros() as u64 + (queued * 1e6) as u64;
             tap.publish(
                 self.handle.sample_rate(),
                 self.handle.channels(),
@@ -212,6 +213,7 @@ impl OutputPump {
                 self.consumed = 0;
                 self.reported = 0;
                 self.handle.reset_samples_played();
+                self.handle.note_callback_start();
                 self.handle.note_flush_applied();
                 self.consumer.acknowledge_flush();
                 None
@@ -288,6 +290,11 @@ mod tests {
             self.pump.fill_with(&mut vec![0.0f32; samples], true, |s| s);
         }
 
+        fn callback_frames(&mut self, frames: u64) {
+            let samples = (frames * CHANNELS) as usize;
+            self.pump.fill_with(&mut vec![0.0f32; samples], true, |s| s);
+        }
+
         fn wall_elapsed(&self) -> Duration {
             Duration::from_micros(self.wall.0.load(Ordering::Relaxed) - self.started_us)
         }
@@ -318,11 +325,72 @@ mod tests {
         assert!(rig.tolerance() <= Duration::from_millis(40));
     }
 
+    use crate::audio::{DEVICE_CALLBACK_FRAMES, DEVICE_DELAY_FRAMES};
+
+    #[test]
+    fn the_clock_moves_with_the_wall_between_device_callbacks_and_never_passes_what_was_delivered()
+    {
+        let read_every_us = 1_000u64;
+        let sample = Duration::from_micros(1_000_000 / RATE + 1);
+        for (frames, delay_frames) in DEVICE_CALLBACK_FRAMES
+            .into_iter()
+            .flat_map(|f| DEVICE_DELAY_FRAMES.map(|d| (f, d)))
+        {
+            let case = format!("{frames} frame callbacks, {delay_frames} frames of device delay");
+            let mut rig = Rig::new();
+            rig.pump.set_device_delay(
+                Duration::from_micros(delay_frames * 1_000_000 / RATE),
+                delay_frames * CHANNELS,
+            );
+            let period_us = frames * 1_000_000 / RATE;
+            let mut delivered = Duration::ZERO;
+            let mut last = Duration::ZERO;
+            for _ in 0..200 {
+                rig.feed_ms(period_us / 1_000 + 1);
+                rig.callback_frames(frames);
+                let before = delivered;
+                delivered = rig.handle.delivered_position();
+                let mut waited = 0u64;
+                while waited < period_us {
+                    let step = read_every_us.min(period_us - waited);
+                    rig.wall.advance(step);
+                    waited += step;
+                    let now = rig.handle.position();
+                    assert!(now >= last, "{case}: {now:?} after {last:?}");
+                    assert!(
+                        now <= delivered,
+                        "{case}: {now:?} is past the delivered {delivered:?}"
+                    );
+                    let wanted = (before + Duration::from_micros(waited)).min(delivered);
+                    assert!(
+                        now.abs_diff(wanted) <= sample,
+                        "{case}: {waited} us into the callback the clock reads {now:?}, wall gives {wanted:?}"
+                    );
+                    last = now;
+                }
+            }
+            assert!(delivered > Duration::ZERO, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_callback_that_comes_late_holds_the_clock_at_what_was_delivered() {
+        for frames in DEVICE_CALLBACK_FRAMES {
+            let mut rig = Rig::new();
+            rig.feed_ms(1_000);
+            rig.callback_frames(frames);
+            let delivered = rig.handle.delivered_position();
+            rig.wall.advance(frames * 1_000_000 / RATE * 5);
+            assert_eq!(rig.handle.position(), delivered, "{frames} frames");
+        }
+    }
+
     #[test]
     fn a_legitimately_large_callback_is_inside_the_derived_tolerance() {
         let mut rig = Rig::new();
         rig.feed_ms(1_000);
         rig.callback_ms(100);
+        rig.wall.advance(100_000);
         let position = rig.handle.position();
         assert_eq!(position, Duration::from_millis(100));
         assert!(rig.tolerance() >= Duration::from_millis(200));

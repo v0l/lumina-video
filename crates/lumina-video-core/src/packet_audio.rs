@@ -194,7 +194,7 @@ impl PacketAudio {
         speed: f32,
     ) -> PacketAudio {
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(Self::ring_config());
-        let output = NullOutput::spawn(consumer, handle.clone(), speed);
+        let output = NullOutput::spawn(consumer, handle.clone(), speed, NULL_OUTPUT_PERIOD);
         PacketAudio::new(decoder, producer, handle, Box::new(output))
     }
 }
@@ -217,12 +217,11 @@ pub(crate) struct NullOutput {
     target_os = "android"
 ))]
 impl NullOutput {
-    const TICK: Duration = NULL_OUTPUT_PERIOD;
-
     pub(crate) fn spawn(
         consumer: crate::audio_ring_buffer::RingBufferConsumer,
         handle: AudioHandle,
         speed: f32,
+        period: Duration,
     ) -> NullOutput {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
@@ -230,6 +229,7 @@ impl NullOutput {
         let stop = Arc::new(AtomicBool::new(false));
         let (p, s) = (playing.clone(), stop.clone());
         let per_sec = f64::from(OUTPUT_RATE) * f64::from(speed.max(0.01));
+        handle.bound_to_wall_clock();
         let _ = std::thread::Builder::new()
             .name("lumina-null-audio".into())
             .spawn(move || {
@@ -243,7 +243,7 @@ impl NullOutput {
                 let mut owed = 0.0f64;
                 let mut buffer = Vec::new();
                 while !s.load(Ordering::Acquire) {
-                    std::thread::sleep(Self::TICK);
+                    std::thread::sleep(period);
                     if s.load(Ordering::Acquire) {
                         break;
                     }

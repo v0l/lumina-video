@@ -105,14 +105,16 @@ fn main() {
     let handle = player.audio_handle();
     let status = handle.status();
     eprintln!(
-        "audio available={} played={} base={:?} epoch={} error={:?} ended={} codec={:?}",
+        "audio available={} played={} base={:?} epoch={} error={:?} ended={} codec={:?} largest_callback_ms={:.1} output_delay_ms={:.1}",
         handle.is_available(),
         handle.samples_played(),
         handle.audio_base_pts(),
         handle.playback_epoch().is_some(),
         status.error,
         status.ended,
-        status.codec
+        status.codec,
+        handle.largest_callback().as_secs_f64() * 1000.0,
+        handle.output_delay().as_secs_f64() * 1000.0
     );
     let active = if shown.len() > 1 {
         shown.last().copied().unwrap_or(0.0) - shown.first().copied().unwrap_or(0.0)
