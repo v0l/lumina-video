@@ -168,8 +168,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             }
         }
         if let Some((_, a)) = audio.as_mut() {
-            a.feed_mut()
-                .expect_start(Some(origin + Duration::from_micros(start_us as u64)));
+            a.expect_start(Some(origin + Duration::from_micros(start_us as u64)));
         }
         let audio_time_base = audio_stream
             .and_then(|i| info.streams.get(i))
@@ -206,6 +205,15 @@ impl<S: PacketSink> PacketPlayer<S> {
             paused: false,
             finished: false,
             events,
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_for_audio_decode(&self) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while self.audio.as_ref().is_some_and(|a| !a.is_idle()) {
+            assert!(std::time::Instant::now() < until, "audio decode stalled");
+            std::thread::yield_now();
         }
     }
 
@@ -304,7 +312,8 @@ impl<S: PacketSink> PacketPlayer<S> {
                 return Ok(Some(packet));
             }
             let began = std::time::Instant::now();
-            audio.push(&packet).map_err(|e| e.to_string())?;
+            let at = packet_us(&packet, self.audio_time_base, self.origin);
+            audio.push(packet).map_err(|e| e.to_string())?;
             self.poll_cost.audio_decode += began.elapsed();
             self.poll_cost.audio_packets += 1;
             self.audio_packets += 1;
@@ -313,7 +322,7 @@ impl<S: PacketSink> PacketPlayer<S> {
                 audio.start();
             }
             if self.sink.is_none() && self.device_reading().is_none() {
-                if let Some(p) = packet_us(&packet, self.audio_time_base, self.origin) {
+                if let Some(p) = at {
                     self.position_us = p;
                 }
             }
@@ -390,7 +399,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.share_clock();
         self.flush_video_queue()?;
         if let Some(a) = self.audio.as_mut() {
-            a.feed_mut().service();
+            a.service();
         }
         for _ in 0..PACKETS_PER_POLL {
             if self.demux_done || self.video_queue.len() > self.backlog_limit {
@@ -1063,11 +1072,13 @@ mod tests {
         let (d, _) = source(0);
         let mut p: PacketPlayer<FakeSink> = PacketPlayer::new(d, 0, None, Some((1, audio)));
         p.route(packet(1, 0, true)).unwrap();
+        p.wait_for_audio_decode();
         pump.fill_with(&mut vec![0.0f32; 6_000 * 2], true, |s| s);
         assert_eq!(p.media_clock_us(), Some(125_000));
         p.seek(100.0).unwrap();
         blocks.lock().unwrap().push_back(100);
         assert!(p.route(packet(1, 100_000_000, true)).unwrap().is_none());
+        p.wait_for_audio_decode();
         assert_eq!(p.media_clock_us(), None);
         pump.fill_with(&mut [0.0f32; 480], true, |s| s);
         let clock = p.media_clock_us().unwrap();

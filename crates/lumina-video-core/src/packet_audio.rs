@@ -37,13 +37,105 @@ impl Transport for crate::audio::AudioPlayer {
 
 pub const NULL_OUTPUT_PERIOD: Duration = Duration::from_millis(5);
 
-pub struct PacketAudio {
-    decoder: Box<dyn AudioDecode>,
+struct Decoded {
     feed: RingFeed,
-    transport: Box<dyn Transport>,
-    ended: bool,
     refills: crate::audio_buffer::GapTracker,
     began: std::time::Instant,
+    error: Option<MediaError>,
+}
+
+struct Shared {
+    decoded: std::sync::Mutex<Decoded>,
+    epoch: std::sync::atomic::AtomicU64,
+    in_flight: std::sync::atomic::AtomicUsize,
+    packets_in_flight: std::sync::atomic::AtomicUsize,
+    packet_samples: std::sync::atomic::AtomicUsize,
+    ended: std::sync::atomic::AtomicBool,
+}
+
+impl Shared {
+    fn decoded(&self) -> std::sync::MutexGuard<'_, Decoded> {
+        self.decoded.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn drain(&self, decoder: &mut dyn AudioDecode, epoch: u64) -> usize {
+        let mut samples_out = 0;
+        loop {
+            match decoder.receive() {
+                Ok(Receive::Item(samples)) => {
+                    let mut decoded = self.decoded();
+                    if epoch != self.epoch() {
+                        continue;
+                    }
+                    let at = decoded.began.elapsed();
+                    decoded.refills.note(at);
+                    decoded.feed.write(&samples);
+                    samples_out += samples.data.len();
+                }
+                Ok(Receive::NeedInput | Receive::Finished) => return samples_out,
+                Err(e) => {
+                    if epoch == self.epoch() {
+                        self.decoded().error = Some(e);
+                    }
+                    return samples_out;
+                }
+            }
+        }
+    }
+}
+
+enum Job {
+    Packet { packet: Packet, epoch: u64 },
+    Flush,
+    Rate(u32),
+    Finish { epoch: u64 },
+}
+
+fn decode_loop(
+    mut decoder: Box<dyn AudioDecode>,
+    jobs: std::sync::mpsc::Receiver<Job>,
+    shared: std::sync::Arc<Shared>,
+) {
+    use std::sync::atomic::Ordering;
+    while let Ok(job) = jobs.recv() {
+        match job {
+            Job::Packet { packet, epoch } => {
+                if epoch == shared.epoch() {
+                    if let Err(e) = decoder.send(&packet) {
+                        tracing::debug!("audio packet rejected: {e}");
+                    }
+                    let samples = shared.drain(decoder.as_mut(), epoch);
+                    shared.packet_samples.fetch_max(samples, Ordering::AcqRel);
+                }
+                shared.packets_in_flight.fetch_sub(1, Ordering::AcqRel);
+            }
+            Job::Flush => decoder.flush(),
+            Job::Rate(rate) => decoder.set_output_rate(rate),
+            Job::Finish { epoch } => {
+                if epoch == shared.epoch() {
+                    decoder.drain();
+                    shared.drain(decoder.as_mut(), epoch);
+                    let decoded = shared.decoded();
+                    if epoch == shared.epoch() {
+                        decoded.feed.finish();
+                        shared.ended.store(true, Ordering::Release);
+                    }
+                }
+            }
+        }
+        shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct PacketAudio {
+    shared: std::sync::Arc<Shared>,
+    jobs: std::sync::mpsc::Sender<Job>,
+    handle: AudioHandle,
+    transport: Box<dyn Transport>,
 }
 
 impl PacketAudio {
@@ -54,14 +146,50 @@ impl PacketAudio {
         transport: Box<dyn Transport>,
     ) -> PacketAudio {
         handle.set_available(true);
-        PacketAudio {
-            decoder,
-            feed: RingFeed::new(producer, handle, OUTPUT_RATE),
-            transport,
-            ended: false,
-            refills: crate::audio_buffer::GapTracker::default(),
-            began: std::time::Instant::now(),
+        let shared = std::sync::Arc::new(Shared {
+            decoded: std::sync::Mutex::new(Decoded {
+                feed: RingFeed::new(producer, handle.clone(), OUTPUT_RATE),
+                refills: crate::audio_buffer::GapTracker::default(),
+                began: std::time::Instant::now(),
+                error: None,
+            }),
+            epoch: std::sync::atomic::AtomicU64::new(0),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            packets_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            packet_samples: std::sync::atomic::AtomicUsize::new(0),
+            ended: std::sync::atomic::AtomicBool::new(false),
+        });
+        let (jobs, queue) = std::sync::mpsc::channel();
+        let worker = shared.clone();
+        let spawned = std::thread::Builder::new()
+            .name("lumina-audio-decode".into())
+            .spawn(move || decode_loop(decoder, queue, worker));
+        if let Err(e) = spawned {
+            shared.decoded().error = Some(MediaError::Decode(format!(
+                "the audio decode thread could not start: {e}"
+            )));
         }
+        PacketAudio {
+            shared,
+            jobs,
+            handle,
+            transport,
+        }
+    }
+
+    fn send(&self, job: Job) {
+        use std::sync::atomic::Ordering;
+        self.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+        if self.jobs.send(job).is_err() {
+            self.shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn is_idle(&self) -> bool {
+        self.shared
+            .in_flight
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
     }
 
     pub fn ring_config() -> RingBufferConfig {
@@ -106,27 +234,39 @@ impl PacketAudio {
     }
 
     pub fn handle(&self) -> &AudioHandle {
-        self.feed.handle()
+        &self.handle
     }
 
     pub fn has_room(&self) -> bool {
-        self.feed.fill_level() + self.feed.pending_samples() < self.feed.capacity() / 2
+        use std::sync::atomic::Ordering;
+        let decoded = self.shared.decoded();
+        let half = decoded.feed.capacity() / 2;
+        let per_packet = match self.shared.packet_samples.load(Ordering::Acquire) {
+            0 => half,
+            measured => measured,
+        };
+        let coming = self.shared.packets_in_flight.load(Ordering::Acquire) * per_packet;
+        decoded.feed.fill_level() + decoded.feed.pending_samples() + coming < half
     }
 
-    pub fn feed_mut(&mut self) -> &mut RingFeed {
-        &mut self.feed
+    pub fn expect_start(&mut self, start: Option<Duration>) {
+        self.shared.decoded().feed.expect_start(start);
+    }
+
+    pub fn service(&mut self) {
+        self.shared.decoded().feed.service();
     }
 
     pub fn fill_level(&self) -> usize {
-        self.feed.fill_level()
+        self.shared.decoded().feed.fill_level()
     }
 
     pub fn capacity(&self) -> usize {
-        self.feed.capacity()
+        self.shared.decoded().feed.capacity()
     }
 
     pub fn start(&mut self) {
-        self.feed.handle().start_playback_epoch();
+        self.handle.start_playback_epoch();
         self.transport.play();
     }
 
@@ -135,7 +275,7 @@ impl PacketAudio {
     }
 
     pub fn tune(&mut self) {
-        let gap = self.refills.measured();
+        let gap = self.shared.decoded().refills.measured();
         self.transport.tune(gap);
     }
 
@@ -143,59 +283,69 @@ impl PacketAudio {
         self.transport.pause();
     }
 
-    pub fn push(&mut self, packet: &Packet) -> Result<(), MediaError> {
-        self.ended = false;
-        if let Err(e) = self.decoder.send(packet) {
-            tracing::debug!("audio packet rejected: {e}");
+    fn take_error(&self) -> Result<(), MediaError> {
+        match self.shared.decoded().error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
-        self.drain_decoder()
     }
 
-    fn drain_decoder(&mut self) -> Result<(), MediaError> {
-        loop {
-            match self.decoder.receive()? {
-                Receive::Item(samples) => {
-                    self.refills.note(self.began.elapsed());
-                    self.feed.write(&samples)
-                }
-                Receive::NeedInput | Receive::Finished => return Ok(()),
-            }
-        }
+    pub fn push(&mut self, packet: Packet) -> Result<(), MediaError> {
+        self.take_error()?;
+        self.shared
+            .ended
+            .store(false, std::sync::atomic::Ordering::Release);
+        let epoch = self.shared.epoch();
+        self.shared
+            .packets_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.send(Job::Packet { packet, epoch });
+        Ok(())
     }
 
     pub fn finish(&mut self) -> Result<(), MediaError> {
-        self.decoder.drain();
-        self.drain_decoder()?;
-        self.feed.finish();
-        self.ended = true;
+        self.take_error()?;
+        let epoch = self.shared.epoch();
+        self.send(Job::Finish { epoch });
         Ok(())
     }
 
     pub fn is_drained(&self) -> bool {
-        self.ended && self.feed.fill_level() == 0 && self.feed.pending_samples() == 0
+        if !self.shared.ended.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let decoded = self.shared.decoded();
+        decoded.feed.fill_level() == 0 && decoded.feed.pending_samples() == 0
     }
 
     pub fn flush(&mut self) {
-        self.feed.flush();
-        self.decoder.flush();
+        use std::sync::atomic::Ordering;
+        self.shared.epoch.fetch_add(1, Ordering::AcqRel);
+        self.shared.ended.store(false, Ordering::Release);
+        {
+            let mut decoded = self.shared.decoded();
+            decoded.feed.flush();
+            decoded.error = None;
+        }
+        self.send(Job::Flush);
         self.transport.flush();
-        self.ended = false;
     }
 
     pub fn set_speed(&mut self, speed: f32) {
-        self.decoder.set_output_rate(self.feed.set_speed(speed));
+        let rate = self.shared.decoded().feed.set_speed(speed);
+        self.send(Job::Rate(rate));
     }
 
     pub fn position(&self) -> Duration {
-        self.feed.handle().position()
+        self.handle.position()
     }
 
     pub fn clock_ready(&self) -> bool {
-        self.feed.producer().flush_applied()
+        self.shared.decoded().feed.producer().flush_applied()
     }
 
     pub fn metrics(&self) -> crate::audio_ring_buffer::RingBufferMetrics {
-        self.feed.metrics()
+        self.shared.decoded().feed.metrics()
     }
 
     #[cfg(any(
@@ -413,6 +563,177 @@ mod tests {
         (a, rig)
     }
 
+    fn settle(a: &PacketAudio) {
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while !a.is_idle() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the decode thread stalled"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    struct Slow(Duration);
+
+    impl AudioDecode for Slow {
+        fn send(&mut self, _packet: &Packet) -> Result<(), MediaError> {
+            std::thread::sleep(self.0);
+            Ok(())
+        }
+        fn drain(&mut self) {}
+        fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+            Ok(Receive::NeedInput)
+        }
+        fn flush(&mut self) {}
+        fn set_output_rate(&mut self, _sample_rate: u32) {}
+        fn set_output_channels(&mut self, _channels: u16) {}
+    }
+
+    #[test]
+    fn a_slow_decoder_never_blocks_the_thread_that_pushes_packets() {
+        let (producer, _consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let mut a = PacketAudio::new(
+            Box::new(Slow(Duration::from_millis(40))),
+            producer,
+            AudioHandle::new(),
+            Box::new(Log::default()),
+        );
+        let began = std::time::Instant::now();
+        for _ in 0..8 {
+            a.push(packet()).unwrap();
+        }
+        let pushed_in = began.elapsed();
+        assert!(
+            pushed_in < Duration::from_millis(40),
+            "eight packets of a 40 ms decoder took {pushed_in:?} on the caller"
+        );
+        settle(&a);
+        assert!(began.elapsed() >= Duration::from_millis(320));
+    }
+
+    #[test]
+    fn packets_still_being_decoded_count_against_the_room_so_the_ring_is_not_overrun() {
+        let (mut a, rig) = audio(vec![Block {
+            pts: Duration::ZERO,
+            frames: 4_000,
+        }]);
+        a.push(packet()).unwrap();
+        settle(&a);
+        assert!(a.has_room());
+        let before = a.fill_level();
+        let mut sent = 0;
+        while a.has_room() {
+            rig.blocks.lock().unwrap().push_back(Block {
+                pts: Duration::from_millis(83 * (sent + 1)),
+                frames: 4_000,
+            });
+            a.push(packet()).unwrap();
+            sent += 1;
+            assert!(sent < 100, "room never ran out");
+        }
+        settle(&a);
+        assert!(a.fill_level() > before);
+        assert!(
+            a.fill_level() <= a.capacity() / 2 + 8_000,
+            "{} of {}",
+            a.fill_level(),
+            a.capacity()
+        );
+    }
+
+    #[test]
+    fn a_flush_drops_packets_that_were_still_waiting_to_be_decoded() {
+        let (producer, _consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let blocks = Arc::new(Mutex::new(VecDeque::new()));
+        struct Gate {
+            blocks: Arc<Mutex<VecDeque<Block>>>,
+            hold: Duration,
+        }
+        impl AudioDecode for Gate {
+            fn send(&mut self, _packet: &Packet) -> Result<(), MediaError> {
+                std::thread::sleep(self.hold);
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                Ok(match self.blocks.lock().unwrap().pop_front() {
+                    Some(b) => Receive::Item(AudioSamples {
+                        data: vec![0.25; b.frames * 2],
+                        sample_rate: OUTPUT_RATE,
+                        channels: 2,
+                        pts: b.pts,
+                    }),
+                    None => Receive::NeedInput,
+                })
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _sample_rate: u32) {}
+            fn set_output_channels(&mut self, _channels: u16) {}
+        }
+        for n in 0..4u64 {
+            blocks.lock().unwrap().push_back(Block {
+                pts: Duration::from_secs(5) + Duration::from_millis(21 * n),
+                frames: 1024,
+            });
+        }
+        let mut a = PacketAudio::new(
+            Box::new(Gate {
+                blocks: blocks.clone(),
+                hold: Duration::from_millis(30),
+            }),
+            producer,
+            AudioHandle::new(),
+            Box::new(Log::default()),
+        );
+        for _ in 0..4 {
+            a.push(packet()).unwrap();
+        }
+        a.flush();
+        settle(&a);
+        assert_eq!(
+            a.fill_level(),
+            0,
+            "nothing from before the seek reached the ring"
+        );
+        blocks.lock().unwrap().clear();
+        blocks.lock().unwrap().push_back(Block {
+            pts: Duration::from_secs(90),
+            frames: 512,
+        });
+        a.push(packet()).unwrap();
+        settle(&a);
+        assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_secs(90)));
+    }
+
+    #[test]
+    fn a_decode_error_on_the_worker_reaches_the_caller_on_the_next_push() {
+        struct Broken;
+        impl AudioDecode for Broken {
+            fn send(&mut self, _packet: &Packet) -> Result<(), MediaError> {
+                Ok(())
+            }
+            fn drain(&mut self) {}
+            fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+                Err(MediaError::Decode("bad frame".into()))
+            }
+            fn flush(&mut self) {}
+            fn set_output_rate(&mut self, _sample_rate: u32) {}
+            fn set_output_channels(&mut self, _channels: u16) {}
+        }
+        let (producer, _consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let mut a = PacketAudio::new(
+            Box::new(Broken),
+            producer,
+            AudioHandle::new(),
+            Box::new(Log::default()),
+        );
+        a.push(packet()).unwrap();
+        settle(&a);
+        let err = a.push(packet()).unwrap_err();
+        assert!(err.to_string().contains("bad frame"), "{err}");
+    }
+
     struct Rig {
         log: Arc<Mutex<Vec<&'static str>>>,
         flushes: Arc<Mutex<u32>>,
@@ -431,7 +752,8 @@ mod tests {
                 frames: 1024,
             },
         ]);
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         assert_eq!(
             a.handle().audio_base_pts(),
             Some(Duration::from_millis(1500))
@@ -446,8 +768,10 @@ mod tests {
             pts: Duration::from_secs(5),
             frames: 512,
         }]);
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         a.flush();
+        settle(&a);
         assert_eq!(*rig.flushes.lock().unwrap(), 1);
         assert_eq!(*rig.log.lock().unwrap(), vec!["flush"]);
         assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_secs(5)));
@@ -455,7 +779,8 @@ mod tests {
             pts: Duration::from_secs(9),
             frames: 8,
         });
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         assert_eq!(a.handle().audio_base_pts(), Some(Duration::from_secs(9)));
     }
 
@@ -477,11 +802,13 @@ mod tests {
             frames: 30_000,
         }]);
         assert!(a.has_room());
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         assert!(!a.has_room());
         assert!(!a.is_drained());
         let (mut empty, _) = audio(Vec::new());
         empty.finish().unwrap();
+        settle(&empty);
         assert!(empty.is_drained());
     }
 
@@ -504,7 +831,8 @@ mod tests {
             flushes: Arc::new(Mutex::new(0)),
         };
         let mut a = PacketAudio::open_null(Box::new(decoder), AudioHandle::new(), 1.0);
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         a.start();
         std::thread::sleep(Duration::from_millis(300));
         let at = a.position();
@@ -541,8 +869,10 @@ mod tests {
         );
         a.flush();
         assert_eq!(consumer.read_sample(), ReadSample::Flushed);
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         a.finish().unwrap();
+        settle(&a);
         let mut got = 0;
         while let ReadSample::Sample(_) = consumer.read_sample() {
             got += 1;
@@ -573,7 +903,8 @@ mod tests {
             AudioHandle::new(),
             Box::new(Log::default()),
         );
-        a.push(&packet()).unwrap();
+        a.push(packet()).unwrap();
+        settle(&a);
         let mut got = 0;
         while let ReadSample::Sample(s) = consumer.read_sample() {
             assert_eq!(s, 0.25);

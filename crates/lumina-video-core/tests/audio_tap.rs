@@ -93,9 +93,9 @@ fn start_tone(hz: f64) -> (PacketAudio, AudioHandle) {
 }
 
 fn keep_fed(audio: &mut PacketAudio) {
-    audio.feed_mut().service();
+    audio.service();
     while audio.has_room() {
-        audio.push(&packet()).expect("push");
+        audio.push(packet()).expect("push");
     }
 }
 
