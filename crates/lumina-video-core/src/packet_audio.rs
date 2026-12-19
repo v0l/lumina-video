@@ -222,6 +222,26 @@ impl PacketAudio {
         handle: AudioHandle,
         sink: Box<dyn crate::platform_audio::PlatformPcmSink>,
     ) -> PacketAudio {
+        Self::platform(decoder, handle, None, sink)
+    }
+
+    pub fn open_platform_bitstream(
+        time_base: (i32, i32),
+        handle: AudioHandle,
+        sink: Box<dyn crate::platform_audio::PlatformPcmSink>,
+    ) -> PacketAudio {
+        let frames = crate::platform_audio::FrameQueue::default();
+        handle.set_bitstream(true);
+        let shadow = crate::platform_audio::BitstreamShadow::new(frames.clone(), time_base);
+        Self::platform(Box::new(shadow), handle, Some(frames), sink)
+    }
+
+    fn platform(
+        decoder: Box<dyn AudioDecode>,
+        handle: AudioHandle,
+        frames: Option<crate::platform_audio::FrameQueue>,
+        sink: Box<dyn crate::platform_audio::PlatformPcmSink>,
+    ) -> PacketAudio {
         let config = Self::ring_config();
         let lead = Duration::from_micros(
             config.capacity_samples as u64 * 1_000_000
@@ -234,6 +254,7 @@ impl PacketAudio {
             OUTPUT_RATE,
             OUTPUT_CHANNELS,
             lead,
+            frames,
             sink,
         );
         PacketAudio::new(decoder, producer, handle, Box::new(output))

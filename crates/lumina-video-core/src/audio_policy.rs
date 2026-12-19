@@ -60,6 +60,14 @@ impl AudioCodec {
         }
     }
 
+    pub const BITSTREAMS: [AudioCodec; 5] = [
+        AudioCodec::Ac3,
+        AudioCodec::Eac3,
+        AudioCodec::Dts,
+        AudioCodec::DtsHd,
+        AudioCodec::TrueHd,
+    ];
+
     pub fn bitstream(self) -> Option<crate::audio_passthrough::BitstreamCodec> {
         use crate::audio_passthrough::BitstreamCodec;
         match self {
@@ -132,6 +140,16 @@ impl SinkCaps {
         self.bitstream_channels.retain(|(c, _)| *c != codec);
         self.bitstream_channels
             .push((codec, max_channels.unwrap_or(u32::MAX)));
+    }
+
+    pub fn accept_route(&mut self, route: &crate::audio_passthrough::PassthroughRoute) {
+        for codec in AudioCodec::BITSTREAMS {
+            let verdict = codec.bitstream().and_then(|b| route.core_verdict(b));
+            if let Some(v) = verdict.filter(|v| v.support == crate::audio_passthrough::Support::Yes)
+            {
+                self.accept_bitstream(codec, v.max_channels.map(u32::from));
+            }
+        }
     }
 
     fn limit(&self) -> u32 {
