@@ -1,4 +1,9 @@
 use lumina_video_core::audio_buffer::{BufferChoice, BufferHistory, Trial};
+use lumina_video_core::audio_passthrough::{
+    hdmi_route, platform_route, spdif_route, DescriptorDetail, Eld, PassthroughRoute,
+    PlatformAudio, Support,
+};
+use lumina_video_core::playback_plan::AUDIO_PASSTHROUGH_STAGE;
 use lumina_video_core::audio_policy::{AudioCodec, OutputPreference, Route, SinkCaps, TrackDesc};
 use lumina_video_core::colour::{
     ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, Primaries, ToneMap, Transfer,
@@ -183,6 +188,7 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
             sampled_textures_per_stage: FIELD_TEXTURES,
             adaptive_ms_per_megapixel: None,
         },
+        passthrough_routes: vec![],
     }
 }
 
@@ -433,6 +439,7 @@ fn sinks() -> Vec<SinkRange> {
                         caps: SinkCaps {
                             max_channels,
                             passthrough,
+                            bitstream_channels: vec![],
                         },
                         rates,
                         buffer_frames,
@@ -499,11 +506,11 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
                     });
                     if a.choice.route == Route::Passthrough {
                         assert!(sink.caps.passthrough.contains(&t.codec));
-                    }
-                    assert!(a.channels >= 1 && a.channels <= sink.caps.max_channels);
-                    if let Some((lo, hi)) = sink.rates {
+                        assert_eq!(a.rate, rate, "a bitstream is never resampled");
+                    } else if let Some((lo, hi)) = sink.rates {
                         assert!(a.rate >= lo && a.rate <= hi);
                     }
+                    assert!(a.channels >= 1 && a.channels <= sink.caps.max_channels);
                     match (a.buffer, sink.buffer_frames) {
                         (BufferChoice::Fixed(b), Some((lo, hi))) => {
                             assert!(b >= lo && b <= hi);
@@ -553,6 +560,246 @@ fn a_track_nothing_can_decode_or_pass_through_is_refused_with_a_reason() {
     });
     let r = plan(&inputs, &[]).audio.unwrap().unwrap_err();
     assert_eq!(r.stage, "audio route");
+}
+
+const MARANTZ_AVR_SADS: [u8; 21] = [
+    0x0f, 0x7f, 0x07, 0x3d, 0x1e, 0xc0, 0x15, 0x07, 0x50, 0x5f, 0x7e, 0x03, 0x57, 0x06, 0x03, 0x67,
+    0x7e, 0x03, 0x5f, 0x7e, 0x01,
+];
+const LG_TV_SADS: [u8; 18] = [
+    0x0d, 0x7f, 0x07, 0x57, 0x17, 0x03, 0x15, 0x07, 0x50, 0x3d, 0x1e, 0xc0, 0x5f, 0x7e, 0x07, 0x67,
+    0x04, 0x07,
+];
+const STEREO_MONITOR_SADS: [u8; 3] = [0x09, 0x07, 0x07];
+const DD_ONLY_SOUNDBAR_SADS: [u8; 6] = [0x09, 0x07, 0x07, 0x15, 0x07, 0x50];
+
+fn eld_of(sads: &[u8], speakers: u8) -> Eld {
+    Eld {
+        monitor_name: "sink".into(),
+        connected: true,
+        sads: sads.to_vec(),
+        speakers,
+        audio_sync_delay_ms: 0,
+    }
+}
+
+fn hdmi(name: &str, sads: &[u8], detail: DescriptorDetail) -> PassthroughRoute {
+    hdmi_route(name, "test", &eld_of(sads, 0x4f), detail)
+}
+
+fn pcm_platform() -> PassthroughRoute {
+    platform_route(
+        "platform",
+        &[PlatformAudio {
+            codec: "pcm_s16le".into(),
+            max_channels: 6,
+            sample_rates: vec![48_000],
+        }],
+    )
+}
+
+fn bitstream_platform() -> PassthroughRoute {
+    let entry = |codec: &str, max_channels| PlatformAudio {
+        codec: codec.into(),
+        max_channels,
+        sample_rates: vec![48_000],
+    };
+    platform_route(
+        "platform",
+        &[entry("pcm_s16le", 6), entry("ac3", 6), entry("eac3", 8)],
+    )
+}
+
+fn route_sets() -> Vec<(&'static str, Vec<PassthroughRoute>)> {
+    vec![
+        ("none", vec![]),
+        ("stereo monitor", vec![hdmi("hdmi", &STEREO_MONITOR_SADS, DescriptorDetail::Read)]),
+        ("dd soundbar", vec![hdmi("hdmi", &DD_ONLY_SOUNDBAR_SADS, DescriptorDetail::Read)]),
+        ("lg tv", vec![hdmi("hdmi", &LG_TV_SADS, DescriptorDetail::Read)]),
+        ("marantz", vec![hdmi("hdmi", &MARANTZ_AVR_SADS, DescriptorDetail::Read)]),
+        ("marantz by eld text", vec![hdmi("hdmi", &MARANTZ_AVR_SADS, DescriptorDetail::Dropped)]),
+        ("spdif", vec![spdif_route("spdif")]),
+        (
+            "monitor and spdif",
+            vec![
+                hdmi("hdmi", &STEREO_MONITOR_SADS, DescriptorDetail::Read),
+                spdif_route("spdif"),
+            ],
+        ),
+        ("pcm platform", vec![pcm_platform()]),
+        ("bitstream platform", vec![bitstream_platform()]),
+        (
+            "soundbar then marantz",
+            vec![
+                hdmi("bar", &DD_ONLY_SOUNDBAR_SADS, DescriptorDetail::Read),
+                hdmi("avr", &MARANTZ_AVR_SADS, DescriptorDetail::Read),
+            ],
+        ),
+    ]
+}
+
+const MATRIX_DECODERS: [AudioCodec; 9] = [
+    AudioCodec::Aac,
+    AudioCodec::Ac3,
+    AudioCodec::Eac3,
+    AudioCodec::Dts,
+    AudioCodec::DtsHd,
+    AudioCodec::TrueHd,
+    AudioCodec::Opus,
+    AudioCodec::Flac,
+    AudioCodec::Pcm,
+];
+
+fn route_takes(route: &PassthroughRoute, t: &TrackDesc, rate: u32, preference: OutputPreference) -> bool {
+    let Some(v) = t.codec.bitstream().and_then(|b| route.core_verdict(b)) else {
+        return false;
+    };
+    let allowed = match &v.support {
+        Support::Yes => true,
+        Support::Unknown(_) => preference == OutputPreference::PreferPassthrough,
+        Support::No(_) => false,
+    };
+    allowed
+        && (v.rates_hz.is_empty() || v.rates_hz.contains(&rate))
+        && v.max_channels.is_none_or(|max| t.channels <= u32::from(max))
+}
+
+#[test]
+fn every_passthrough_cell_plays_and_a_bitstream_leaves_only_on_a_route_that_takes_it() {
+    let mut cells = 0usize;
+    let mut passed_through = 0usize;
+    for (set, routes) in route_sets() {
+        for t in tracks() {
+            for rate in [44_100u32, 48_000, 96_000] {
+                for preference in OutputPreference::ALL {
+                    for pcm_channels in [2u32, 6, 8] {
+                        for decoders in [&MATRIX_DECODERS[..], &[][..]] {
+                            cells += 1;
+                            let mut inputs = base(None);
+                            inputs.sink.caps = SinkCaps::pcm(pcm_channels);
+                            inputs.sink.rates = Some((44_100, 48_000));
+                            inputs.audio_decoders = decoders.to_vec();
+                            inputs.preference = preference;
+                            inputs.passthrough_routes = routes.clone();
+                            inputs.audio = Some(AudioSource {
+                                tracks: vec![t.clone()],
+                                sample_rate: rate,
+                            });
+                            let cell = format!("{set} {t:?} {rate} {preference:?} pcm {pcm_channels} decoders {}", decoders.len());
+                            let full = plan(&inputs, &[]);
+                            let taker = routes.iter().find(|r| route_takes(r, &t, rate, preference));
+                            for r in &full.rejected {
+                                assert!(!r.reason.is_empty(), "{cell}");
+                            }
+                            let audio = match full.audio.unwrap() {
+                                Ok(a) => a,
+                                Err(refusal) => {
+                                    assert!(decoders.is_empty() && taker.is_none(), "{cell}: {}", refusal.reason);
+                                    assert!(!refusal.reason.is_empty());
+                                    continue;
+                                }
+                            };
+                            if audio.choice.route == Route::Passthrough {
+                                passed_through += 1;
+                                let via = audio.via.clone().unwrap_or_else(|| panic!("{cell}: no route named"));
+                                let route = routes.iter().find(|r| r.name == via).unwrap();
+                                assert!(route_takes(route, &t, rate, preference), "{cell} via {via}");
+                                assert_eq!(Some(&route.name), taker.map(|r| &r.name), "{cell}");
+                                assert_eq!((audio.rate, audio.channels), (rate, t.channels), "{cell}");
+                            } else {
+                                assert_eq!(audio.via, None, "{cell}");
+                                assert!(audio.channels <= pcm_channels, "{cell}");
+                                assert!((44_100..=48_000).contains(&audio.rate), "{cell}");
+                                assert!(!decoders.is_empty(), "{cell}");
+                            }
+                            if taker.is_some() && preference != OutputPreference::PreferPcm {
+                                assert_eq!(audio.choice.route, Route::Passthrough, "{cell}");
+                            }
+                            if taker.is_none() {
+                                assert_ne!(audio.choice.route, Route::Passthrough, "{cell}");
+                                if t.codec.is_bitstream() {
+                                    assert!(
+                                        full.rejected.iter().any(|r| r.stage == AUDIO_PASSTHROUGH_STAGE),
+                                        "{cell}: no reason given for not passing through"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 11 * 36 * 3 * 3 * 3 * 2);
+    assert!(passed_through > 0);
+}
+
+#[test]
+fn a_passthrough_route_that_failed_at_open_is_removed_and_the_next_route_or_the_decoder_is_chosen() {
+    let mut inputs = base(None);
+    inputs.sink.caps = SinkCaps::pcm(2);
+    inputs.audio_decoders = vec![AudioCodec::Ac3];
+    inputs.passthrough_routes = vec![
+        hdmi("bar", &DD_ONLY_SOUNDBAR_SADS, DescriptorDetail::Read),
+        hdmi("avr", &MARANTZ_AVR_SADS, DescriptorDetail::Read),
+    ];
+    inputs.audio = Some(AudioSource {
+        tracks: vec![track_of(AudioCodec::Ac3, 6)],
+        sample_rate: 48_000,
+    });
+    let via = |removed: &[&str]| {
+        let removed: Vec<String> = removed.iter().map(|s| s.to_string()).collect();
+        let full = plan(&inputs, &removed);
+        let a = full.audio.unwrap().unwrap();
+        (a.choice.route, a.via, full.rejected)
+    };
+    assert_eq!(via(&[]).1.as_deref(), Some("bar"));
+    let (route, name, rejected) = via(&["bar"]);
+    assert_eq!((route, name.as_deref()), (Route::Passthrough, Some("avr")));
+    assert!(rejected
+        .iter()
+        .any(|r| r.option.ends_with("via bar") && r.reason.contains("failed at open")));
+    let (route, name, _) = via(&["bar", "avr"]);
+    assert_eq!((route, name), (Route::DecodeDownmix, None));
+}
+
+#[test]
+fn the_lg_tv_takes_eight_channel_dd_plus_as_a_bitstream_though_its_pcm_stops_at_six() {
+    let mut inputs = base(None);
+    inputs.sink.caps = SinkCaps::pcm(6);
+    inputs.audio_decoders = MATRIX_DECODERS.to_vec();
+    inputs.passthrough_routes = vec![hdmi("hdmi", &LG_TV_SADS, DescriptorDetail::Read)];
+    inputs.audio = Some(AudioSource {
+        tracks: vec![track_of(AudioCodec::Eac3, 8)],
+        sample_rate: 48_000,
+    });
+    let a = plan(&inputs, &[]).audio.unwrap().unwrap();
+    assert_eq!((a.choice.route, a.channels, a.via.as_deref()), (Route::Passthrough, 8, Some("hdmi")));
+    inputs.audio = Some(AudioSource {
+        tracks: vec![track_of(AudioCodec::Ac3, 8)],
+        sample_rate: 48_000,
+    });
+    let a = plan(&inputs, &[]).audio.unwrap().unwrap();
+    assert_eq!((a.choice.route, a.channels), (Route::DecodeDownmix, 6));
+}
+
+#[test]
+fn spdif_is_tried_only_when_the_user_prefers_passthrough_and_the_plan_says_so() {
+    let mut inputs = base(None);
+    inputs.audio_decoders = vec![AudioCodec::Dts];
+    inputs.passthrough_routes = vec![spdif_route("spdif")];
+    inputs.audio = Some(AudioSource {
+        tracks: vec![track_of(AudioCodec::Dts, 6)],
+        sample_rate: 48_000,
+    });
+    let auto = plan(&inputs, &[]);
+    assert_eq!(auto.audio.unwrap().unwrap().choice.route, Route::DecodeDownmix);
+    assert!(auto.rejected.iter().any(|r| r.stage == AUDIO_PASSTHROUGH_STAGE
+        && r.reason.contains("cannot be read")
+        && r.reason.contains("Prefer passthrough")));
+    inputs.preference = OutputPreference::PreferPassthrough;
+    let a = plan(&inputs, &[]).audio.unwrap().unwrap();
+    assert_eq!((a.choice.route, a.via.as_deref()), (Route::Passthrough, Some("spdif")));
 }
 
 fn dmabuf_decoder() -> DecoderCaps {

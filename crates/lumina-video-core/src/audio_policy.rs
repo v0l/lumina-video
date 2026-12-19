@@ -60,15 +60,20 @@ impl AudioCodec {
         }
     }
 
+    pub fn bitstream(self) -> Option<crate::audio_passthrough::BitstreamCodec> {
+        use crate::audio_passthrough::BitstreamCodec;
+        match self {
+            AudioCodec::Ac3 => Some(BitstreamCodec::Ac3),
+            AudioCodec::Eac3 => Some(BitstreamCodec::Eac3),
+            AudioCodec::Dts => Some(BitstreamCodec::Dts),
+            AudioCodec::DtsHd => Some(BitstreamCodec::DtsHd),
+            AudioCodec::TrueHd => Some(BitstreamCodec::TrueHd),
+            _ => None,
+        }
+    }
+
     pub fn is_bitstream(self) -> bool {
-        matches!(
-            self,
-            AudioCodec::Ac3
-                | AudioCodec::Eac3
-                | AudioCodec::Dts
-                | AudioCodec::DtsHd
-                | AudioCodec::TrueHd
-        )
+        self.bitstream().is_some()
     }
 
     pub fn display(self) -> &'static str {
@@ -93,6 +98,7 @@ impl AudioCodec {
 pub struct SinkCaps {
     pub max_channels: u32,
     pub passthrough: Vec<AudioCodec>,
+    pub bitstream_channels: Vec<(AudioCodec, u32)>,
 }
 
 impl SinkCaps {
@@ -100,11 +106,32 @@ impl SinkCaps {
         SinkCaps {
             max_channels: max_channels.max(1),
             passthrough: Vec::new(),
+            bitstream_channels: Vec::new(),
         }
     }
 
     pub fn accepts_bitstream(&self, codec: AudioCodec) -> bool {
         self.passthrough.contains(&codec)
+    }
+
+    pub fn bitstream_limit(&self, codec: AudioCodec) -> u32 {
+        self.bitstream_channels
+            .iter()
+            .find(|(c, _)| *c == codec)
+            .map_or(self.limit(), |(_, channels)| *channels)
+    }
+
+    pub fn takes_bitstream(&self, track: &TrackDesc) -> bool {
+        self.accepts_bitstream(track.codec) && track.channels <= self.bitstream_limit(track.codec)
+    }
+
+    pub fn accept_bitstream(&mut self, codec: AudioCodec, max_channels: Option<u32>) {
+        if !self.passthrough.contains(&codec) {
+            self.passthrough.push(codec);
+        }
+        self.bitstream_channels.retain(|(c, _)| *c != codec);
+        self.bitstream_channels
+            .push((codec, max_channels.unwrap_or(u32::MAX)));
     }
 
     fn limit(&self) -> u32 {
@@ -154,7 +181,7 @@ pub fn playability(
 ) -> Playability {
     let downmix = track.channels > sink.limit();
     let decodable = has_decoder(track);
-    let as_is = !downmix && sink.accepts_bitstream(track.codec);
+    let as_is = sink.takes_bitstream(track);
     if !decodable && !as_is {
         if track.codec == AudioCodec::Other {
             return Playability::Unavailable("The format is not recognised".into());
@@ -384,7 +411,7 @@ fn tier_of(route: Route, codec: AudioCodec) -> Tier {
 fn routes_for(track: &TrackDesc, sink: &SinkCaps, decoders: &Decoders) -> Vec<Route> {
     let downmix = track.channels > sink.limit();
     let mut routes = Vec::new();
-    if !downmix && sink.accepts_bitstream(track.codec) {
+    if sink.takes_bitstream(track) {
         routes.push(Route::Passthrough);
     }
     let native = (decoders.native)(track);
@@ -415,7 +442,7 @@ pub fn route_refusals(
     if !have.contains(&Route::Passthrough) {
         let reason = if !track.codec.is_bitstream() {
             format!("{name} is not a bitstream format")
-        } else if track.channels > sink.limit() {
+        } else if track.channels > sink.bitstream_limit(track.codec) {
             format!("the output has fewer channels than this {name} track")
         } else {
             format!("the output does not accept {name} as a bitstream")
@@ -444,10 +471,15 @@ pub fn plan_audio(
         for route in routes_for(t, sink, decoders) {
             let tier = tier_of(route, t.codec);
             let tier_rank = order.iter().position(|x| *x == tier).unwrap_or(order.len());
+            let heard = if route == Route::Passthrough {
+                t.channels
+            } else {
+                t.channels.min(sink.limit())
+            };
             let key = (
                 !language_matches(t, preferred_language),
                 tier_rank,
-                u32::MAX - t.channels.min(sink.limit()),
+                u32::MAX - heard,
                 !t.default,
                 route.cpu_cost(),
                 t.index,
@@ -539,6 +571,7 @@ mod tests {
         let sink = SinkCaps {
             max_channels: 8,
             passthrough: vec![AudioCodec::TrueHd],
+            bitstream_channels: Vec::new(),
         };
         let pick = choose_track(&lib(), &sink, Some("eng"), &all_decoders);
         assert_eq!(pick, Some(0));
@@ -588,6 +621,7 @@ mod tests {
         let sink = SinkCaps {
             max_channels: 0,
             passthrough: Vec::new(),
+            bitstream_channels: Vec::new(),
         };
         assert_eq!(sink.output_channels(6), 1);
         assert_eq!(sink_channel_choices(&sink, 6), vec![1]);
@@ -604,6 +638,7 @@ mod tests {
         let sink = SinkCaps {
             max_channels: 2,
             passthrough: vec![AudioCodec::TrueHd],
+            bitstream_channels: Vec::new(),
         };
         let track = t(0, AudioCodec::TrueHd, 8, "eng", true);
         let none = |_: &TrackDesc| false;
@@ -666,7 +701,35 @@ mod tests {
                 AudioCodec::Eac3,
                 AudioCodec::Ac3,
             ],
+            bitstream_channels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_bitstream_wider_than_the_pcm_limit_passes_when_the_sink_lists_that_width_for_it() {
+        let mut tv = SinkCaps::pcm(6);
+        tv.accept_bitstream(AudioCodec::Eac3, Some(8));
+        tv.accept_bitstream(AudioCodec::Ac3, Some(6));
+        let atmos = t(0, AudioCodec::Eac3, 8, "eng", true);
+        let wide_ac3 = t(1, AudioCodec::Ac3, 8, "eng", false);
+        let got = plan(
+            &[atmos.clone(), wide_ac3.clone()],
+            &tv,
+            OutputPreference::Auto,
+        );
+        assert_eq!(got[0], (0, Route::Passthrough, Tier::LossyBitstream));
+        assert!(!got.contains(&(1, Route::Passthrough, Tier::LossyBitstream)));
+        let none = |_: &TrackDesc| false;
+        assert!(playability(&atmos, &tv, &none).is_playable());
+        assert!(!playability(&wide_ac3, &tv, &none).is_playable());
+        let d = Decoders {
+            native: &none,
+            other: &none,
+        };
+        assert_eq!(
+            route_refusals(&wide_ac3, &tv, &d)[0].1,
+            "the output has fewer channels than this Dolby Digital track"
+        );
     }
 
     fn atmos_film() -> Vec<TrackDesc> {

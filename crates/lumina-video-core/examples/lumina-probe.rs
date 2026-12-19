@@ -10,7 +10,7 @@ use lumina_video_core::probe::{
     CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
+const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
 
 struct Parsed {
     command: String,
@@ -24,6 +24,7 @@ struct Parsed {
     history: Option<std::path::PathBuf>,
     drm_dir: std::path::PathBuf,
     asound_dir: std::path::PathBuf,
+    preference: lumina_video_core::audio_policy::OutputPreference,
     selection: GpuSelection,
     variant_height: Option<u32>,
     output_size: Option<(u32, u32)>,
@@ -53,6 +54,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         history: None,
         drm_dir: "/sys/class/drm".into(),
         asound_dir: "/proc/asound".into(),
+        preference: Default::default(),
         selection: GpuSelection::default(),
         variant_height: None,
         output_size: None,
@@ -100,6 +102,16 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 p.history = Some(it.next().ok_or("--history needs a file")?.into());
             }
             "--drm-dir" => p.drm_dir = it.next().ok_or("--drm-dir needs a folder")?.into(),
+            "--audio-preference" => {
+                p.preference = match it.next().map(String::as_str) {
+                    Some("auto") => lumina_video_core::audio_policy::OutputPreference::Auto,
+                    Some("pcm") => lumina_video_core::audio_policy::OutputPreference::PreferPcm,
+                    Some("passthrough") => {
+                        lumina_video_core::audio_policy::OutputPreference::PreferPassthrough
+                    }
+                    _ => return Err("--audio-preference needs auto, pcm or passthrough".into()),
+                }
+            }
             "--asound-dir" => {
                 p.asound_dir = it.next().ok_or("--asound-dir needs a folder")?.into()
             }
@@ -242,6 +254,9 @@ fn run(p: Parsed) -> ExitCode {
         field_route: p.field_route,
         start_secs: p.start_secs,
         null_audio_frames: p.null_audio_frames,
+        drm_dir: Some(p.drm_dir.clone()),
+        asound_dir: Some(p.asound_dir.clone()),
+        preference: p.preference,
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();

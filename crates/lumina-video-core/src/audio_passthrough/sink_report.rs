@@ -131,6 +131,12 @@ impl PassthroughRoute {
             .map(|v| v.format)
             .collect()
     }
+
+    pub fn core_verdict(&self, codec: BitstreamCodec) -> Option<&FormatVerdict> {
+        self.formats
+            .iter()
+            .find(|v| v.format.codec() == codec && !v.format.object_audio())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

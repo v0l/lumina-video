@@ -32,6 +32,7 @@ pub struct ProbeOptions {
     pub preference: OutputPreference,
     pub preferred_language: Option<String>,
     pub drm_dir: Option<std::path::PathBuf>,
+    pub asound_dir: Option<std::path::PathBuf>,
     pub audio_history: Option<std::path::PathBuf>,
     pub refresh_for: Option<RefreshPolicy>,
     pub sink_max_channels: Option<u32>,
@@ -260,6 +261,17 @@ fn passthrough_routes(
     asound: &Path,
     unread: &mut Vec<String>,
 ) -> Vec<Value> {
+    detected_routes(displays, asound, unread)
+        .iter()
+        .map(route_json)
+        .collect()
+}
+
+pub fn detected_routes(
+    displays: &[ConnectedDisplay],
+    asound: &Path,
+    unread: &mut Vec<String>,
+) -> Vec<crate::audio_passthrough::PassthroughRoute> {
     use crate::audio_passthrough::{
         hdmi_route, platform_route, spdif_devices, spdif_route, DescriptorDetail, Eld,
     };
@@ -306,7 +318,7 @@ fn passthrough_routes(
             "passthrough: no HDMI sink, S/PDIF output or platform audio pipeline was found".into(),
         );
     }
-    routes.iter().map(route_json).collect()
+    routes
 }
 
 fn eld_files(asound: &Path) -> Vec<std::path::PathBuf> {
@@ -644,6 +656,15 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         sink.caps.max_channels = sink.caps.max_channels.min(limit.max(1));
         notes.push(format!("audio sink limited to {limit} channels by the app's speaker setting"));
     }
+    let drm = options
+        .drm_dir
+        .clone()
+        .unwrap_or_else(|| "/sys/class/drm".into());
+    let asound = options
+        .asound_dir
+        .clone()
+        .unwrap_or_else(|| "/proc/asound".into());
+    let passthrough_routes = detected_routes(&connected_displays(&drm), &asound, &mut notes);
     #[cfg(feature = "hwmedia")]
     let (decoders, decoders_not_offered) = {
         let (caps, absent) = crate::capabilities::hwmedia_backend_report();
@@ -676,6 +697,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             buffer_history: crate::audio_buffer::load_history(options.audio_history.as_deref()),
             decoders_not_offered,
             deinterlacer,
+            passthrough_routes,
         },
         colour,
         notes,
@@ -717,6 +739,7 @@ fn plan_json(p: &PlaybackPlan) -> Value {
         "audio": p.audio.as_ref().map(|a| match a {
             Ok(a) => json!({
                 "route": format!("{:?}", a.choice),
+                "via": a.via,
                 "rate": a.rate,
                 "channels": a.channels,
                 "buffer": format!("{:?}", a.buffer),
