@@ -295,6 +295,12 @@ fn a_decoder_that_failed_at_open_is_removed_and_the_next_is_chosen() {
     inputs.video_decoders = decoder_sets().remove(1).1;
     let first = plan(&inputs, &[]).video.unwrap().unwrap().decoder;
     assert_eq!(first.name, "hw hevc");
+    let listed = lumina_video_core::playback_plan::options(&plan(&inputs, &[]));
+    assert!(
+        listed.iter().any(|o| o.name == "software hevc"
+            && o.state == lumina_video_core::playback_plan::OptionState::Alternative),
+        "a decoder that would work is an available option: {listed:?}"
+    );
     let full = plan(&inputs, &["hw hevc".to_string()]);
     assert_eq!(full.video.unwrap().unwrap().decoder.name, "software hevc");
     assert!(full

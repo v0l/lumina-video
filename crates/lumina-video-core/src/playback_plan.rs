@@ -305,6 +305,7 @@ pub struct PlanOption {
 }
 
 pub const RANKED_BELOW: &str = "ranked below the chosen route";
+pub const BETTER_DECODER: &str = "a better ranked decoder was chosen";
 
 pub fn audio_route_name(c: &Candidate) -> String {
     format!(
@@ -386,7 +387,7 @@ pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
     out.extend(plan.rejected.iter().map(|r| PlanOption {
         stage: r.stage.into(),
         name: r.option.clone(),
-        state: if r.reason == RANKED_BELOW {
+        state: if r.reason == RANKED_BELOW || r.reason == BETTER_DECODER {
             OptionState::Alternative
         } else {
             OptionState::Refused
@@ -666,7 +667,7 @@ fn pick_decoder(
         } else if let Some(why) = d.refusal_for(&v.codec, depth, v.width, v.height) {
             Some(why)
         } else if chosen.is_some() {
-            Some("a better ranked decoder was chosen".to_string())
+            Some(BETTER_DECODER.to_string())
         } else {
             detile_refusal(d, v.width, v.height, v.frame_rate, &inputs.gpu).filter(|_| alternative(d))
         };
