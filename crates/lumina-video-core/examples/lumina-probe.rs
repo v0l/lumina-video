@@ -6,10 +6,11 @@ use lumina_video_core::capabilities::GpuSelection;
 use lumina_video_core::gpu_video::FieldRoute;
 use lumina_video_core::media_info::redact_credentials;
 use lumina_video_core::probe::{
-    caps, check, dmabuf_probe, measure_audio, plan, CheckOptions, ProbeOptions, Report,
+    caps, check, dmabuf_probe, measure_audio, passthrough_report, passthrough_table, plan,
+    CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE]\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
+const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
 
 struct Parsed {
     command: String,
@@ -21,6 +22,8 @@ struct Parsed {
     pause_for: Option<f64>,
     prepared: bool,
     history: Option<std::path::PathBuf>,
+    drm_dir: std::path::PathBuf,
+    asound_dir: std::path::PathBuf,
     selection: GpuSelection,
     variant_height: Option<u32>,
     output_size: Option<(u32, u32)>,
@@ -34,7 +37,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let command = it.next().ok_or(USAGE)?.clone();
     if !matches!(
         command.as_str(),
-        "caps" | "plan" | "check" | "measure-audio" | "dmabuf-probe"
+        "caps" | "passthrough" | "plan" | "check" | "measure-audio" | "dmabuf-probe"
     ) {
         return Err(USAGE.into());
     }
@@ -48,6 +51,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         pause_for: None,
         prepared: false,
         history: None,
+        drm_dir: "/sys/class/drm".into(),
+        asound_dir: "/proc/asound".into(),
         selection: GpuSelection::default(),
         variant_height: None,
         output_size: None,
@@ -93,6 +98,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--history" => {
                 p.history = Some(it.next().ok_or("--history needs a file")?.into());
+            }
+            "--drm-dir" => p.drm_dir = it.next().ok_or("--drm-dir needs a folder")?.into(),
+            "--asound-dir" => {
+                p.asound_dir = it.next().ok_or("--asound-dir needs a folder")?.into()
             }
             "--url-env" => {
                 let name = it.next().ok_or("--url-env needs a variable name")?;
@@ -144,7 +153,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             other => set_source(&mut p, other.to_string())?,
         }
     }
-    if !matches!(p.command.as_str(), "caps" | "measure-audio" | "dmabuf-probe") && p.source.is_none() {
+    if !matches!(
+        p.command.as_str(),
+        "caps" | "passthrough" | "measure-audio" | "dmabuf-probe"
+    ) && p.source.is_none()
+    {
         return Err(USAGE.into());
     }
     Ok(p)
@@ -240,6 +253,7 @@ fn run(p: Parsed) -> ExitCode {
     );
     let result = match p.command.as_str() {
         "caps" => Ok(caps(&probe)),
+        "passthrough" => Ok(passthrough_report(&p.drm_dir, &p.asound_dir)),
         "measure-audio" => measure_audio(p.seconds as u64, history.as_deref()),
         "plan" => plan(&source, &probe),
         "dmabuf-probe" => dmabuf_probe(&probe),
@@ -256,6 +270,10 @@ fn run(p: Parsed) -> ExitCode {
         ),
     };
     match result {
+        Ok(r) if p.command == "passthrough" && !p.json => {
+            print!("{}", passthrough_table(&r));
+            ExitCode::SUCCESS
+        }
         Ok(r) => {
             print(&r, p.json);
             ExitCode::SUCCESS

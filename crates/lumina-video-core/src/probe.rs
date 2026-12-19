@@ -174,7 +174,142 @@ fn display_json(d: &ConnectedDisplay) -> Value {
     })
 }
 
-fn eld_rows(asound: &Path) -> Vec<Value> {
+fn route_json(route: &crate::audio_passthrough::PassthroughRoute) -> Value {
+    json!({
+        "route": route.kind.label(),
+        "name": route.name,
+        "read_from": route.source,
+        "pcm_channels": route.pcm_channels,
+        "formats": route
+            .formats
+            .iter()
+            .map(|v| json!({
+                "format": v.format.label(),
+                "supported": v.support.word(),
+                "reason": v.support.reason(),
+                "max_channels": v.max_channels,
+                "rates_hz": v.rates_hz,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(feature = "hwmedia")]
+fn platform_audio() -> Vec<crate::audio_passthrough::PlatformAudio> {
+    let (caps, _) = crate::capabilities::hwmedia_backend_report();
+    caps.entries
+        .iter()
+        .filter(|e| {
+            e.direction == hwmedia::Direction::Decode
+                && e.media == hwmedia::Media::Audio
+                && e.output.present.is_some()
+        })
+        .map(|e| crate::audio_passthrough::PlatformAudio {
+            codec: e.codec.name().to_string(),
+            max_channels: e.max_channels,
+            sample_rates: e.sample_rates.clone(),
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "hwmedia"))]
+fn platform_audio() -> Vec<crate::audio_passthrough::PlatformAudio> {
+    Vec::new()
+}
+
+pub fn passthrough_table(report: &Report) -> String {
+    let mut out = String::new();
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    for route in report.json["passthrough"].as_array().into_iter().flatten() {
+        out.push_str(&format!(
+            "{} [{}], read from {}, PCM up to {} channels\n",
+            text(&route["name"]),
+            text(&route["route"]),
+            text(&route["read_from"]),
+            route["pcm_channels"]
+        ));
+        for f in route["formats"].as_array().into_iter().flatten() {
+            let detail = match (f["reason"].as_str(), f["max_channels"].as_u64()) {
+                (Some(why), _) => why.to_string(),
+                (None, Some(ch)) => format!("up to {ch} channels at {} Hz", f["rates_hz"]),
+                (None, None) => String::new(),
+            };
+            out.push_str(&format!(
+                "  {:<34} {:<8} {detail}\n",
+                text(&f["format"]),
+                text(&f["supported"])
+            ));
+        }
+    }
+    for line in report.json["unread"].as_array().into_iter().flatten() {
+        out.push_str(&format!("unread: {}\n", text(line)));
+    }
+    out
+}
+
+pub fn passthrough_report(drm_dir: &Path, asound: &Path) -> Report {
+    let mut unread = Vec::new();
+    let routes = passthrough_routes(&connected_displays(drm_dir), asound, &mut unread);
+    Report {
+        json: json!({ "passthrough": routes, "unread": unread }),
+    }
+}
+
+fn passthrough_routes(
+    displays: &[ConnectedDisplay],
+    asound: &Path,
+    unread: &mut Vec<String>,
+) -> Vec<Value> {
+    use crate::audio_passthrough::{
+        hdmi_route, platform_route, spdif_devices, spdif_route, DescriptorDetail, Eld,
+    };
+    let mut routes = Vec::new();
+    for d in displays {
+        match &d.audio {
+            Some(eld) => routes.push(hdmi_route(
+                &d.connector,
+                "the connector EDID",
+                eld,
+                DescriptorDetail::Read,
+            )),
+            None => unread.push(format!(
+                "passthrough: {} has no audio block in its EDID",
+                d.connector
+            )),
+        }
+    }
+    if routes.is_empty() {
+        for path in eld_files(asound) {
+            let Some(eld) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| Eld::parse_proc(&t))
+                .filter(|e| e.connected)
+            else {
+                continue;
+            };
+            routes.push(hdmi_route(
+                &path.display().to_string(),
+                "the ALSA ELD text",
+                &eld,
+                DescriptorDetail::Dropped,
+            ));
+        }
+    }
+    let pcm = std::fs::read_to_string(asound.join("pcm")).unwrap_or_default();
+    routes.extend(spdif_devices(&pcm).iter().map(|name| spdif_route(name)));
+    let platform = platform_audio();
+    if !platform.is_empty() {
+        routes.push(platform_route("platform", &platform));
+    }
+    if routes.is_empty() {
+        unread.push(
+            "passthrough: no HDMI sink, S/PDIF output or platform audio pipeline was found".into(),
+        );
+    }
+    routes.iter().map(route_json).collect()
+}
+
+fn eld_files(asound: &Path) -> Vec<std::path::PathBuf> {
     let Ok(cards) = std::fs::read_dir(asound) else {
         return Vec::new();
     };
@@ -190,6 +325,10 @@ fn eld_rows(asound: &Path) -> Vec<Value> {
         .collect();
     files.sort();
     files
+}
+
+fn eld_rows(asound: &Path) -> Vec<Value> {
+    eld_files(asound)
         .into_iter()
         .filter_map(|path| {
             let text = std::fs::read_to_string(&path).ok()?;
@@ -341,10 +480,12 @@ pub fn caps(options: &ProbeOptions) -> Report {
             drm.display()
         ));
     }
-    let elds = eld_rows(Path::new("/proc/asound"));
+    let asound = Path::new("/proc/asound");
+    let elds = eld_rows(asound);
     if elds.is_empty() {
-        unread.push("passthrough: no ELD under /proc/asound".into());
+        unread.push(format!("passthrough: no ELD under {}", asound.display()));
     }
+    let passthrough = passthrough_routes(&displays, asound, &mut unread);
     let sinks = sinks_json(&mut unread);
     Report {
         json: json!({
@@ -354,7 +495,12 @@ pub fn caps(options: &ProbeOptions) -> Report {
                 "software": software_json(),
             },
             "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
-            "audio": { "host": audio_host_name(), "sinks": sinks, "eld": elds },
+            "audio": {
+                "host": audio_host_name(),
+                "sinks": sinks,
+                "eld": elds,
+                "passthrough": passthrough,
+            },
             "unread": unread,
         }),
     }

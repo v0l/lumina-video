@@ -738,16 +738,19 @@ fn the_pcm_channel_limit_caps_the_layout_and_labels_read_like_the_screen() {
                 format: EldFormat::Lpcm,
                 max_channels: 6,
                 rates_hz: vec![48_000],
+                detail: 0,
             },
             EldSad {
                 format: EldFormat::Eac3,
                 max_channels: 8,
                 rates_hz: vec![48_000],
+                detail: 0,
             },
             EldSad {
                 format: EldFormat::TrueHd,
                 max_channels: 8,
                 rates_hz: vec![48_000],
+                detail: 0,
             },
         ],
     );

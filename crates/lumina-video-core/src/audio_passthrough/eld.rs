@@ -106,6 +106,23 @@ pub struct EldSad {
     pub format: EldFormat,
     pub max_channels: u8,
     pub rates_hz: Vec<u32>,
+    pub detail: u8,
+}
+
+const SAD_EAC3_JOINT_OBJECT_CODING: u8 = 0x01;
+const SAD_DTS_HD_DTS_X: u8 = 0x02;
+const SAD_MAT_OBJECT_AUDIO: u8 = 0x01;
+
+impl EldSad {
+    pub fn object_audio(&self) -> bool {
+        let bit = match self.format {
+            EldFormat::Eac3 => SAD_EAC3_JOINT_OBJECT_CODING,
+            EldFormat::DtsHd => SAD_DTS_HD_DTS_X,
+            EldFormat::TrueHd => SAD_MAT_OBJECT_AUDIO,
+            _ => return false,
+        };
+        self.detail & bit != 0
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,8 +183,80 @@ pub struct Eld {
 
 const ELD_HEADER: usize = 4;
 const ELD_BASELINE_FIXED: usize = 16;
+const EDID_BLOCK: usize = 128;
+const CTA_EXTENSION: u8 = 0x02;
+const CTA_BASIC_AUDIO: u8 = 0x40;
+const CTA_FIRST_DATA_BLOCK: usize = 4;
+const CTA_TAG_AUDIO: u8 = 1;
+const CTA_TAG_SPEAKERS: u8 = 4;
+const EDID_DESCRIPTORS: [usize; 4] = [54, 72, 90, 108];
+const EDID_DESCRIPTOR_LEN: usize = 18;
+const EDID_MONITOR_NAME: u8 = 0xfc;
+const BASIC_AUDIO_SAD: [u8; 3] = [(1 << 3) | 1, 0x07, 0x07];
+
+fn edid_monitor_name(edid: &[u8]) -> String {
+    EDID_DESCRIPTORS
+        .iter()
+        .filter_map(|at| edid.get(*at..*at + EDID_DESCRIPTOR_LEN))
+        .find(|d| d.starts_with(&[0, 0, 0, EDID_MONITOR_NAME]))
+        .and_then(|d| d.get(5..))
+        .map(|text| {
+            String::from_utf8_lossy(text)
+                .split('\n')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        })
+        .unwrap_or_default()
+}
 
 impl Eld {
+    pub fn from_edid(edid: &[u8]) -> Option<Self> {
+        let mut sads: Vec<u8> = Vec::new();
+        let mut speakers = 0u8;
+        let mut audio = false;
+        for block in edid.as_chunks::<EDID_BLOCK>().0.iter().skip(1) {
+            if block.first() != Some(&CTA_EXTENSION) {
+                continue;
+            }
+            audio |= block.get(3).is_some_and(|b| b & CTA_BASIC_AUDIO != 0);
+            let end = usize::from(block.get(2).copied().unwrap_or(0)).min(EDID_BLOCK - 1);
+            let mut at = CTA_FIRST_DATA_BLOCK;
+            while at < end {
+                let Some(head) = block.get(at).copied() else {
+                    break;
+                };
+                let len = usize::from(head & 0x1f);
+                let Some(payload) = block.get(at + 1..at + 1 + len) else {
+                    break;
+                };
+                match head >> 5 {
+                    CTA_TAG_AUDIO => {
+                        audio = true;
+                        sads.extend(payload.as_chunks::<3>().0.iter().flatten());
+                    }
+                    CTA_TAG_SPEAKERS => speakers = payload.first().copied().unwrap_or(0) & 0x7f,
+                    _ => {}
+                }
+                at += 1 + len;
+            }
+        }
+        if !audio {
+            return None;
+        }
+        if sads.is_empty() {
+            sads.extend(BASIC_AUDIO_SAD);
+        }
+        Some(Self {
+            monitor_name: edid_monitor_name(edid),
+            connected: true,
+            sads,
+            speakers,
+            audio_sync_delay_ms: 0,
+        })
+    }
+
     pub fn parse_binary(eld: &[u8]) -> Option<Self> {
         let version = eld.first()? >> 3;
         if version != 2 {
@@ -256,7 +345,7 @@ impl Eld {
                 .fold(0u8, |acc, (i, _)| acc | (1 << i));
             sads.push((d.format.code() << 3) | (d.max_channels.saturating_sub(1) & 0x07));
             sads.push(rates);
-            sads.push(0);
+            sads.push(d.detail);
         }
         Self {
             monitor_name: monitor_name.to_string(),
@@ -272,7 +361,8 @@ impl Eld {
             .as_chunks::<3>()
             .0
             .iter()
-            .map(|[head, rates, _]| EldSad {
+            .map(|[head, rates, detail]| EldSad {
+                detail: *detail,
                 format: EldFormat::from_code((head >> 3) & 0x0f),
                 max_channels: (head & 0x07) + 1,
                 rates_hz: SAD_RATES_HZ

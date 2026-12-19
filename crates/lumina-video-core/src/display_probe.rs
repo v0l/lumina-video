@@ -230,6 +230,7 @@ pub struct ConnectedDisplay {
     pub edid_bytes: usize,
     pub hdr: Option<EdidHdr>,
     pub refresh_mhz: Vec<u32>,
+    pub audio: Option<crate::audio_passthrough::Eld>,
 }
 
 pub fn connected_displays(drm_dir: &std::path::Path) -> Vec<ConnectedDisplay> {
@@ -246,6 +247,7 @@ pub fn connected_displays(drm_dir: &std::path::Path) -> Vec<ConnectedDisplay> {
                 edid_bytes: bytes.len(),
                 hdr: parse_edid_hdr(&bytes),
                 refresh_mhz: refresh_mhz_from_edid(&bytes),
+                audio: crate::audio_passthrough::Eld::from_edid(&bytes),
             })
         })
         .collect();

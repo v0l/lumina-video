@@ -3,6 +3,7 @@ mod bitstream;
 mod eld;
 pub mod framing;
 mod iec61937;
+mod sink_report;
 #[cfg(all(
     ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
@@ -23,6 +24,11 @@ pub use bitstream::{
 pub use eld::{Eld, EldFormat, EldLayout, EldSad};
 pub use framing::FramingError;
 pub use iec61937::{Iec61937Packer, PackError};
+pub use sink_report::{
+    hdmi_route, platform_route, spdif_devices, spdif_route, DescriptorDetail, FormatVerdict,
+    PassthroughRoute, PlatformAudio, RouteKind, SinkFormat, Support, SPDIF_CHANNELS,
+    SPDIF_MAX_CARRIER_HZ,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BitstreamCodec {
@@ -149,9 +155,22 @@ impl AudioOutputCaps {
                 }
                 SAD_AC3 => caps.add_passthrough(BitstreamCodec::Ac3),
                 SAD_DTS => caps.add_passthrough(BitstreamCodec::Dts),
-                SAD_EAC3 => caps.add_passthrough(BitstreamCodec::Eac3),
-                SAD_DTS_HD => caps.add_passthrough(BitstreamCodec::DtsHd),
-                SAD_MAT => caps.add_passthrough(BitstreamCodec::TrueHd),
+                SAD_EAC3 => {
+                    caps.add_passthrough(BitstreamCodec::Eac3);
+                    for rate in &rate_list {
+                        if let Some(carrier) = Carrier::for_codec(BitstreamCodec::Eac3, *rate) {
+                            caps.max_carrier_rate = caps.max_carrier_rate.max(carrier.sample_rate);
+                        }
+                    }
+                }
+                SAD_DTS_HD => {
+                    caps.add_passthrough(BitstreamCodec::DtsHd);
+                    caps.hbr = true;
+                }
+                SAD_MAT => {
+                    caps.add_passthrough(BitstreamCodec::TrueHd);
+                    caps.hbr = true;
+                }
                 _ => {}
             }
         }
