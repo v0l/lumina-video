@@ -105,6 +105,18 @@ pub struct ContainerInfo {
 }
 
 impl ContainerInfo {
+    pub fn audio_track_descs(&self) -> Vec<crate::audio_policy::TrackDesc> {
+        self.streams_of(StreamKind::Audio)
+            .map(|s| crate::audio_policy::TrackDesc {
+                index: s.index as u32,
+                codec: crate::audio_policy::AudioCodec::classify(&s.codec),
+                channels: s.channels,
+                language: s.language.clone(),
+                default: s.default,
+            })
+            .collect()
+    }
+
     pub fn origin(&self) -> Duration {
         self.streams
             .iter()

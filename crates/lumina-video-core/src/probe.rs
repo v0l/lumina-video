@@ -613,16 +613,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             notes.push("interlace: the container does not say, planned as progressive".into());
         }
     }
-    let tracks: Vec<TrackDesc> = info
-        .streams_of(StreamKind::Audio)
-        .map(|s| TrackDesc {
-            index: s.index as u32,
-            codec: AudioCodec::classify(&s.codec),
-            channels: s.channels,
-            language: s.language.clone(),
-            default: s.default,
-        })
-        .collect();
+    let tracks: Vec<TrackDesc> = info.audio_track_descs();
     let rate = info
         .best(StreamKind::Audio)
         .map(|s| s.sample_rate)
