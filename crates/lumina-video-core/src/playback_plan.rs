@@ -279,6 +279,123 @@ pub struct PlaybackPlan {
     pub rejected: Vec<Rejected>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionState {
+    Chosen,
+    Alternative,
+    Refused,
+}
+
+impl OptionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            OptionState::Chosen => "Chosen",
+            OptionState::Alternative => "Available",
+            OptionState::Refused => "Not possible",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanOption {
+    pub stage: String,
+    pub name: String,
+    pub state: OptionState,
+    pub reason: String,
+}
+
+pub const RANKED_BELOW: &str = "ranked below the chosen route";
+
+pub fn audio_route_name(c: &Candidate) -> String {
+    format!(
+        "{}, {} channels, {}",
+        c.codec.display(),
+        c.channels,
+        c.route.display()
+    )
+}
+
+fn chosen(stage: &str, name: String, reason: String) -> PlanOption {
+    PlanOption {
+        stage: stage.into(),
+        name,
+        state: OptionState::Chosen,
+        reason,
+    }
+}
+
+pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
+    let mut out = Vec::new();
+    match &plan.video {
+        Some(Ok(v)) => {
+            out.push(chosen(
+                "decoder",
+                v.decoder.name.clone(),
+                if v.decoder.hardware {
+                    "hardware decoder".into()
+                } else {
+                    "software decoder".into()
+                },
+            ));
+            out.push(chosen(
+                "frames",
+                format!("{:?}", v.frames),
+                format!("{} bit planes", v.texture_bit_depth),
+            ));
+            if let Deinterlace::Fields { method, .. } = v.deinterlace {
+                out.push(chosen("deinterlace", format!("{method:?}"), String::new()));
+            }
+            out.push(chosen(
+                "output",
+                format!("{:?}", v.render.output),
+                format!("tone map {:?}", v.render.tone_map),
+            ));
+            if let Some(mhz) = v.refresh_mhz {
+                out.push(chosen(
+                    "refresh",
+                    format!("{:.3} Hz", f64::from(mhz) / 1000.0),
+                    String::new(),
+                ));
+            }
+        }
+        Some(Err(r)) => out.push(PlanOption {
+            stage: r.stage.into(),
+            name: "video".into(),
+            state: OptionState::Refused,
+            reason: r.reason.clone(),
+        }),
+        None => {}
+    }
+    match &plan.audio {
+        Some(Ok(a)) => out.push(chosen(
+            "audio route",
+            audio_route_name(&a.choice),
+            match &a.via {
+                Some(via) => format!("via {via}, {} Hz", a.rate),
+                None => format!("{} channels out at {} Hz", a.channels, a.rate),
+            },
+        )),
+        Some(Err(r)) => out.push(PlanOption {
+            stage: r.stage.into(),
+            name: "audio".into(),
+            state: OptionState::Refused,
+            reason: r.reason.clone(),
+        }),
+        None => {}
+    }
+    out.extend(plan.rejected.iter().map(|r| PlanOption {
+        stage: r.stage.into(),
+        name: r.option.clone(),
+        state: if r.reason == RANKED_BELOW {
+            OptionState::Alternative
+        } else {
+            OptionState::Refused
+        },
+        reason: r.reason.clone(),
+    }));
+    out
+}
+
 pub fn plan(inputs: &PlaybackInputs, removed: &[String]) -> PlaybackPlan {
     let mut rejected = Vec::new();
     let video = inputs
@@ -738,8 +855,8 @@ fn plan_audio_stage(
     for c in candidates.iter().skip(1) {
         rejected.push(Rejected {
             stage: "audio route",
-            option: format!("track {} {:?} {:?}", c.track, c.codec, c.route),
-            reason: "ranked below the chosen route".into(),
+            option: audio_route_name(c),
+            reason: RANKED_BELOW.into(),
         });
     }
     let passes = choice.route == crate::audio_policy::Route::Passthrough;

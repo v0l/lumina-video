@@ -751,7 +751,21 @@ fn plan_json(p: &PlaybackPlan) -> Value {
             "option": r.option,
             "reason": r.reason,
         })).collect::<Vec<_>>(),
+        "options": crate::playback_plan::options(p).iter().map(|o| json!({
+            "stage": o.stage,
+            "option": o.name,
+            "state": o.state.label(),
+            "reason": o.reason,
+        })).collect::<Vec<_>>(),
     })
+}
+
+pub fn plan_options(
+    source: &str,
+    options: &ProbeOptions,
+) -> Result<Vec<crate::playback_plan::PlanOption>, String> {
+    let probed = probe_source(source, options)?;
+    Ok(crate::playback_plan::options(&negotiate(&probed.inputs, &[])))
 }
 
 pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {

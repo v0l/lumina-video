@@ -562,6 +562,53 @@ fn a_track_nothing_can_decode_or_pass_through_is_refused_with_a_reason() {
     assert_eq!(r.stage, "audio route");
 }
 
+#[test]
+fn the_option_list_names_the_chosen_route_its_alternatives_and_every_refusal() {
+    use lumina_video_core::playback_plan::{options, OptionState};
+    let mut inputs = base(None);
+    inputs.sink.caps = SinkCaps::pcm(2);
+    inputs.audio_decoders = MATRIX_DECODERS.to_vec();
+    inputs.passthrough_routes = vec![hdmi("hdmi", &DD_ONLY_SOUNDBAR_SADS, DescriptorDetail::Read)];
+    let mut ddp = track_of(AudioCodec::Eac3, 6);
+    ddp.index = 1;
+    inputs.audio = Some(AudioSource {
+        tracks: vec![track_of(AudioCodec::Ac3, 6), ddp],
+        sample_rate: 48_000,
+    });
+    let list = options(&plan(&inputs, &[]));
+    let of = |state| -> Vec<String> {
+        list.iter()
+            .filter(|o| o.state == state && o.stage.starts_with("audio") && o.stage != "audio buffer")
+            .map(|o| format!("{}: {}", o.name, o.reason))
+            .collect()
+    };
+    assert_eq!(
+        of(OptionState::Chosen),
+        vec!["Dolby Digital, 6 channels, passthrough: via hdmi, 48000 Hz"]
+    );
+    assert_eq!(
+        of(OptionState::Alternative),
+        vec![
+            "Dolby Digital, 6 channels, decode and downmix: ranked below the chosen route",
+            "Dolby Digital Plus, 6 channels, decode and downmix: ranked below the chosen route",
+        ]
+    );
+    assert_eq!(
+        of(OptionState::Refused),
+        vec!["Dolby Digital Plus passthrough via hdmi: the sink does not list Dolby Digital Plus"]
+    );
+    for o in &list {
+        assert!(!o.name.is_empty() && !o.stage.is_empty(), "{o:?}");
+    }
+
+    inputs.audio_decoders = vec![];
+    inputs.passthrough_routes = vec![];
+    let refused = options(&plan(&inputs, &[]));
+    assert!(refused
+        .iter()
+        .any(|o| o.state == OptionState::Refused && o.name == "audio" && !o.reason.is_empty()));
+}
+
 const MARANTZ_AVR_SADS: [u8; 21] = [
     0x0f, 0x7f, 0x07, 0x3d, 0x1e, 0xc0, 0x15, 0x07, 0x50, 0x5f, 0x7e, 0x03, 0x57, 0x06, 0x03, 0x67,
     0x7e, 0x03, 0x5f, 0x7e, 0x01,
