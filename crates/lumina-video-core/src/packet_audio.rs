@@ -222,12 +222,18 @@ impl PacketAudio {
         handle: AudioHandle,
         sink: Box<dyn crate::platform_audio::PlatformPcmSink>,
     ) -> PacketAudio {
-        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(Self::ring_config());
+        let config = Self::ring_config();
+        let lead = Duration::from_micros(
+            config.capacity_samples as u64 * 1_000_000
+                / (u64::from(OUTPUT_RATE) * u64::from(OUTPUT_CHANNELS)),
+        );
+        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(config);
         let output = crate::platform_audio::PlatformOutput::spawn(
             consumer,
             handle.clone(),
             OUTPUT_RATE,
             OUTPUT_CHANNELS,
+            lead,
             sink,
         );
         PacketAudio::new(decoder, producer, handle, Box::new(output))

@@ -19,6 +19,46 @@ pub enum PcmOffer {
 pub trait PlatformPcmSink: Send {
     fn offer(&mut self, pcm_s16le: &[u8], pts: Duration) -> Result<PcmOffer, String>;
     fn restart(&mut self);
+    fn position(&mut self) -> Option<Duration> {
+        None
+    }
+}
+
+pub struct FeedPace {
+    lead: Duration,
+    first_pts: Option<Duration>,
+    played: Duration,
+    last_tick: Option<Duration>,
+}
+
+impl FeedPace {
+    pub fn new(lead: Duration) -> Self {
+        Self {
+            lead,
+            first_pts: None,
+            played: Duration::ZERO,
+            last_tick: None,
+        }
+    }
+
+    pub fn tick(&mut self, now: Duration, playing: bool) {
+        if let (Some(last), true, true) = (self.last_tick, playing, self.first_pts.is_some()) {
+            self.played += now.saturating_sub(last);
+        }
+        self.last_tick = Some(now);
+    }
+
+    pub fn restart(&mut self) {
+        self.first_pts = None;
+        self.played = Duration::ZERO;
+    }
+
+    pub fn allows(&mut self, pts: Duration, platform: Option<Duration>) -> bool {
+        let first = *self.first_pts.get_or_insert(pts);
+        let by_wall = first + self.played;
+        let reference = platform.map_or(by_wall, |p| p.max(by_wall));
+        pts <= reference + self.lead
+    }
 }
 
 pub struct PcmBlocks {
@@ -124,6 +164,7 @@ impl PlatformOutput {
         handle: AudioHandle,
         rate: u32,
         channels: u16,
+        lead: Duration,
         mut sink: Box<dyn PlatformPcmSink>,
     ) -> PlatformOutput {
         let playing = Arc::new(AtomicBool::new(false));
@@ -133,19 +174,33 @@ impl PlatformOutput {
             .name("lumina-platform-audio".into())
             .spawn(move || {
                 let mut blocks = PcmBlocks::new(consumer, handle, rate, channels);
+                let mut pace = FeedPace::new(lead);
+                let began = std::time::Instant::now();
+                tracing::info!(
+                    "platform audio: PCM is fed at real time, at most {} ms ahead",
+                    lead.as_millis()
+                );
                 while !s.load(Ordering::Acquire) {
-                    if !p.load(Ordering::Acquire) {
+                    let playing = p.load(Ordering::Acquire);
+                    pace.tick(began.elapsed(), playing);
+                    if !playing {
                         std::thread::sleep(IDLE_WAIT);
                         continue;
                     }
                     let next = blocks.next();
                     if blocks.take_restart() {
                         sink.restart();
+                        pace.restart();
                     }
                     let Some((bytes, pts)) = next else {
                         std::thread::sleep(IDLE_WAIT);
                         continue;
                     };
+                    if !pace.allows(pts, sink.position()) {
+                        blocks.put_back((bytes, pts));
+                        std::thread::sleep(IDLE_WAIT);
+                        continue;
+                    }
                     match sink.offer(&bytes, pts) {
                         Ok(PcmOffer::Taken) => blocks.taken(bytes.len()),
                         Ok(PcmOffer::Busy) => {
@@ -266,6 +321,55 @@ mod tests {
             blocks.taken(bytes.len());
         }
         assert_eq!(handle.samples_played(), 960 * 2 * 2);
+    }
+
+    #[test]
+    fn a_sink_that_takes_everything_at_once_is_still_fed_at_real_time() {
+        let lead = Duration::from_millis(500);
+        let mut pace = FeedPace::new(lead);
+        let base = Duration::from_secs(4038);
+        let mut sent = 0u32;
+        let mut now = Duration::ZERO;
+        for _ in 0..10_000 {
+            pace.tick(now, true);
+            while pace.allows(base + BLOCK_DURATION * sent, None) {
+                sent += 1;
+            }
+            now += Duration::from_millis(1);
+        }
+        let fed = BLOCK_DURATION * sent;
+        assert!(fed >= Duration::from_secs(10), "{fed:?}");
+        assert!(fed <= Duration::from_secs(10) + lead + BLOCK_DURATION, "{fed:?}");
+    }
+
+    #[test]
+    fn a_pause_does_not_earn_feed_time_and_a_seek_starts_the_count_again() {
+        let mut pace = FeedPace::new(Duration::from_millis(100));
+        let at = |ms| Duration::from_millis(ms);
+        pace.tick(at(0), true);
+        assert!(pace.allows(at(0), None));
+        assert!(!pace.allows(at(200), None));
+        pace.tick(at(1000), false);
+        pace.tick(at(5000), false);
+        assert!(!pace.allows(at(1200), None));
+        pace.tick(at(5100), true);
+        assert!(pace.allows(at(200), None));
+        pace.restart();
+        assert!(pace.allows(Duration::from_secs(90), None));
+        assert!(!pace.allows(Duration::from_secs(91), None));
+    }
+
+    #[test]
+    fn a_platform_clock_ahead_of_the_wall_clock_keeps_the_lead_full() {
+        let mut pace = FeedPace::new(Duration::from_millis(100));
+        pace.tick(Duration::ZERO, true);
+        assert!(pace.allows(Duration::ZERO, None));
+        let platform = Some(Duration::from_secs(3));
+        assert!(pace.allows(Duration::from_millis(3100), platform));
+        assert!(!pace.allows(Duration::from_millis(3200), platform));
+        let behind = Some(Duration::ZERO);
+        pace.tick(Duration::from_secs(2), true);
+        assert!(pace.allows(Duration::from_millis(2100), behind));
     }
 
     #[test]
