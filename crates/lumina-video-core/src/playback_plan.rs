@@ -871,7 +871,7 @@ fn plan_audio_stage(
         a.tracks
             .iter()
             .find(|t| t.index == choice.track)
-            .and_then(|t| sink.caps.maps_bitstream_down(t))
+            .and_then(|t| route_caps.maps_bitstream_down(t))
             .filter(|_| passes)
     });
     if let Some(listed) = mapped_down {

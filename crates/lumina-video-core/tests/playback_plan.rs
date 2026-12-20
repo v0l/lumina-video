@@ -516,7 +516,12 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
                     } else if let Some((lo, hi)) = sink.rates {
                         assert!(a.rate >= lo && a.rate <= hi);
                     }
-                    assert!(a.channels >= 1 && a.channels <= sink.caps.max_channels);
+                    if a.choice.route == Route::Passthrough {
+                        assert_eq!(a.channels, t.channels, "a bitstream keeps its channels");
+                        assert!(a.channels >= 1);
+                    } else {
+                        assert!(a.channels >= 1 && a.channels <= sink.caps.max_channels);
+                    }
                     match (a.buffer, sink.buffer_frames) {
                         (BufferChoice::Fixed(b), Some((lo, hi))) => {
                             assert!(b >= lo && b <= hi);
