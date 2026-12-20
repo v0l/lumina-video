@@ -286,14 +286,19 @@ pub struct PlatformAudio {
 }
 
 impl PlatformAudio {
-    #[cfg(feature = "hwmedia")]
-    pub fn of_entry(e: &hwmedia::CodecCaps) -> PlatformAudio {
+    pub fn new(
+        codec: &str,
+        max_channels: u16,
+        sample_rates: &[u32],
+        unverified: Option<&str>,
+        object_audio: Option<bool>,
+    ) -> PlatformAudio {
         PlatformAudio {
-            codec: e.codec.name().to_string(),
-            max_channels: e.max_channels,
-            sample_rates: e.sample_rates.clone(),
-            unverified: e.unverified.clone(),
-            object_audio: e.object_audio,
+            codec: codec.to_string(),
+            max_channels,
+            sample_rates: sample_rates.to_vec(),
+            unverified: unverified.map(str::to_string),
+            object_audio,
         }
     }
 }
