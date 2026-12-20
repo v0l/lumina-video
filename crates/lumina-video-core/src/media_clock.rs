@@ -139,12 +139,18 @@ pub enum FrameGate {
     Wait,
 }
 
-pub fn frame_gate(pts: Duration, next_pts: Option<Duration>, clock: Duration) -> FrameGate {
+pub fn frame_gate(
+    pts: Duration,
+    next_pts: Option<Duration>,
+    clock: Duration,
+    period: Option<Duration>,
+) -> FrameGate {
     if pts > clock {
         return FrameGate::Wait;
     }
+    let stale = period.is_none_or(|p| pts + p <= clock);
     match next_pts {
-        Some(next) if next <= clock => FrameGate::Skip,
+        Some(next) if next <= clock && stale => FrameGate::Skip,
         _ => FrameGate::Show,
     }
 }
@@ -441,19 +447,51 @@ mod tests {
     }
 
     #[test]
+    fn two_frames_stamped_together_before_a_gap_are_both_shown_one_refresh_apart() {
+        let mut queue: std::collections::VecDeque<Duration> =
+            [1_040u64, 1_040, 1_120, 1_160].iter().map(|p| ms(*p)).collect();
+        queue[0] = Duration::from_micros(1_039_989);
+        let mut shown = Vec::new();
+        for clock in [1_040u64, 1_057, 1_074, 1_120] {
+            let clock = ms(clock);
+            while let Some(&head) = queue.front() {
+                match frame_gate(head, queue.get(1).copied(), clock, Some(ms(40))) {
+                    FrameGate::Wait => break,
+                    FrameGate::Skip => {
+                        queue.pop_front();
+                    }
+                    FrameGate::Show => {
+                        shown.push(head);
+                        queue.pop_front();
+                        break;
+                    }
+                }
+            }
+        }
+        assert_eq!(shown.len(), 3, "{shown:?}");
+        assert_eq!(shown[0], Duration::from_micros(1_039_989));
+    }
+
+    #[test]
     fn the_gate_shows_when_the_clock_reaches_the_pts_skips_a_late_one_and_waits_for_an_early_one() {
         let period = ms(40);
         let clock = ms(1_000);
         assert_eq!(
-            frame_gate(ms(1_000), Some(ms(1_040)), clock),
+            frame_gate(ms(1_000), Some(ms(1_040)), clock, Some(period)),
             FrameGate::Show
         );
-        assert_eq!(frame_gate(ms(960), Some(ms(1_000)), clock), FrameGate::Skip);
         assert_eq!(
-            frame_gate(ms(1_000) + period, Some(ms(1_080)), clock),
+            frame_gate(ms(960), Some(ms(1_000)), clock, Some(period)),
+            FrameGate::Skip
+        );
+        assert_eq!(
+            frame_gate(ms(1_000) + period, Some(ms(1_080)), clock, Some(period)),
             FrameGate::Wait
         );
-        assert_eq!(frame_gate(ms(800), None, clock), FrameGate::Show);
+        assert_eq!(
+            frame_gate(ms(800), None, clock, Some(period)),
+            FrameGate::Show
+        );
     }
 
     #[test]
@@ -467,7 +505,7 @@ mod tests {
         for step in 0..=6u64 {
             let clock = ms(step * 40);
             while let Some(&head) = queue.front() {
-                match frame_gate(head, queue.get(1).copied(), clock) {
+                match frame_gate(head, queue.get(1).copied(), clock, Some(ms(40))) {
                     FrameGate::Wait => break,
                     FrameGate::Skip => {
                         queue.pop_front();
@@ -488,7 +526,7 @@ mod tests {
         let clock = ms(1_000);
         let mut shown = 0;
         while let Some(&head) = queue.front() {
-            match frame_gate(head, queue.get(1).copied(), clock) {
+            match frame_gate(head, queue.get(1).copied(), clock, Some(ms(40))) {
                 FrameGate::Wait => break,
                 FrameGate::Skip => {
                     queue.pop_front();

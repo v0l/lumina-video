@@ -23,6 +23,7 @@ pub struct FrameScheduler {
     audio_handle: Option<AudioHandle>,
     frames_since_recovery: u32,
     rate: f32,
+    period: Option<Duration>,
 }
 
 impl FrameScheduler {
@@ -40,7 +41,14 @@ impl FrameScheduler {
             audio_handle: None,
             frames_since_recovery: 0,
             rate: 1.0,
+            period: None,
         }
+    }
+
+    pub fn set_frame_period(&mut self, fps: Option<f32>) {
+        self.period = fps
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| Duration::from_secs_f64(1.0 / f64::from(f)));
     }
 
     pub fn with_audio_handle(audio_handle: AudioHandle) -> Self {
@@ -213,7 +221,7 @@ impl FrameScheduler {
         self.stalled = false;
         let mut shown = None;
         while let Some(head) = queue.peek_pts() {
-            match frame_gate(head, queue.peek_pts_at(1), now) {
+            match frame_gate(head, queue.peek_pts_at(1), now, self.period) {
                 FrameGate::Wait => break,
                 FrameGate::Skip => {
                     queue.pop();
