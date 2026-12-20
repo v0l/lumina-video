@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -293,6 +293,34 @@ impl crate::media_backend::AudioDecode for BitstreamShadow {
 pub struct PlatformOutput {
     playing: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    origin_us: Arc<AtomicU64>,
+}
+
+struct FromOrigin {
+    sink: Box<dyn PlatformPcmSink>,
+    origin_us: Arc<AtomicU64>,
+}
+
+impl FromOrigin {
+    fn origin(&self) -> Duration {
+        Duration::from_micros(self.origin_us.load(Ordering::Acquire))
+    }
+}
+
+impl PlatformPcmSink for FromOrigin {
+    fn offer(&mut self, pcm_s16le: &[u8], pts: Duration) -> Result<PcmOffer, String> {
+        let origin = self.origin();
+        self.sink.offer(pcm_s16le, pts.saturating_sub(origin))
+    }
+
+    fn restart(&mut self) {
+        self.sink.restart();
+    }
+
+    fn position(&mut self) -> Option<Duration> {
+        let origin = self.origin();
+        self.sink.position().map(|p| p + origin)
+    }
 }
 
 impl PlatformOutput {
@@ -303,10 +331,15 @@ impl PlatformOutput {
         channels: u16,
         lead: Duration,
         frames: Option<FrameQueue>,
-        mut sink: Box<dyn PlatformPcmSink>,
+        sink: Box<dyn PlatformPcmSink>,
     ) -> PlatformOutput {
         let playing = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let origin_us = Arc::new(AtomicU64::new(0));
+        let mut sink: Box<dyn PlatformPcmSink> = Box::new(FromOrigin {
+            sink,
+            origin_us: origin_us.clone(),
+        });
         let (p, s) = (playing.clone(), stop.clone());
         let _ = std::thread::Builder::new()
             .name("lumina-platform-audio".into())
@@ -366,7 +399,11 @@ impl PlatformOutput {
                     }
                 }
             });
-        PlatformOutput { playing, stop }
+        PlatformOutput {
+            playing,
+            stop,
+            origin_us,
+        }
     }
 }
 
@@ -377,6 +414,11 @@ impl Transport for PlatformOutput {
 
     fn pause(&mut self) {
         self.playing.store(false, Ordering::Release);
+    }
+
+    fn set_origin(&mut self, origin: Duration) {
+        self.origin_us
+            .store(origin.as_micros() as u64, Ordering::Release);
     }
 }
 
@@ -652,6 +694,50 @@ mod tests {
         let behind = Some(Duration::ZERO);
         pace.tick(Duration::from_secs(2), true);
         assert!(pace.allows(Duration::from_millis(2100), behind));
+    }
+
+    #[test]
+    fn the_platform_gets_audio_timed_from_the_stream_origin_like_the_video() {
+        let origin = Duration::from_micros(168_066_015);
+        for bitstream in [false, true] {
+            let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let sink = Box::new(Taking {
+                got: got.clone(),
+                busy_after: usize::MAX,
+            });
+            let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+                capacity_samples: RATE as usize * 2,
+                prefill_samples: 0,
+            });
+            let handle = AudioHandle::new();
+            handle.set_audio_format(RATE, 2);
+            let frames = bitstream.then(FrameQueue::default);
+            if let Some(f) = &frames {
+                f.push(vec![1, 2, 3], origin, BLOCK_DURATION);
+            }
+            let mut out = PlatformOutput::spawn(
+                consumer,
+                handle.clone(),
+                RATE,
+                2,
+                Duration::from_secs(1),
+                frames,
+                sink,
+            );
+            out.set_origin(origin);
+            handle.set_audio_base_pts(origin);
+            producer.write(&vec![0.5f32; 960 * 2]);
+            out.play();
+            let until = std::time::Instant::now() + Duration::from_secs(5);
+            while got.lock().unwrap().is_empty() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(
+                got.lock().unwrap().first().map(|g| g.1),
+                Some(Duration::ZERO),
+                "bitstream {bitstream}"
+            );
+        }
     }
 
     #[test]

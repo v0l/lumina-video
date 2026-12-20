@@ -712,9 +712,7 @@ fn route_takes(route: &PassthroughRoute, t: &TrackDesc, rate: u32, preference: O
         Support::Unknown(_) => preference == OutputPreference::PreferPassthrough,
         Support::No(_) => false,
     };
-    allowed
-        && (v.rates_hz.is_empty() || v.rates_hz.contains(&rate))
-        && v.max_channels.is_none_or(|max| t.channels <= u32::from(max))
+    allowed && (v.rates_hz.is_empty() || v.rates_hz.contains(&rate))
 }
 
 #[test]
@@ -817,7 +815,7 @@ fn a_passthrough_route_that_failed_at_open_is_removed_and_the_next_route_or_the_
 }
 
 #[test]
-fn the_lg_tv_takes_eight_channel_dd_plus_as_a_bitstream_though_its_pcm_stops_at_six() {
+fn a_sink_takes_a_bitstream_wider_than_it_lists_and_the_plan_says_it_maps_it_down() {
     let mut inputs = base(None);
     inputs.sink.caps = SinkCaps::pcm(6);
     inputs.audio_decoders = MATRIX_DECODERS.to_vec();
@@ -832,8 +830,15 @@ fn the_lg_tv_takes_eight_channel_dd_plus_as_a_bitstream_though_its_pcm_stops_at_
         tracks: vec![track_of(AudioCodec::Ac3, 8)],
         sample_rate: 48_000,
     });
-    let a = plan(&inputs, &[]).audio.unwrap().unwrap();
-    assert_eq!((a.choice.route, a.channels), (Route::DecodeDownmix, 6));
+    let full = plan(&inputs, &[]);
+    let a = full.audio.clone().unwrap().unwrap();
+    assert_eq!((a.choice.route, a.channels, a.via.as_deref()), (Route::Passthrough, 8, Some("hdmi")));
+    assert!(
+        full.rejected.iter().any(|r| r.stage == "audio channels"
+            && r.reason == "the sink lists 6 channels for Dolby Digital, it maps the rest down itself"),
+        "{:?}",
+        full.rejected
+    );
 }
 
 #[test]

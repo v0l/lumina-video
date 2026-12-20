@@ -782,23 +782,6 @@ fn passthrough_caps(
                 ));
                 continue;
             }
-            let narrowest = a
-                .tracks
-                .iter()
-                .filter(|t| t.codec == codec)
-                .map(|t| t.channels)
-                .min()
-                .unwrap_or_default();
-            if let Some(max) = verdict
-                .max_channels
-                .map(u32::from)
-                .filter(|max| narrowest > *max)
-            {
-                refuse(format!(
-                    "the sink takes up to {max} channels of it and the track has {narrowest}"
-                ));
-                continue;
-            }
             if via.iter().any(|(c, _)| *c == codec) {
                 refuse("an earlier route already carries it".into());
                 continue;
@@ -884,6 +867,23 @@ fn plan_audio_stage(
         .into_iter()
         .find(|(codec, _)| passes && *codec == choice.codec)
         .map(|(_, name)| name);
+    let mapped_down = inputs.audio.as_ref().and_then(|a| {
+        a.tracks
+            .iter()
+            .find(|t| t.index == choice.track)
+            .and_then(|t| sink.caps.maps_bitstream_down(t))
+            .filter(|_| passes)
+    });
+    if let Some(listed) = mapped_down {
+        rejected.push(Rejected {
+            stage: "audio channels",
+            option: format!("{} channels", choice.channels),
+            reason: format!(
+                "the sink lists {listed} channels for {}, it maps the rest down itself",
+                choice.codec.display()
+            ),
+        });
+    }
     if channels != choice.channels {
         rejected.push(Rejected {
             stage: "audio channels",

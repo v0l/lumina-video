@@ -130,7 +130,12 @@ impl SinkCaps {
     }
 
     pub fn takes_bitstream(&self, track: &TrackDesc) -> bool {
-        self.accepts_bitstream(track.codec) && track.channels <= self.bitstream_limit(track.codec)
+        self.accepts_bitstream(track.codec)
+    }
+
+    pub fn maps_bitstream_down(&self, track: &TrackDesc) -> Option<u32> {
+        let listed = self.bitstream_limit(track.codec);
+        (self.accepts_bitstream(track.codec) && track.channels > listed).then_some(listed)
     }
 
     pub fn accept_bitstream(&mut self, codec: AudioCodec, max_channels: Option<u32>) {
@@ -460,8 +465,6 @@ pub fn route_refusals(
     if !have.contains(&Route::Passthrough) {
         let reason = if !track.codec.is_bitstream() {
             format!("{name} is not a bitstream format")
-        } else if track.channels > sink.bitstream_limit(track.codec) {
-            format!("the output has fewer channels than this {name} track")
         } else {
             format!("the output does not accept {name} as a bitstream")
         };
@@ -652,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn a_downmixed_track_that_the_sink_takes_as_a_bitstream_still_needs_a_decoder() {
+    fn a_track_wider_than_the_sink_that_takes_its_format_plays_as_is_without_a_decoder() {
         let sink = SinkCaps {
             max_channels: 2,
             passthrough: vec![AudioCodec::TrueHd],
@@ -660,8 +663,11 @@ mod tests {
         };
         let track = t(0, AudioCodec::TrueHd, 8, "eng", true);
         let none = |_: &TrackDesc| false;
+        assert!(playability(&track, &sink, &none).is_playable());
+        assert_eq!(sink.maps_bitstream_down(&track), Some(2));
+        let dts = t(2, AudioCodec::Dts, 6, "eng", true);
         assert!(matches!(
-            playability(&track, &sink, &none),
+            playability(&dts, &sink, &none),
             Playability::Unavailable(_)
         ));
         let stereo = t(1, AudioCodec::TrueHd, 2, "eng", true);
@@ -724,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bitstream_wider_than_the_pcm_limit_passes_when_the_sink_lists_that_width_for_it() {
+    fn a_bitstream_wider_than_the_sink_lists_still_passes_and_the_sink_maps_it_down() {
         let mut tv = SinkCaps::pcm(6);
         tv.accept_bitstream(AudioCodec::Eac3, Some(8));
         tv.accept_bitstream(AudioCodec::Ac3, Some(6));
@@ -736,17 +742,31 @@ mod tests {
             OutputPreference::Auto,
         );
         assert_eq!(got[0], (0, Route::Passthrough, Tier::LossyBitstream));
-        assert!(!got.contains(&(1, Route::Passthrough, Tier::LossyBitstream)));
+        assert!(got.contains(&(1, Route::Passthrough, Tier::LossyBitstream)));
         let none = |_: &TrackDesc| false;
         assert!(playability(&atmos, &tv, &none).is_playable());
-        assert!(!playability(&wide_ac3, &tv, &none).is_playable());
+        assert!(playability(&wide_ac3, &tv, &none).is_playable());
+        assert_eq!(tv.maps_bitstream_down(&atmos), None);
+        assert_eq!(tv.maps_bitstream_down(&wide_ac3), Some(6));
+        let stereo_bar = {
+            let mut s = SinkCaps::pcm(2);
+            s.accept_bitstream(AudioCodec::Ac3, Some(2));
+            s
+        };
+        let film = t(0, AudioCodec::Ac3, 6, "eng", true);
+        assert_eq!(
+            plan(std::slice::from_ref(&film), &stereo_bar, OutputPreference::Auto)[0],
+            (0, Route::Passthrough, Tier::LossyBitstream)
+        );
+        assert_eq!(stereo_bar.maps_bitstream_down(&film), Some(2));
+        let dts = t(0, AudioCodec::Dts, 6, "eng", true);
         let d = Decoders {
             native: &none,
             other: &none,
         };
         assert_eq!(
-            route_refusals(&wide_ac3, &tv, &d)[0].1,
-            "the output has fewer channels than this Dolby Digital track"
+            route_refusals(&dts, &stereo_bar, &d)[0].1,
+            "the output does not accept DTS as a bitstream"
         );
     }
 
@@ -902,7 +922,7 @@ mod tests {
             vec![
                 (
                     Route::Passthrough,
-                    "the output has fewer channels than this TrueHD track".to_string()
+                    "the output does not accept TrueHD as a bitstream".to_string()
                 ),
                 (
                     Route::DecodeNative,

@@ -170,6 +170,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             }
         }
         if let Some((_, a)) = audio.as_mut() {
+            a.set_origin(origin);
             a.expect_start(Some(origin + Duration::from_micros(start_us as u64)));
         }
         let audio_time_base = audio_stream

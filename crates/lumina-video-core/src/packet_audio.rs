@@ -12,6 +12,7 @@ pub trait Transport: Send {
     fn play(&mut self);
     fn pause(&mut self);
     fn flush(&mut self) {}
+    fn set_origin(&mut self, _origin: Duration) {}
     fn tune(&mut self, _refill_gap: Option<crate::audio_buffer::RefillGap>) {}
 }
 
@@ -278,6 +279,10 @@ impl PacketAudio {
 
     pub fn expect_start(&mut self, start: Option<Duration>) {
         self.shared.decoded().feed.expect_start(start);
+    }
+
+    pub fn set_origin(&mut self, origin: Duration) {
+        self.transport.set_origin(origin);
     }
 
     pub fn service(&mut self) {
