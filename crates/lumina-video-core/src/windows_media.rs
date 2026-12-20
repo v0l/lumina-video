@@ -153,6 +153,7 @@ pub fn audio_tracks(streams: &[StreamInfo]) -> Vec<AudioTrack> {
             bitrate: s.bitrate,
             default: i == 0,
             unavailable: None,
+            object_audio: false,
         })
         .collect()
 }

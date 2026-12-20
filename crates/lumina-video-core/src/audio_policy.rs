@@ -148,10 +148,23 @@ impl SinkCaps {
     }
 
     pub fn accept_route(&mut self, route: &crate::audio_passthrough::PassthroughRoute) {
+        self.accept_route_with(route, OutputPreference::Auto);
+    }
+
+    pub fn accept_route_with(
+        &mut self,
+        route: &crate::audio_passthrough::PassthroughRoute,
+        preference: OutputPreference,
+    ) {
+        use crate::audio_passthrough::Support;
         for codec in AudioCodec::BITSTREAMS {
             let verdict = codec.bitstream().and_then(|b| route.core_verdict(b));
-            if let Some(v) = verdict.filter(|v| v.support == crate::audio_passthrough::Support::Yes)
-            {
+            let taken = |v: &&crate::audio_passthrough::FormatVerdict| match v.support {
+                Support::Yes => true,
+                Support::Unknown(_) => preference == OutputPreference::PreferPassthrough,
+                Support::No(_) => false,
+            };
+            if let Some(v) = verdict.filter(taken) {
                 self.accept_bitstream(codec, v.max_channels.map(u32::from));
             }
         }

@@ -82,6 +82,7 @@ pub fn apply_media_payload(media: &MediaInfoHandle, payload: &str) -> Option<i64
                     bitrate: fields.num(8),
                     default: fields.flag(9),
                     unavailable: None,
+                    object_audio: false,
                 });
             }
             Some("S") => {

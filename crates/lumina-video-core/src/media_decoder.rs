@@ -185,6 +185,7 @@ pub fn tracks_from_info(
             sample_rate: (s.sample_rate > 0).then_some(s.sample_rate),
             bitrate: (s.bit_rate > 0).then_some(s.bit_rate as u32),
             default: s.default,
+            object_audio: s.object_audio(),
             unavailable: match audio_policy::playability(d, &sink, &has_decoder) {
                 Playability::Unavailable(why) => Some(why),
                 Playability::Playable { .. } => None,

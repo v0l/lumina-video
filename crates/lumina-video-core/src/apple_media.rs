@@ -382,6 +382,7 @@ impl AppleMediaTracker {
                         .map(|o| o.isEqual(Some(option)))
                         .unwrap_or(i == 0),
                     unavailable: None,
+                    object_audio: false,
                 }
             })
             .collect()
