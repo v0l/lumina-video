@@ -2183,6 +2183,79 @@ mod tests {
         assert!(decoder.demuxer.bytes_read().unwrap_or(0) >= 64 * 10);
     }
 
+    struct SlowDecoder(FakeDecoder);
+
+    impl VideoDecode for SlowDecoder {
+        fn send(&mut self, packet: &Packet) -> Result<(), crate::media_backend::MediaError> {
+            self.0.send(packet)
+        }
+        fn drain(&mut self) {}
+        fn receive(
+            &mut self,
+        ) -> Result<Receive<crate::media_backend::DecodedVideo>, crate::media_backend::MediaError>
+        {
+            let got = self.0.receive()?;
+            if matches!(got, Receive::Item(_)) {
+                std::thread::sleep(Duration::from_micros(u64::from(self.0.height) * 20));
+            }
+            Ok(got)
+        }
+        fn flush(&mut self) {
+            self.0.flush();
+        }
+    }
+
+    struct SlowProvider;
+
+    impl crate::media_backend::VideoDecoderProvider for SlowProvider {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn supports(&self, _: &StreamInfo) -> Result<(), String> {
+            Ok(())
+        }
+        fn supports_raw(&self, _: crate::media_backend::RawCodec) -> Result<(), String> {
+            Err("raw not supported".into())
+        }
+        fn open_raw(
+            &self,
+            _: &crate::media_backend::RawVideoSpec,
+        ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
+        {
+            Err(crate::media_backend::MediaError::Unsupported("raw".into()))
+        }
+        fn open(
+            &self,
+            stream: &StreamInfo,
+            _: crate::media_backend::DecoderOptions,
+        ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
+            Ok(Box::new(SlowDecoder(FakeDecoder {
+                queued: None,
+                height: stream.height,
+            })))
+        }
+    }
+
+    #[test]
+    fn a_software_decoder_slower_than_the_frame_interval_moves_playback_to_a_smaller_variant() {
+        let mut info = two_variant_info();
+        info.streams.iter_mut().for_each(|s| s.frame_rate = Some(200.0));
+        let mut providers = fake_providers(info, true);
+        if let Some(p) = Arc::get_mut(&mut providers) {
+            p.software_video = Arc::new(SlowProvider);
+        }
+        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
+        pull_frames(&mut decoder, 2);
+        assert_eq!(decoder.active_variant(), Some(1));
+        if let Some(a) = decoder.adaptive.as_mut() {
+            a.abr.pin(0);
+        }
+        decoder.switch_variant(0).expect("to the larger variant");
+        assert_eq!(decoder.active_variant(), Some(0));
+        pull_frames(&mut decoder, 6);
+        assert_eq!(decoder.active_variant(), Some(1));
+    }
+
     #[test]
     fn a_refused_manual_switch_does_not_leave_the_stream_pinned() {
         let providers = fake_providers(two_variant_info(), false);
