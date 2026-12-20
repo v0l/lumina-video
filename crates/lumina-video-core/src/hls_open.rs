@@ -140,6 +140,37 @@ pub fn rewrite_master(
     Some((out.join("\n") + "\n", streams.len(), kept))
 }
 
+pub fn target_duration_secs(body: &str) -> Option<f64> {
+    body.lines()
+        .find_map(|l| l.trim().strip_prefix("#EXT-X-TARGETDURATION:"))
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|t| *t > 0.0)
+}
+
+pub fn live_target_duration_secs(url: &str) -> Option<f64> {
+    if !url.starts_with("http") || !crate::media_info::is_adaptive_url(url) {
+        return None;
+    }
+    let mut body = crate::network::fetch_text(url).ok()?;
+    let mut base = url::Url::parse(url).ok()?;
+    for _ in 0..2 {
+        if let Some(t) = target_duration_secs(&body) {
+            return Some(t);
+        }
+        let variant = body
+            .lines()
+            .skip_while(|l| !l.starts_with("#EXT-X-STREAM-INF"))
+            .skip(1)
+            .find(|l| !l.trim().is_empty() && !l.starts_with('#'))?
+            .trim()
+            .to_string();
+        let next = base.join(&variant).ok()?;
+        body = crate::network::fetch_text(next.as_str()).ok()?;
+        base = next;
+    }
+    target_duration_secs(&body)
+}
+
 pub fn resolve(url: &str, wanted_height: Option<u32>) -> Option<ResolvedHls> {
     if !crate::media_info::is_adaptive_url(url) || !url.starts_with("http") {
         return None;
@@ -200,6 +231,13 @@ mod tests {
         let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nb.m3u8\n";
         let (_, total, kept) = rewrite_master("http://h/m.m3u8", body, Some(480)).unwrap();
         assert_eq!((total, kept), (2, 2));
+    }
+
+    #[test]
+    fn the_target_duration_is_read_from_a_media_playlist() {
+        let body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\na.ts\n";
+        assert_eq!(target_duration_secs(body), Some(6.0));
+        assert_eq!(target_duration_secs("#EXTM3U\n"), None);
     }
 
     #[test]

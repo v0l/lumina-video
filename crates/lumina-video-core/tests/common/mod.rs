@@ -4,8 +4,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub fn build_hls(dir: &Path) -> bool {
@@ -293,7 +293,9 @@ pub fn serve_idle_dropping(
 ) -> (IdleServer, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind idle server");
     let port = listener.local_addr().expect("idle server port").port();
-    listener.set_nonblocking(true).expect("idle server nonblocking");
+    listener
+        .set_nonblocking(true)
+        .expect("idle server nonblocking");
     let stats = Arc::new(IdleServerStats {
         connections: std::sync::atomic::AtomicUsize::new(0),
         bytes_sent: std::sync::atomic::AtomicUsize::new(0),
@@ -328,7 +330,8 @@ pub fn serve_idle_dropping(
                     .unwrap_or("")
                     .to_string();
                 s.connections.fetch_add(1, Ordering::Relaxed);
-                let drop_limit = drop_after_bytes.filter(|_| s.connections.load(Ordering::Relaxed) == 1);
+                let drop_limit =
+                    drop_after_bytes.filter(|_| s.connections.load(Ordering::Relaxed) == 1);
                 if let Some(at) = expire_after {
                     if started.elapsed() >= at {
                         let _ = stream.write_all(
@@ -380,7 +383,9 @@ pub fn serve_idle_dropping(
                 }
                 stream.set_nonblocking(false).ok();
                 let mut last = std::time::Instant::now();
-                stream.set_read_timeout(Some(Duration::from_millis(10))).ok();
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .ok();
                 loop {
                     match stream.read(&mut buf) {
                         Ok(0) => {
