@@ -816,11 +816,35 @@ impl MediaVideoDecoder {
         }
     }
 
+    fn note_decode_time(&mut self, per_frame: Duration) {
+        let Some(interval) = self
+            .video
+            .frame_rate
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| Duration::from_secs_f64(1.0 / f64::from(f)))
+        else {
+            return;
+        };
+        let Some(a) = self.adaptive.as_mut() else {
+            return;
+        };
+        if a.pinned.is_some() || !self.path.is_software() {
+            return;
+        }
+        if let AbrDecision::Switch(target) = a.abr.record_decode(per_frame, interval) {
+            if let Err(e) = self.switch_variant(target) {
+                tracing::debug!("decode load variant switch skipped: {e}");
+            }
+        }
+    }
+
     fn decode_raw(&mut self) -> Result<Option<VideoFrame>, VideoError> {
         if self.eof {
             return Ok(None);
         }
+        let mut decode_time = Duration::ZERO;
         loop {
+            let received_at = Instant::now();
             let received = match self.decoder.receive() {
                 Ok(received) => received,
                 Err(e) => {
@@ -828,8 +852,10 @@ impl MediaVideoDecoder {
                     continue;
                 }
             };
+            decode_time += received_at.elapsed();
             match received {
                 Receive::Item(mut frame) => {
+                    self.note_decode_time(decode_time);
                     self.hardware_errors = 0;
                     self.hardware_silent_packets = 0;
                     frame.side.hdr10_plus = self.hdr10_plus_by_pts.remove(&frame.pts);
@@ -862,9 +888,11 @@ impl MediaVideoDecoder {
                     match self.read_packet()? {
                         Some(p) if p.stream == self.video.index => {
                             self.note_hdr10_plus(&p);
+                            let sent_at = Instant::now();
                             if let Err(e) = self.decoder.send(&p) {
                                 tracing::debug!("video packet rejected: {e}");
                             }
+                            decode_time += sent_at.elapsed();
                             self.note_packet_sent(&p)?;
                         }
                         Some(p) => self.subtitle_packet(&p),

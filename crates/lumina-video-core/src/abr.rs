@@ -21,6 +21,9 @@ pub enum AbrDecision {
 #[derive(Debug, Clone)]
 pub struct AbrController {
     bitrates: Vec<u64>,
+    pixels: Vec<u64>,
+    decode_ns_per_pixel: Option<f64>,
+    decode_interval: Option<Duration>,
     current: usize,
     estimate_bps: Option<f64>,
     window_bytes: usize,
@@ -36,6 +39,10 @@ impl AbrController {
             return None;
         }
         let bitrates: Vec<u64> = variants.iter().map(|v| v.bitrate).collect();
+        let pixels: Vec<u64> = variants
+            .iter()
+            .map(|v| u64::from(v.width.unwrap_or(0)) * u64::from(v.height.unwrap_or(0)))
+            .collect();
         let lowest = bitrates
             .iter()
             .enumerate()
@@ -44,6 +51,9 @@ impl AbrController {
             .unwrap_or(0);
         Some(Self {
             bitrates,
+            pixels,
+            decode_ns_per_pixel: None,
+            decode_interval: None,
             current: lowest,
             estimate_bps: None,
             window_bytes: 0,
@@ -82,6 +92,54 @@ impl AbrController {
 
     fn rate_of(&self, index: usize) -> u64 {
         self.bitrates.get(index).copied().unwrap_or(0)
+    }
+
+    fn sustainable(&self, index: usize, interval: Duration) -> bool {
+        let pixels = self.pixels.get(index).copied().unwrap_or(0);
+        match self.decode_ns_per_pixel {
+            Some(per_pixel) if pixels > 0 => per_pixel * pixels as f64 <= interval.as_nanos() as f64,
+            _ => true,
+        }
+    }
+
+    pub fn record_decode(&mut self, per_frame: Duration, interval: Duration) -> AbrDecision {
+        let pixels = self.pixels.get(self.current).copied().unwrap_or(0);
+        if pixels == 0 || interval.is_zero() {
+            return AbrDecision::Stay;
+        }
+        let sample = per_frame.as_nanos() as f64 / pixels as f64;
+        self.decode_ns_per_pixel = Some(match self.decode_ns_per_pixel {
+            Some(prev) => prev * (1.0 - EWMA_WEIGHT) + sample * EWMA_WEIGHT,
+            None => sample,
+        });
+        self.decode_interval = Some(interval);
+        if self.sustainable(self.current, interval) {
+            return AbrDecision::Stay;
+        }
+        let target = self
+            .bitrates
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| **b < self.rate_of(self.current) && self.sustainable(*i, interval))
+            .max_by_key(|(_, b)| **b)
+            .map(|(i, _)| i)
+            .or_else(|| {
+                self.bitrates
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, b)| **b)
+                    .map(|(i, _)| i)
+                    .filter(|i| *i != self.current)
+            });
+        match target {
+            Some(target) => {
+                self.current = target;
+                self.reset_window();
+                self.probing = false;
+                AbrDecision::Switch(target)
+            }
+            None => AbrDecision::Stay,
+        }
     }
 
     pub fn record_read(&mut self, bytes: usize, elapsed: Duration) -> AbrDecision {
@@ -156,7 +214,12 @@ impl AbrController {
         self.bitrates
             .iter()
             .enumerate()
-            .filter(|(_, b)| **b > current)
+            .filter(|(i, b)| {
+                **b > current
+                    && self
+                        .decode_interval
+                        .is_none_or(|interval| self.sustainable(*i, interval))
+            })
             .min_by_key(|(_, b)| **b)
             .map(|(i, _)| i)
     }
@@ -214,6 +277,90 @@ mod tests {
         (0..seconds * 5)
             .map(|_| c.record_read(bytes_per_sec / 5, Duration::from_millis(200)))
             .collect()
+    }
+
+    fn decode_variants() -> Vec<Variant> {
+        [(8_000_000u64, 1080u32), (4_000_000, 720), (1_500_000, 480)]
+            .iter()
+            .enumerate()
+            .map(|(i, (bitrate, h))| Variant {
+                index: i as u32,
+                bitrate: *bitrate,
+                width: Some(h * 16 / 9),
+                height: Some(*h),
+                codecs: None,
+                uri: None,
+            })
+            .collect()
+    }
+
+    const FRAME: Duration = Duration::from_millis(40);
+
+    #[test]
+    fn a_variant_that_decodes_slower_than_the_frame_interval_is_left_for_the_largest_that_fits() {
+        let mut c = AbrController::new(&decode_variants()).expect("controller");
+        c.pin(0);
+        let decision = c.record_decode(Duration::from_millis(60), FRAME);
+        assert_eq!(decision, AbrDecision::Switch(1));
+        assert_eq!(c.current(), 1);
+    }
+
+    #[test]
+    fn a_variant_that_decodes_inside_the_frame_interval_stays() {
+        let mut c = AbrController::new(&decode_variants()).expect("controller");
+        c.pin(0);
+        assert_eq!(
+            c.record_decode(Duration::from_millis(30), FRAME),
+            AbrDecision::Stay
+        );
+    }
+
+    #[test]
+    fn a_decode_cost_too_high_for_every_variant_falls_to_the_cheapest() {
+        let mut c = AbrController::new(&decode_variants()).expect("controller");
+        c.pin(0);
+        assert_eq!(
+            c.record_decode(Duration::from_millis(400), FRAME),
+            AbrDecision::Switch(2)
+        );
+    }
+
+    #[test]
+    fn a_variant_the_decoder_cannot_sustain_is_not_probed_again_while_the_network_is_fast() {
+        let mut c = AbrController::new(&decode_variants()).expect("controller");
+        c.pin(0);
+        assert_eq!(
+            c.record_decode(Duration::from_millis(60), FRAME),
+            AbrDecision::Switch(1)
+        );
+        assert_eq!(
+            c.record_decode(Duration::from_millis(30), FRAME),
+            AbrDecision::Stay
+        );
+        for _ in 0..200 {
+            let bytes = (c.bitrates[c.current] as f64 / 8.0) as usize / 4;
+            assert!(!matches!(
+                c.record_read(bytes, Duration::ZERO),
+                AbrDecision::Switch(0)
+            ));
+        }
+        assert_eq!(c.current(), 1);
+    }
+
+    #[test]
+    fn an_unknown_picture_size_or_frame_interval_never_changes_the_variant() {
+        let mut c = AbrController::new(&variants()).expect("controller");
+        let mut no_size = decode_variants();
+        no_size.iter_mut().for_each(|v| v.height = None);
+        let mut d = AbrController::new(&no_size).expect("controller");
+        assert_eq!(
+            d.record_decode(Duration::from_secs(1), FRAME),
+            AbrDecision::Stay
+        );
+        assert_eq!(
+            c.record_decode(Duration::from_secs(1), Duration::ZERO),
+            AbrDecision::Stay
+        );
     }
 
     #[test]
