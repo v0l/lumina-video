@@ -59,7 +59,89 @@ pub trait PacketSink {
 pub enum PacketEvent {
     Position(f64),
     Note(String),
+    Buffering(bool),
     Ended,
+}
+
+pub const STALL_AFTER: Duration = Duration::from_secs(1);
+pub const STALL_TARGET_DURATIONS: u32 = 3;
+pub const STALL_UNKNOWN_BOUND: Duration = Duration::from_secs(45);
+
+pub fn stall_bound(target_duration_secs: Option<f64>) -> Duration {
+    match target_duration_secs.filter(|t| t.is_finite() && *t > 0.0) {
+        Some(t) => Duration::from_secs_f64(t * f64::from(STALL_TARGET_DURATIONS)),
+        None => STALL_UNKNOWN_BOUND,
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StallVerdict {
+    Flowing,
+    Waiting,
+    Buffering(String),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct StallWatch {
+    bound: Duration,
+    last_packet: Duration,
+    packets: u64,
+    buffering: bool,
+}
+
+impl StallWatch {
+    pub fn new(now: Duration, bound: Duration) -> StallWatch {
+        StallWatch {
+            bound,
+            last_packet: now,
+            packets: 0,
+            buffering: false,
+        }
+    }
+
+    pub fn set_bound(&mut self, bound: Duration) {
+        self.bound = bound;
+    }
+
+    pub fn hold(&mut self, now: Duration) {
+        self.last_packet = now;
+    }
+
+    pub fn packet(&mut self, now: Duration) -> bool {
+        self.last_packet = now;
+        self.packets += 1;
+        std::mem::take(&mut self.buffering)
+    }
+
+    fn describe(&self, now: Duration, position_secs: f64) -> String {
+        format!(
+            "no packet from the container for {} ms ({} read so far, position {:.1} s, bound {:.1} s)",
+            now.saturating_sub(self.last_packet).as_millis(),
+            self.packets,
+            position_secs,
+            self.bound.as_secs_f64()
+        )
+    }
+
+    pub fn starved(&mut self, now: Duration, position_secs: f64) -> StallVerdict {
+        let idle = now.saturating_sub(self.last_packet);
+        if idle >= self.bound {
+            return StallVerdict::Failed(format!(
+                "the stream stalled: {}",
+                self.describe(now, position_secs)
+            ));
+        }
+        if idle >= STALL_AFTER && !self.buffering {
+            self.buffering = true;
+            return StallVerdict::Buffering(self.describe(now, position_secs));
+        }
+        if self.buffering {
+            StallVerdict::Waiting
+        } else {
+            StallVerdict::Flowing
+        }
+    }
 }
 
 pub const SILENCE_AFTER: Duration = Duration::from_secs(1);
@@ -118,6 +200,7 @@ pub struct PacketPlayer<S: PacketSink> {
     backlog_limit: usize,
     clock_noted: bool,
     silence: SilenceWatch,
+    stall: StallWatch,
     audio_packets: u64,
     started_at: std::time::Instant,
     demux_done: bool,
@@ -198,6 +281,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             backlog_limit,
             clock_noted: false,
             silence: SilenceWatch::default(),
+            stall: StallWatch::new(Duration::ZERO, STALL_UNKNOWN_BOUND),
             audio_packets: 0,
             started_at: std::time::Instant::now(),
             demux_done: false,
@@ -218,6 +302,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             assert!(std::time::Instant::now() < until, "audio decode stalled");
             std::thread::yield_now();
         }
+    }
+
+    pub fn set_stall_bound(&mut self, bound: Duration) {
+        self.stall.set_bound(bound);
     }
 
     pub fn last_poll_cost(&self) -> PollCost {
@@ -399,6 +487,7 @@ impl<S: PacketSink> PacketPlayer<S> {
 
     fn pump(&mut self) -> Result<(), String> {
         if self.paused {
+            self.stall.hold(self.started_at.elapsed());
             return Ok(());
         }
         self.share_clock();
@@ -408,27 +497,57 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         for _ in 0..PACKETS_PER_POLL {
             if self.demux_done || self.video_queue.len() > self.backlog_limit {
+                self.stall.hold(self.started_at.elapsed());
                 break;
             }
             let next = match self.held.take() {
                 Some(p) => p,
                 None => match self.demux.try_read() {
-                    None => break,
+                    None => {
+                        self.watch_stall()?;
+                        break;
+                    }
                     Some(Err(e)) => return Err(e.to_string()),
                     Some(Ok(None)) => {
                         self.end_of_stream()?;
                         break;
                     }
-                    Some(Ok(Some(p))) => p,
+                    Some(Ok(Some(p))) => {
+                        self.stall_packet();
+                        p
+                    }
                 },
             };
             if let Some(back) = self.route(next)? {
+                self.stall.hold(self.started_at.elapsed());
                 self.held = Some(back);
                 break;
             }
         }
         self.share_clock();
         Ok(())
+    }
+
+    fn stall_packet(&mut self) {
+        if self.stall.packet(self.started_at.elapsed()) {
+            self.events.push_back(PacketEvent::Buffering(false));
+            self.events
+                .push_back(PacketEvent::Note("stream data is flowing again".into()));
+        }
+    }
+
+    fn watch_stall(&mut self) -> Result<(), String> {
+        let position = secs_of(self.position_us);
+        match self.stall.starved(self.started_at.elapsed(), position) {
+            StallVerdict::Flowing | StallVerdict::Waiting => Ok(()),
+            StallVerdict::Buffering(why) => {
+                self.events.push_back(PacketEvent::Buffering(true));
+                self.events
+                    .push_back(PacketEvent::Note(format!("buffering: {why}")));
+                Ok(())
+            }
+            StallVerdict::Failed(why) => Err(why),
+        }
     }
 
     fn drain_sink(&mut self) -> Result<(), String> {
@@ -971,9 +1090,11 @@ mod tests {
             notes.contains(&"seek to 120.0 s, decoders reset"),
             "{notes:?}"
         );
-        assert!(events
-            .iter()
-            .any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0))
+        );
     }
 
     #[test]
@@ -1172,5 +1293,130 @@ mod tests {
         let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log.clone())), None);
         p.close();
         assert!(log.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn stall_bound_is_derived_from_the_target_duration() {
+        assert_eq!(stall_bound(Some(6.0)), Duration::from_secs(18));
+        assert_eq!(stall_bound(Some(0.0)), STALL_UNKNOWN_BOUND);
+        assert_eq!(stall_bound(None), STALL_UNKNOWN_BOUND);
+    }
+
+    #[test]
+    fn a_starved_reader_buffers_then_fails_after_the_bound_and_recovers_on_data() {
+        let mut w = StallWatch::new(Duration::ZERO, Duration::from_secs(18));
+        assert_eq!(
+            w.starved(Duration::from_millis(500), 1.0),
+            StallVerdict::Flowing
+        );
+        assert!(matches!(
+            w.starved(Duration::from_secs(2), 1.0),
+            StallVerdict::Buffering(_)
+        ));
+        assert_eq!(
+            w.starved(Duration::from_secs(3), 1.0),
+            StallVerdict::Waiting
+        );
+        assert!(w.packet(Duration::from_secs(4)));
+        assert!(!w.packet(Duration::from_secs(4)));
+        assert!(matches!(
+            w.starved(Duration::from_secs(23), 9.5),
+            StallVerdict::Failed(m) if m.contains("position 9.5 s") && m.contains("bound 18.0 s")
+        ));
+    }
+
+    struct Stalling {
+        inner: Source,
+        serve: usize,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Demuxer for Stalling {
+        fn info(&self) -> &ContainerInfo {
+            self.inner.info()
+        }
+        fn read(&mut self) -> Result<Option<Packet>, MediaError> {
+            if self.serve == 0 {
+                match self.release.recv_timeout(Duration::from_secs(20)) {
+                    Ok(()) => self.serve = usize::MAX,
+                    Err(_) => return Ok(None),
+                }
+            }
+            self.serve -= 1;
+            self.inner.read()
+        }
+        fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+            self.inner.seek(position)
+        }
+        fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
+            self.inner.set_active_streams(streams)
+        }
+    }
+
+    fn stalling(serve: usize) -> (Box<dyn Demuxer>, std::sync::mpsc::Sender<()>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (d, _) = source(10_000);
+        let info = d.info().clone();
+        let inner = Source {
+            info,
+            queue: script(0, 10_000),
+            count: 10_000,
+            seeks: Arc::new(Mutex::new(Vec::new())),
+            refuse_seek: false,
+        };
+        (
+            Box::new(Stalling {
+                inner,
+                serve,
+                release: rx,
+            }),
+            tx,
+        )
+    }
+
+    fn poll_for(p: &mut PacketPlayer<FakeSink>, secs: f64) -> (Vec<PacketEvent>, Option<String>) {
+        let until = std::time::Instant::now() + Duration::from_secs_f64(secs);
+        let mut all = Vec::new();
+        while std::time::Instant::now() < until {
+            match p.poll() {
+                Ok(e) => all.extend(e),
+                Err(e) => return (all, Some(e)),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (all, None)
+    }
+
+    #[test]
+    fn a_stalled_stream_shows_buffering_and_resumes_when_data_returns() {
+        let (d, release) = stalling(20);
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), None);
+        p.set_stall_bound(Duration::from_secs(10));
+        let (events, err) = poll_for(&mut p, 1.6);
+        assert!(err.is_none());
+        assert!(events.contains(&PacketEvent::Buffering(true)), "{events:?}");
+        assert!(events.iter().any(|e| matches!(e, PacketEvent::Note(n) if n.starts_with("buffering: no packet from the container"))));
+        release.send(()).unwrap();
+        let (events, err) = poll_for(&mut p, 0.3);
+        assert!(err.is_none());
+        assert!(
+            events.contains(&PacketEvent::Buffering(false)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_stream_that_never_returns_ends_with_a_reason_after_the_bound() {
+        let (d, _release) = stalling(20);
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), None);
+        p.set_stall_bound(Duration::from_millis(2500));
+        let (_, err) = poll_for(&mut p, 5.0);
+        let err = err.expect("the stalled stream must end with an error");
+        assert!(
+            err.starts_with("the stream stalled: no packet from the container"),
+            "{err}"
+        );
     }
 }
