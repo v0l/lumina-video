@@ -277,6 +277,10 @@ pub trait Demuxer: Send {
     fn bytes_read(&self) -> Option<u64> {
         None
     }
+
+    fn last_read_elapsed(&self) -> Option<Duration> {
+        None
+    }
 }
 
 pub trait VideoDecode: Send {

@@ -1,19 +1,24 @@
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::mpsc::{
+    channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError,
+};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::media_backend::{ContainerInfo, Demuxer, MediaError, Packet};
 
 pub const READ_AHEAD_PACKETS: usize = 8192;
 pub const READ_AHEAD_BYTES: usize = 32 << 20;
+const ROOM_POLL: Duration = Duration::from_millis(20);
+
+type Reply = SyncSender<Result<(), MediaError>>;
 
 enum Cmd {
-    Seek(u64, Duration),
-    Active(u64, Vec<usize>),
+    Seek(u64, Duration, Option<Reply>),
+    Active(u64, Vec<usize>, Option<Reply>),
 }
 
 type Read = Result<Option<Packet>, MediaError>;
-type Item = (u64, Read);
+type Item = (u64, Read, Duration);
 
 #[derive(Default)]
 struct Fill {
@@ -47,7 +52,7 @@ fn wait_for_room(gauge: &Gauge, budget: usize) -> bool {
     while fill.bytes >= budget && !fill.closed {
         fill = gauge
             .1
-            .wait_timeout(fill, Duration::from_millis(20))
+            .wait_timeout(fill, ROOM_POLL)
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
@@ -77,16 +82,25 @@ fn run(
             }
         };
         if let Some(cmd) = cmd {
-            let (generation, result) = match cmd {
-                Cmd::Seek(g, to) => (g, demuxer.seek(to)),
-                Cmd::Active(g, streams) => (g, demuxer.set_active_streams(&streams)),
+            let (generation, result, reply) = match cmd {
+                Cmd::Seek(g, to, reply) => (g, demuxer.seek(to), reply),
+                Cmd::Active(g, streams, reply) => {
+                    (g, demuxer.set_active_streams(&streams), reply)
+                }
             };
             epoch = generation;
             done = false;
-            if let Err(e) = result {
-                done = true;
-                if out.send((epoch, Err(e))).is_err() {
-                    return;
+            match reply {
+                Some(reply) => {
+                    let _ = reply.send(result);
+                }
+                None => {
+                    if let Err(e) = result {
+                        done = true;
+                        if out.send((epoch, Err(e), Duration::ZERO)).is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             continue;
@@ -94,14 +108,16 @@ fn run(
         if !wait_for_room(&gauge, budget) {
             return;
         }
+        let started = Instant::now();
         let item = demuxer.read();
+        let elapsed = started.elapsed();
         done = !matches!(item, Ok(Some(_)));
         {
             let mut fill = lock(&gauge);
             fill.bytes += size_of(&item);
             fill.read += size_of(&item) as u64;
         }
-        if out.send((epoch, item)).is_err() {
+        if out.send((epoch, item, elapsed)).is_err() {
             return;
         }
     }
@@ -117,11 +133,19 @@ pub struct ReadAhead {
     ended: bool,
     gone: bool,
     starved: u64,
+    checked: bool,
+    last_elapsed: Duration,
 }
 
 impl ReadAhead {
     pub fn spawn(inner: Box<dyn Demuxer>) -> ReadAhead {
         Self::with_budget(inner, READ_AHEAD_BYTES)
+    }
+
+    pub fn spawn_checked(inner: Box<dyn Demuxer>) -> ReadAhead {
+        let mut ahead = Self::with_budget(inner, READ_AHEAD_BYTES);
+        ahead.checked = true;
+        ahead
     }
 
     pub fn with_budget(inner: Box<dyn Demuxer>, budget: usize) -> ReadAhead {
@@ -143,6 +167,8 @@ impl ReadAhead {
             ended: false,
             gone: spawned.is_err(),
             starved: 0,
+            checked: false,
+            last_elapsed: Duration::ZERO,
         }
     }
 
@@ -199,10 +225,11 @@ impl ReadAhead {
                 self.out.try_recv()
             };
             match got {
-                Ok((generation, item)) => {
+                Ok((generation, item, elapsed)) => {
                     self.release(size_of(&item));
                     if generation == self.epoch {
                         self.ended = !matches!(item, Ok(Some(_)));
+                        self.last_elapsed = elapsed;
                         return Some(item);
                     }
                 }
@@ -215,15 +242,38 @@ impl ReadAhead {
         }
     }
 
-    fn restart(&mut self, cmd: impl FnOnce(u64) -> Cmd) {
+    fn restart(
+        &mut self,
+        cmd: impl FnOnce(u64, Option<Reply>) -> Cmd,
+    ) -> Result<(), MediaError> {
         self.epoch += 1;
         self.peeked = None;
         self.ended = false;
-        while let Ok((_, item)) = self.out.try_recv() {
+        while let Ok((_, item, _)) = self.out.try_recv() {
             self.release(size_of(&item));
         }
-        if self.cmds.send(cmd(self.epoch)).is_err() {
+        let (reply, answer) = if self.checked {
+            let (tx, rx) = sync_channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        if self.cmds.send(cmd(self.epoch, reply)).is_err() {
             self.gone = true;
+            return Err(stopped());
+        }
+        match answer {
+            Some(rx) => loop {
+                match rx.recv_timeout(ROOM_POLL) {
+                    Ok(result) => return result,
+                    Err(RecvTimeoutError::Disconnected) => return Err(stopped()),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                while let Ok((_, item, _)) = self.out.try_recv() {
+                    self.release(size_of(&item));
+                }
+            },
+            None => Ok(()),
         }
     }
 }
@@ -252,14 +302,20 @@ impl Demuxer for ReadAhead {
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
-        self.restart(|g| Cmd::Seek(g, position));
-        Ok(())
+        self.restart(|g, reply| Cmd::Seek(g, position, reply))
     }
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
         let streams = streams.to_vec();
-        self.restart(|g| Cmd::Active(g, streams));
-        Ok(())
+        self.restart(|g, reply| Cmd::Active(g, streams, reply))
+    }
+
+    fn bytes_read(&self) -> Option<u64> {
+        Some(lock(&self.gauge).read)
+    }
+
+    fn last_read_elapsed(&self) -> Option<Duration> {
+        Some(self.last_elapsed)
     }
 }
 
@@ -417,5 +473,48 @@ mod tests {
         });
         assert!(matches!(got, Some(Ok(None))));
         assert!(d.fill().dry <= 1_000_000);
+    }
+
+    struct RefusesSeek(Counting);
+
+    impl Demuxer for RefusesSeek {
+        fn info(&self) -> &ContainerInfo {
+            self.0.info()
+        }
+        fn read(&mut self) -> Result<Option<Packet>, MediaError> {
+            self.0.read()
+        }
+        fn seek(&mut self, _: Duration) -> Result<(), MediaError> {
+            Err(MediaError::Seek("not seekable".into()))
+        }
+        fn set_active_streams(&mut self, _: &[usize]) -> Result<(), MediaError> {
+            Err(MediaError::Open("refused".into()))
+        }
+    }
+
+    #[test]
+    fn a_checked_read_ahead_reports_a_refused_seek_and_stream_choice_at_the_call() {
+        let mut d = ReadAhead::spawn_checked(Box::new(RefusesSeek(Counting::endless(16))));
+        assert!(matches!(
+            d.seek(Duration::from_secs(1)),
+            Err(MediaError::Seek(_))
+        ));
+        assert!(matches!(d.set_active_streams(&[0]), Err(MediaError::Open(_))));
+    }
+
+    #[test]
+    fn a_checked_read_ahead_accepts_a_seek_and_reads_from_the_new_position() {
+        let mut d = ReadAhead::spawn_checked(Box::new(Counting::endless(16)));
+        d.seek(Duration::from_secs(3)).unwrap();
+        assert_eq!(d.read().unwrap().unwrap().pts, Some(3_000_000));
+    }
+
+    #[test]
+    fn the_bytes_read_and_the_time_of_the_last_read_come_from_the_reading_thread() {
+        let mut d = ReadAhead::spawn(Box::new(Counting::endless(100)));
+        wait_until(|| d.fill().read_bytes >= 300);
+        assert!(d.read().unwrap().is_some());
+        assert!(d.bytes_read().unwrap() >= 300);
+        assert!(d.last_read_elapsed().is_some());
     }
 }

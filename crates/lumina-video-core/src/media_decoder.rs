@@ -414,6 +414,7 @@ impl MediaVideoDecoder {
         demuxer
             .set_active_streams(&[video.index])
             .map_err(video_error)?;
+        let demuxer: Box<dyn Demuxer> = Box::new(crate::read_ahead::ReadAhead::spawn_checked(demuxer));
         Ok(Self {
             cancel,
             providers,
@@ -659,9 +660,13 @@ impl MediaVideoDecoder {
     fn read_packet(&mut self) -> Result<Option<Packet>, VideoError> {
         let started = Instant::now();
         let packet = self.demuxer.read().map_err(video_error)?;
+        let read_time = self
+            .demuxer
+            .last_read_elapsed()
+            .unwrap_or_else(|| started.elapsed());
         let decision = match (&packet, self.adaptive.as_mut()) {
             (Some(p), Some(a)) if a.pinned.is_none() => {
-                a.abr.record_read(p.bytes().len(), started.elapsed())
+                a.abr.record_read(p.bytes().len(), read_time)
             }
             _ => AbrDecision::Stay,
         };
@@ -970,10 +975,8 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         self.media.update(|m| m.selected_subtitle = index);
         self.apply_active_streams()?;
         match self.last_pts {
-            Some(position) if index.is_some() && !self.path.is_software() => {
-                self.seek_raw(position)
-            }
-            _ => Ok(()),
+            Some(position) => self.seek_raw(position),
+            None => Ok(()),
         }
     }
 
@@ -2136,6 +2139,20 @@ mod tests {
                 .expect("open");
         assert!(decoder.decode_next().is_ok());
         assert!(decoder.decode_path().is_software());
+    }
+
+    #[test]
+    fn the_demuxer_reads_ahead_of_the_frames_the_caller_has_pulled() {
+        let providers = fake_providers(two_variant_info(), true);
+        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
+        pull_frames(&mut decoder, 1);
+        let started = Instant::now();
+        while decoder.demuxer.bytes_read().unwrap_or(0) < 64 * 10
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(decoder.demuxer.bytes_read().unwrap_or(0) >= 64 * 10);
     }
 
     #[test]
