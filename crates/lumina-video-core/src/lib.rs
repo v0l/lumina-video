@@ -40,6 +40,7 @@ pub mod audio_output;
 pub(crate) mod audio_pump;
 pub mod colour;
 pub mod colour_parse;
+pub mod dolby_vision_route;
 pub mod decode_path;
 pub mod capabilities;
 #[cfg(not(target_arch = "wasm32"))]
