@@ -1,6 +1,6 @@
 use lumina_video_core::audio_passthrough::{
-    hdmi_route, platform_route, spdif_devices, spdif_route, DescriptorDetail, Eld, EldFormat,
-    EldSad, PlatformAudio, RouteKind, SinkFormat, Support,
+    hdmi_route, platform_route, platform_route_to, spdif_devices, spdif_route, DescriptorDetail,
+    Eld, EldFormat, EldSad, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
 };
 
 const ALL_RATES: [u32; 7] = [32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
@@ -253,6 +253,8 @@ fn a_platform_that_takes_only_pcm_refuses_every_bitstream_with_what_it_does_take
         codec: "pcm_s16le".into(),
         max_channels: 6,
         sample_rates: vec![48_000],
+        unverified: None,
+        object_audio: None,
     }];
     let route = platform_route("webOS Starfish", &pcm_only);
     assert_eq!(route.pcm_channels, 6);
@@ -269,12 +271,86 @@ fn a_platform_that_takes_only_pcm_refuses_every_bitstream_with_what_it_does_take
             codec: "eac3".into(),
             max_channels: 8,
             sample_rates: vec![48_000],
+            unverified: None,
+            object_audio: None,
         },
     ];
-    let route = platform_route("tv", &with_ddp);
+    let earc = PlatformOutput::Hdmi {
+        name: "external_arc".into(),
+        eld: Eld::from_descriptors("avr", true, 0x4f, 0, &[]),
+        object_audio: None,
+    };
+    let unread = platform_route("tv", &with_ddp);
+    assert!(unread.accepted().is_empty());
+    assert!(word(&unread, SinkFormat::DolbyDigitalPlus).contains("sound output was not read"));
+    let no_sads = platform_route_to("tv", &with_ddp, &earc);
+    assert!(word(&no_sads, SinkFormat::DolbyDigitalPlus).starts_with("no: the receiver does not list"));
+    let route = platform_route_to("tv", &with_ddp, &c4_earc());
     assert_eq!(route.accepted(), vec![SinkFormat::DolbyDigitalPlus]);
     assert!(word(&route, SinkFormat::DolbyAtmosDdPlus).starts_with("unknown: "));
     assert!(word(&platform_route("none", &[]), SinkFormat::Dts).ends_with("only: nothing"));
+}
+
+const C4_EARC_SADS: [[u8; 3]; 11] = [
+    [0x0f, 0x7f, 0x07],
+    [0x15, 0x07, 0x50],
+    [0x3d, 0x1e, 0xc0],
+    [0x57, 0x06, 0x03],
+    [0x67, 0x7e, 0x03],
+    [0x67, 0x7e, 0x03],
+    [0x5f, 0x7e, 0x01],
+    [0x5f, 0x7e, 0x01],
+    [0x5f, 0x7e, 0x03],
+    [0x5f, 0x7e, 0x03],
+    [0x5f, 0x7e, 0x03],
+];
+
+fn c4_earc() -> PlatformOutput {
+    PlatformOutput::Hdmi {
+        name: "external_arc".into(),
+        eld: Eld {
+            monitor_name: "eARC".into(),
+            connected: true,
+            sads: C4_EARC_SADS.concat(),
+            speakers: 0,
+            audio_sync_delay_ms: 0,
+        },
+        object_audio: Some(true),
+    }
+}
+
+#[test]
+fn the_c4_passes_dd_ddp_atmos_and_dts_only_when_its_pipeline_and_receiver_both_take_them() {
+    let entry = |codec: &str, ch, atmos| PlatformAudio {
+        codec: codec.into(),
+        max_channels: ch,
+        sample_rates: vec![32_000, 44_100, 48_000],
+        unverified: None,
+        object_audio: atmos,
+    };
+    let c4 = [
+        entry("pcm_s16le", 2, None),
+        entry("ac3", 6, None),
+        entry("eac3", 8, Some(true)),
+        entry("dts", 6, None),
+    ];
+    let route = platform_route_to("tv", &c4, &c4_earc());
+    assert_eq!(
+        route.accepted(),
+        vec![
+            SinkFormat::DolbyDigital,
+            SinkFormat::DolbyDigitalPlus,
+            SinkFormat::DolbyAtmosDdPlus,
+            SinkFormat::Dts
+        ]
+    );
+    assert!(word(&route, SinkFormat::DolbyTrueHd).contains("takes only: pcm_s16le, ac3, eac3, dts"));
+    let speakers = platform_route_to("tv", &c4, &PlatformOutput::Speakers("tv_speaker".into()));
+    assert!(speakers.accepted().is_empty());
+    assert!(word(&speakers, SinkFormat::DolbyDigital).contains("tv_speaker, which takes no bitstream"));
+    let optical = platform_route_to("tv", &c4, &PlatformOutput::Spdif("external_optical".into()));
+    assert!(word(&optical, SinkFormat::DolbyDigitalPlus).starts_with("no: "));
+    assert!(word(&optical, SinkFormat::DolbyDigital).starts_with("unknown: "));
 }
 
 #[cfg(all(target_os = "linux", feature = "ffmpeg"))]

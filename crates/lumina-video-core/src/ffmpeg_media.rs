@@ -72,6 +72,18 @@ fn bit_depth_of(format: ffmpeg::format::Pixel) -> u8 {
     u8::try_from(depth).ok().filter(|d| *d > 0).unwrap_or(8)
 }
 
+const AV_PROFILE_EAC3_DDP_ATMOS: i32 = 30;
+const AV_PROFILE_TRUEHD_ATMOS: i32 = 30;
+pub use crate::media_backend::OBJECT_AUDIO_PROFILE;
+
+fn is_object_audio_profile(id: ffmpeg::codec::Id, profile: i32) -> bool {
+    match id {
+        ffmpeg::codec::Id::EAC3 => profile == AV_PROFILE_EAC3_DDP_ATMOS,
+        ffmpeg::codec::Id::TRUEHD => profile == AV_PROFILE_TRUEHD_ATMOS,
+        _ => false,
+    }
+}
+
 fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
     let meta = stream.metadata();
     let params = stream.parameters();
@@ -115,10 +127,14 @@ fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
             channels,
             sample_rate,
             extra,
-            format!(
-                "{:?}",
-                ffmpeg::codec::Profile::from((params.id(), profile_id))
-            ),
+            if is_object_audio_profile(params.id(), profile_id) {
+                OBJECT_AUDIO_PROFILE.to_string()
+            } else {
+                format!(
+                    "{:?}",
+                    ffmpeg::codec::Profile::from((params.id(), profile_id))
+                )
+            },
             depth,
             sar,
         )

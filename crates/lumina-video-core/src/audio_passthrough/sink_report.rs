@@ -281,9 +281,112 @@ pub struct PlatformAudio {
     pub codec: String,
     pub max_channels: u16,
     pub sample_rates: Vec<u32>,
+    pub unverified: Option<String>,
+    pub object_audio: Option<bool>,
+}
+
+impl PlatformAudio {
+    #[cfg(feature = "hwmedia")]
+    pub fn of_entry(e: &hwmedia::CodecCaps) -> PlatformAudio {
+        PlatformAudio {
+            codec: e.codec.name().to_string(),
+            max_channels: e.max_channels,
+            sample_rates: e.sample_rates.clone(),
+            unverified: e.unverified.clone(),
+            object_audio: e.object_audio,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformOutput {
+    Unread(String),
+    Speakers(String),
+    Hdmi { name: String, eld: Eld, object_audio: Option<bool> },
+    Spdif(String),
+    NoBitstream(String),
+}
+
+impl PlatformOutput {
+    pub fn label(&self) -> String {
+        match self {
+            PlatformOutput::Unread(why) => format!("not read ({why})"),
+            PlatformOutput::Speakers(n) | PlatformOutput::Spdif(n) | PlatformOutput::NoBitstream(n) => {
+                n.clone()
+            }
+            PlatformOutput::Hdmi { name, eld, .. } => format!("{name}: {}", eld.accepts_summary()),
+        }
+    }
+
+    fn verdict(&self, format: SinkFormat) -> Support {
+        match self {
+            PlatformOutput::Unread(why) => {
+                Support::Unknown(format!("the active sound output was not read: {why}"))
+            }
+            PlatformOutput::Speakers(name) | PlatformOutput::NoBitstream(name) => {
+                Support::No(format!("the sound output is {name}, which takes no bitstream"))
+            }
+            PlatformOutput::Spdif(name) => {
+                let spdif = spdif_route(name);
+                spdif
+                    .verdict(format)
+                    .map(|v| v.support.clone())
+                    .unwrap_or_else(|| Support::No("no verdict".into()))
+            }
+            PlatformOutput::Hdmi { eld, object_audio, .. } => {
+                let sad = eld
+                    .descriptors()
+                    .into_iter()
+                    .find(|s| s.format == format.eld_format());
+                let Some(sad) = sad else {
+                    return Support::No(format!(
+                        "the receiver does not list {}",
+                        format.eld_format().label()
+                    ));
+                };
+                if !format.object_audio() {
+                    return Support::Yes;
+                }
+                if !sad.object_audio() {
+                    return Support::No(format!(
+                        "the receiver lists {} without the object audio flag",
+                        format.eld_format().label()
+                    ));
+                }
+                match object_audio {
+                    Some(false) => Support::No("the TV reports its link has no object audio".into()),
+                    _ => Support::Yes,
+                }
+            }
+        }
+    }
+}
+
+fn both(pipeline: Support, output: Support) -> Support {
+    match (pipeline, output) {
+        (Support::No(a), _) => Support::No(a),
+        (_, Support::No(b)) => Support::No(b),
+        (Support::Unknown(a), Support::Unknown(b)) => Support::Unknown(format!("{a}; {b}")),
+        (Support::Unknown(a), Support::Yes) | (Support::Yes, Support::Unknown(a)) => {
+            Support::Unknown(a)
+        }
+        (Support::Yes, Support::Yes) => Support::Yes,
+    }
 }
 
 pub fn platform_route(name: &str, offered: &[PlatformAudio]) -> PassthroughRoute {
+    platform_route_to(
+        name,
+        offered,
+        &PlatformOutput::Unread("the platform did not say".into()),
+    )
+}
+
+pub fn platform_route_to(
+    name: &str,
+    offered: &[PlatformAudio],
+    output: &PlatformOutput,
+) -> PassthroughRoute {
     let listed = offered
         .iter()
         .map(|o| o.codec.as_str())
@@ -295,8 +398,8 @@ pub fn platform_route(name: &str, offered: &[PlatformAudio]) -> PassthroughRoute
             let entry = offered
                 .iter()
                 .find(|o| BitstreamCodec::from_codec_name(&o.codec, None) == Some(format.codec()));
-            let support = match (entry, format.object_audio()) {
-                (None, _) => Support::No(format!(
+            let pipeline = match entry {
+                None => Support::No(format!(
                     "the platform pipeline takes only: {}",
                     if listed.is_empty() {
                         "nothing"
@@ -304,15 +407,29 @@ pub fn platform_route(name: &str, offered: &[PlatformAudio]) -> PassthroughRoute
                         &listed
                     }
                 )),
-                (Some(_), false) => Support::Yes,
-                (Some(_), true) => Support::Unknown(
-                    "the platform takes the bitstream but does not report object audio".into(),
-                ),
+                Some(e) => match (&e.unverified, format.object_audio(), e.object_audio) {
+                    (Some(why), _, _) => Support::Unknown(why.clone()),
+                    (None, false, _) => Support::Yes,
+                    (None, true, Some(true)) => Support::Yes,
+                    (None, true, Some(false)) => Support::No(
+                        "the platform says it has no object audio for this format".into(),
+                    ),
+                    (None, true, None) => Support::Unknown(
+                        "the platform takes the bitstream but does not report object audio".into(),
+                    ),
+                },
+            };
+            let support = if entry.is_some() {
+                both(pipeline, output.verdict(*format))
+            } else {
+                pipeline
             };
             FormatVerdict {
                 format: *format,
                 support,
-                max_channels: entry.map(|e| e.max_channels.min(u16::from(u8::MAX)) as u8),
+                max_channels: entry
+                    .filter(|e| e.max_channels != 0)
+                    .map(|e| e.max_channels.min(u16::from(u8::MAX)) as u8),
                 rates_hz: entry.map(|e| e.sample_rates.clone()).unwrap_or_default(),
             }
         })
@@ -320,7 +437,7 @@ pub fn platform_route(name: &str, offered: &[PlatformAudio]) -> PassthroughRoute
     PassthroughRoute {
         kind: RouteKind::Platform,
         name: name.to_string(),
-        source: "the platform decoder list".into(),
+        source: format!("the platform decoder list and the sound output ({})", output.label()),
         pcm_channels: offered
             .iter()
             .filter(|o| o.codec.starts_with("pcm"))

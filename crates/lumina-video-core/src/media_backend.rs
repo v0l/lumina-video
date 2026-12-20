@@ -80,6 +80,14 @@ pub struct StreamInfo {
     pub start_time: Option<Duration>,
 }
 
+pub const OBJECT_AUDIO_PROFILE: &str = "Atmos";
+
+impl StreamInfo {
+    pub fn object_audio(&self) -> bool {
+        self.profile.as_deref() == Some(OBJECT_AUDIO_PROFILE)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChapterInfo {
     pub start: Duration,
@@ -113,6 +121,7 @@ impl ContainerInfo {
                 channels: s.channels,
                 language: s.language.clone(),
                 default: s.default,
+                object_audio: s.object_audio(),
             })
             .collect()
     }

@@ -25,9 +25,9 @@ pub use eld::{Eld, EldFormat, EldLayout, EldSad};
 pub use framing::FramingError;
 pub use iec61937::{Iec61937Packer, PackError};
 pub use sink_report::{
-    hdmi_route, platform_route, spdif_devices, spdif_route, DescriptorDetail, FormatVerdict,
-    PassthroughRoute, PlatformAudio, RouteKind, SinkFormat, Support, SPDIF_CHANNELS,
-    SPDIF_MAX_CARRIER_HZ,
+    hdmi_route, platform_route, platform_route_to, spdif_devices, spdif_route, DescriptorDetail,
+    FormatVerdict, PassthroughRoute, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
+    SPDIF_CHANNELS, SPDIF_MAX_CARRIER_HZ,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

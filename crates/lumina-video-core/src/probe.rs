@@ -205,11 +205,7 @@ fn platform_audio() -> Vec<crate::audio_passthrough::PlatformAudio> {
                 && e.media == hwmedia::Media::Audio
                 && e.output.present.is_some()
         })
-        .map(|e| crate::audio_passthrough::PlatformAudio {
-            codec: e.codec.name().to_string(),
-            max_channels: e.max_channels,
-            sample_rates: e.sample_rates.clone(),
-        })
+        .map(crate::audio_passthrough::PlatformAudio::of_entry)
         .collect()
 }
 

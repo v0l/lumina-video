@@ -133,6 +133,7 @@ fn track_descs(candidates: &[&StreamInfo]) -> Vec<TrackDesc> {
             channels: if s.channels > 0 { s.channels } else { 2 },
             language: s.language.as_deref().and_then(normalize_language),
             default: s.default,
+            object_audio: s.object_audio(),
         })
         .collect()
 }

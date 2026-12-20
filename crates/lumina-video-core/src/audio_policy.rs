@@ -183,6 +183,7 @@ pub struct TrackDesc {
     pub channels: u32,
     pub language: Option<String>,
     pub default: bool,
+    pub object_audio: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -560,6 +561,7 @@ mod tests {
             channels,
             language: Some(lang.into()),
             default,
+            object_audio: false,
         }
     }
 
