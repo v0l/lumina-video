@@ -108,7 +108,7 @@ impl PcmBlocks {
         std::mem::take(&mut self.restarted)
     }
 
-    pub fn next(&mut self) -> Option<(Vec<u8>, Duration)> {
+    pub fn next_block(&mut self) -> Option<(Vec<u8>, Duration)> {
         if let Some(block) = self.pending.take() {
             return Some(block);
         }
@@ -364,7 +364,7 @@ impl PlatformOutput {
                         std::thread::sleep(IDLE_WAIT);
                         continue;
                     }
-                    let next = blocks.next();
+                    let next = blocks.next_block();
                     if blocks.take_restart() {
                         sink.restart();
                         pace.restart();
@@ -462,7 +462,7 @@ mod tests {
         let (producer, mut blocks, handle) = rig();
         handle.set_audio_base_pts(Duration::from_secs(1345));
         producer.write(&vec![0.5f32; 960 * 2 * 3]);
-        let stamps: Vec<Duration> = std::iter::from_fn(|| blocks.next()).map(|b| b.1).collect();
+        let stamps: Vec<Duration> = std::iter::from_fn(|| blocks.next_block()).map(|b| b.1).collect();
         assert_eq!(
             stamps,
             vec![
@@ -478,7 +478,7 @@ mod tests {
         let (producer, mut blocks, handle) = rig();
         handle.set_audio_base_pts(Duration::ZERO);
         producer.write(&vec![1.0f32; 960 * 2]);
-        let (bytes, _) = blocks.next().unwrap();
+        let (bytes, _) = blocks.next_block().unwrap();
         assert_eq!(bytes.len(), 960 * 2 * 2);
         assert_eq!(&bytes[..2], &i16::MAX.to_le_bytes());
     }
@@ -487,7 +487,7 @@ mod tests {
     fn nothing_goes_out_before_the_audio_base_is_known() {
         let (producer, mut blocks, _handle) = rig();
         producer.write(&vec![0.5f32; 960 * 2]);
-        assert_eq!(blocks.next(), None);
+        assert_eq!(blocks.next_block(), None);
     }
 
     #[test]
@@ -495,11 +495,11 @@ mod tests {
         let (producer, mut blocks, handle) = rig();
         handle.set_audio_base_pts(Duration::from_secs(5));
         producer.write(&vec![0.5f32; 960 * 2 * 2]);
-        let first = blocks.next().unwrap();
+        let first = blocks.next_block().unwrap();
         blocks.put_back(first.clone());
-        assert_eq!(blocks.next(), Some(first));
+        assert_eq!(blocks.next_block(), Some(first));
         assert_eq!(
-            blocks.next().unwrap().1,
+            blocks.next_block().unwrap().1,
             Duration::from_secs(5) + Duration::from_millis(20)
         );
     }
@@ -511,7 +511,7 @@ mod tests {
         handle.start_playback_epoch();
         producer.write(&vec![0.5f32; 960 * 2 * 2]);
         for _ in 0..2 {
-            let (bytes, _) = blocks.next().unwrap();
+            let (bytes, _) = blocks.next_block().unwrap();
             blocks.taken(bytes.len());
         }
         assert_eq!(handle.samples_played(), 960 * 2 * 2);
@@ -745,12 +745,12 @@ mod tests {
         let (producer, mut blocks, handle) = rig();
         handle.set_audio_base_pts(Duration::from_secs(5));
         producer.write(&vec![0.5f32; 960 * 2]);
-        blocks.next().unwrap();
+        blocks.next_block().unwrap();
         producer.request_flush();
         handle.set_audio_base_pts(Duration::from_secs(90));
         producer.write(&vec![0.5f32; 960 * 2]);
-        assert_eq!(blocks.next(), None);
+        assert_eq!(blocks.next_block(), None);
         assert!(blocks.take_restart());
-        assert_eq!(blocks.next().unwrap().1, Duration::from_secs(90));
+        assert_eq!(blocks.next_block().unwrap().1, Duration::from_secs(90));
     }
 }
