@@ -379,9 +379,9 @@ pub const TIER_ORDER: [(OutputPreference, [Tier; 5]); 3] = [
         [
             Tier::LosslessPcm,
             Tier::LossyPcm,
+            Tier::Downmix,
             Tier::LosslessBitstream,
             Tier::LossyBitstream,
-            Tier::Downmix,
         ],
     ),
     (
@@ -980,6 +980,41 @@ mod tests {
             assert_eq!(OutputPreference::from_label(pref.label()), Some(*pref));
         }
         assert_eq!(OutputPreference::from_index(99), OutputPreference::Auto);
+    }
+
+    #[test]
+    fn prefer_pcm_decodes_whenever_a_decoder_exists_over_the_capability_matrix() {
+        let all = |_: &TrackDesc| true;
+        let none = |_: &TrackDesc| false;
+        let codecs = [
+            AudioCodec::Ac3,
+            AudioCodec::Eac3,
+            AudioCodec::Dts,
+            AudioCodec::DtsHd,
+            AudioCodec::TrueHd,
+            AudioCodec::Aac,
+        ];
+        let mut cells = 0;
+        for sink_channels in [1, 2, 6, 8] {
+            for accepts in [false, true] {
+                for (native, other) in [(&all as &dyn Fn(&TrackDesc) -> bool, &none as &dyn Fn(&TrackDesc) -> bool), (&none, &all), (&all, &all)] {
+                    for codec in codecs {
+                        for channels in [1, 2, 6, 8] {
+                            let mut sink = SinkCaps::pcm(sink_channels);
+                            if accepts {
+                                sink.accept_bitstream(codec, None);
+                            }
+                            let d = Decoders { native, other };
+                            let track = t(0, codec, channels, "eng", true);
+                            let got = plan_audio(&[track], &sink, &d, OutputPreference::PreferPcm, None);
+                            assert!(got[0].route != Route::Passthrough, "{codec:?} {channels}ch sink {sink_channels} accepts {accepts}: {got:?}");
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cells > 0);
     }
 
     #[test]
