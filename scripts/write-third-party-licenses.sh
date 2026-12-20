@@ -28,6 +28,15 @@ libxml2 (MIT licence, DASH manifests). On Linux and macOS they also use the
 system TLS library (GnuTLS under LGPL 2.1 or later, or Secure Transport).
 "
         ;;
+    *--enable-openssl*)
+        linked="
+The libraries include OpenSSL $(cat "$prefix/OPENSSL_VERSION.txt") (Apache License 2.0, TLS for
+https streams), built from $(cat "$prefix/OPENSSL_SOURCE_URL.txt")
+without patches. Its licence follows.
+
+$(cat "$prefix/LICENSE.openssl")
+"
+        ;;
 esac
 
 cat <<EOF

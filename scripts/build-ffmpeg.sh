@@ -30,6 +30,38 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     echo "${FFMPEG_SHA256}  ${tarball}" | shasum -a 256 -c -
 fi
+openssl_prefix=""
+if [ "$target_os" = webos ]; then
+    openssl_version=3.5.10
+    openssl_sha256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+    openssl_tarball="openssl-${openssl_version}.tar.gz"
+    openssl_url="https://github.com/openssl/openssl/releases/download/openssl-${openssl_version}/${openssl_tarball}"
+    openssl_prefix="$work/openssl"
+    if [ ! -f "$openssl_tarball" ]; then
+        curl -fsSL -o "$openssl_tarball" "$openssl_url"
+    fi
+    echo "${openssl_sha256}  ${openssl_tarball}" | sha256sum -c -
+    tar xf "$openssl_tarball"
+    sysroot_includes=()
+    sysroot=$(arm-linux-gnueabi-gcc -print-sysroot)
+    for dir in "$sysroot/usr/include/arm-linux-gnueabi" "$sysroot/usr/include"; do
+        if [ -n "$sysroot" ] && [ -d "$dir" ]; then
+            sysroot_includes+=("-isystem$dir")
+        fi
+    done
+    (
+        cd "openssl-${openssl_version}"
+        ./Configure linux-armv4 no-shared no-tests no-apps no-docs no-engine no-legacy no-async \
+            -fPIC -march=armv7-a "${sysroot_includes[@]}" --cross-compile-prefix=arm-linux-gnueabi- \
+            "--prefix=$openssl_prefix" --libdir=lib
+        make -j"${JOBS:-3}" build_libs
+        make install_dev
+        install -m 644 LICENSE.txt "$prefix/LICENSE.openssl"
+    )
+    printf '%s\n' "$openssl_version" > "$prefix/OPENSSL_VERSION.txt"
+    printf '%s\n' "$openssl_url" > "$prefix/OPENSSL_SOURCE_URL.txt"
+fi
+
 tar xf "$tarball"
 cd "ffmpeg-${version}"
 
@@ -54,7 +86,11 @@ configure_args=(
 
 if [ "$target_os" = webos ]; then
     configure_args+=(
-        --enable-protocol=file,http,tcp,hls,crypto
+        --enable-protocol=file,http,https,tcp,tls,crypto,hls
+        --enable-openssl
+        "--extra-cflags=-I$openssl_prefix/include"
+        "--extra-ldflags=-L$openssl_prefix/lib -Wl,--exclude-libs,libssl.a:libcrypto.a"
+        "--extra-libs=-ldl -lpthread"
         --enable-demuxer=mov,matroska,mpegts,hls,ogg,flv,mp3,aac,wav,flac,avi,ac3,eac3,webvtt,srt,ass
         --enable-decoder=aac,aac_latm,mp3,mp3float,mp2,mp2float,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le,ac3,eac3,mov_text,subrip,webvtt,ass,ssa,srt,dvdsub,pgssub
         --enable-parser=h264,hevc,vp8,vp9,av1,aac,aac_latm,mpegaudio,opus,vorbis,flac,ac3,dca,mlp,mpeg4video
@@ -97,11 +133,11 @@ if [ -n "${FFMPEG_EXTRA_ARGS:-}" ]; then
 fi
 
 ./configure "${configure_args[@]}"
+if ! grep -q '^#define CONFIG_HTTPS_PROTOCOL 1' config_components.h; then
+    echo "the https protocol is not enabled: HLS over https would fail" >&2
+    exit 1
+fi
 if [ "$target_os" != webos ]; then
-    if ! grep -q '^#define CONFIG_HTTPS_PROTOCOL 1' config_components.h; then
-        echo "the https protocol is not enabled: HLS and DASH over https would fail" >&2
-        exit 1
-    fi
     if ! grep -q '^#define CONFIG_DASH_DEMUXER 1' config_components.h; then
         echo "the dash demuxer is not enabled: libxml2 is missing" >&2
         exit 1
