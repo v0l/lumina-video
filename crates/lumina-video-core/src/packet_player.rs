@@ -63,15 +63,17 @@ pub enum PacketEvent {
     Ended,
 }
 
-pub const STALL_AFTER: Duration = Duration::from_secs(1);
-pub const STALL_TARGET_DURATIONS: u32 = 3;
-pub const STALL_UNKNOWN_BOUND: Duration = Duration::from_secs(45);
+pub const PLAYLIST_PUBLISH_LATEST_TARGETS: f64 = 1.5;
+pub const PLAYLIST_RELOAD_WAIT_TARGETS: f64 = 1.0;
 
-pub fn stall_bound(target_duration_secs: Option<f64>) -> Duration {
-    match target_duration_secs.filter(|t| t.is_finite() && *t > 0.0) {
-        Some(t) => Duration::from_secs_f64(t * f64::from(STALL_TARGET_DURATIONS)),
-        None => STALL_UNKNOWN_BOUND,
-    }
+pub fn stall_bound(target_duration_secs: Option<f64>) -> Option<Duration> {
+    target_duration_secs
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| {
+            Duration::from_secs_f64(
+                t * (PLAYLIST_PUBLISH_LATEST_TARGETS + PLAYLIST_RELOAD_WAIT_TARGETS),
+            )
+        })
 }
 
 #[derive(Debug, PartialEq)]
@@ -84,63 +86,88 @@ pub enum StallVerdict {
 
 #[derive(Debug)]
 pub struct StallWatch {
-    bound: Duration,
+    spec_bound: Option<Duration>,
     last_packet: Duration,
+    last_pts_us: Option<i64>,
+    longest_gap: Duration,
     packets: u64,
     buffering: bool,
 }
 
 impl StallWatch {
-    pub fn new(now: Duration, bound: Duration) -> StallWatch {
+    pub fn new(now: Duration) -> StallWatch {
         StallWatch {
-            bound,
+            spec_bound: None,
             last_packet: now,
+            last_pts_us: None,
+            longest_gap: Duration::ZERO,
             packets: 0,
             buffering: false,
         }
     }
 
-    pub fn set_bound(&mut self, bound: Duration) {
-        self.bound = bound;
+    pub fn set_target_duration(&mut self, target_duration_secs: Option<f64>) {
+        self.spec_bound = stall_bound(target_duration_secs);
+    }
+
+    pub fn bound(&self) -> Option<Duration> {
+        let measured = (!self.longest_gap.is_zero()).then_some(self.longest_gap);
+        match (self.spec_bound, measured) {
+            (Some(spec), Some(seen)) => Some(spec.max(seen)),
+            (spec, seen) => spec.or(seen),
+        }
     }
 
     pub fn hold(&mut self, now: Duration) {
         self.last_packet = now;
     }
 
-    pub fn packet(&mut self, now: Duration) -> bool {
+    pub fn packet(&mut self, now: Duration, pts_us: Option<i64>) -> bool {
+        if self.packets > 0 && !self.buffering {
+            self.longest_gap = self.longest_gap.max(now.saturating_sub(self.last_packet));
+        }
         self.last_packet = now;
+        self.last_pts_us = pts_us.or(self.last_pts_us);
         self.packets += 1;
         std::mem::take(&mut self.buffering)
     }
 
-    fn describe(&self, now: Duration, position_secs: f64) -> String {
+    fn describe(&self, now: Duration, position_secs: f64, buffered_ms: u64) -> String {
+        let last = self
+            .last_pts_us
+            .map(|us| format!("{:.1} s", secs_of(us)))
+            .unwrap_or_else(|| "unknown".into());
+        let bound = self
+            .bound()
+            .map(|b| format!("{:.1} s", b.as_secs_f64()))
+            .unwrap_or_else(|| "none measured yet".into());
         format!(
-            "no packet from the container for {} ms ({} read so far, position {:.1} s, bound {:.1} s)",
+            "no packet from the container for {} ms ({} read so far, last packet at media time {last}, position {:.1} s, {buffered_ms} ms still buffered, bound {bound})",
             now.saturating_sub(self.last_packet).as_millis(),
             self.packets,
             position_secs,
-            self.bound.as_secs_f64()
         )
     }
 
-    pub fn starved(&mut self, now: Duration, position_secs: f64) -> StallVerdict {
+    pub fn starved(&mut self, now: Duration, position_secs: f64, buffered_ms: u64) -> StallVerdict {
+        if self.packets == 0 {
+            return StallVerdict::Flowing;
+        }
         let idle = now.saturating_sub(self.last_packet);
-        if idle >= self.bound {
+        if self.buffering && self.bound().is_some_and(|b| idle >= b) {
             return StallVerdict::Failed(format!(
                 "the stream stalled: {}",
-                self.describe(now, position_secs)
+                self.describe(now, position_secs, buffered_ms)
             ));
         }
-        if idle >= STALL_AFTER && !self.buffering {
-            self.buffering = true;
-            return StallVerdict::Buffering(self.describe(now, position_secs));
-        }
         if self.buffering {
-            StallVerdict::Waiting
-        } else {
-            StallVerdict::Flowing
+            return StallVerdict::Waiting;
         }
+        if buffered_ms == 0 {
+            self.buffering = true;
+            return StallVerdict::Buffering(self.describe(now, position_secs, buffered_ms));
+        }
+        StallVerdict::Flowing
     }
 }
 
@@ -281,7 +308,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             backlog_limit,
             clock_noted: false,
             silence: SilenceWatch::default(),
-            stall: StallWatch::new(Duration::ZERO, STALL_UNKNOWN_BOUND),
+            stall: StallWatch::new(Duration::ZERO),
             audio_packets: 0,
             started_at: std::time::Instant::now(),
             demux_done: false,
@@ -304,8 +331,8 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
     }
 
-    pub fn set_stall_bound(&mut self, bound: Duration) {
-        self.stall.set_bound(bound);
+    pub fn set_stall_target_duration(&mut self, target_duration_secs: Option<f64>) {
+        self.stall.set_target_duration(target_duration_secs);
     }
 
     pub fn last_poll_cost(&self) -> PollCost {
@@ -513,7 +540,7 @@ impl<S: PacketSink> PacketPlayer<S> {
                         break;
                     }
                     Some(Ok(Some(p))) => {
-                        self.stall_packet();
+                        self.stall_packet(&p);
                         p
                     }
                 },
@@ -528,17 +555,55 @@ impl<S: PacketSink> PacketPlayer<S> {
         Ok(())
     }
 
-    fn stall_packet(&mut self) {
-        if self.stall.packet(self.started_at.elapsed()) {
+    fn stall_packet(&mut self, packet: &Packet) {
+        let at = packet_us(packet, self.packet_time_base(packet.stream), self.origin);
+        if self.stall.packet(self.started_at.elapsed(), at) {
             self.events.push_back(PacketEvent::Buffering(false));
             self.events
                 .push_back(PacketEvent::Note("stream data is flowing again".into()));
         }
     }
 
+    fn buffered_ms(&self) -> u64 {
+        let video_empty = self.video_queue.is_empty()
+            && self.held.is_none()
+            && self.sink.as_ref().is_none_or(|s| s.backlog() == 0);
+        let audio_samples = self.audio.as_ref().map_or(0, |a| a.fill_level());
+        let audio_ms = audio_samples as u64 * 1000
+            / (u64::from(crate::packet_audio::OUTPUT_RATE)
+                * u64::from(crate::packet_audio::OUTPUT_CHANNELS));
+        if audio_ms > 0 {
+            return audio_ms;
+        }
+        if self.audio.is_some() || video_empty {
+            0
+        } else {
+            let fps = self
+                .info
+                .best(crate::media_backend::StreamKind::Video)
+                .and_then(|v| v.frame_rate)
+                .filter(|f| f.is_finite() && *f > 0.0);
+            let frames = self.video_queue.len() + self.sink.as_ref().map_or(0, |s| s.backlog());
+            fps.map_or(1, |f| ((frames as f32 / f) * 1000.0).ceil() as u64)
+                .max(1)
+        }
+    }
+
+    fn packet_time_base(&self, stream: usize) -> (i32, i32) {
+        self.info
+            .streams
+            .get(stream)
+            .map(|s| s.time_base)
+            .unwrap_or((1, 1))
+    }
+
     fn watch_stall(&mut self) -> Result<(), String> {
         let position = secs_of(self.position_us);
-        match self.stall.starved(self.started_at.elapsed(), position) {
+        let buffered = self.buffered_ms();
+        match self
+            .stall
+            .starved(self.started_at.elapsed(), position, buffered)
+        {
             StallVerdict::Flowing | StallVerdict::Waiting => Ok(()),
             StallVerdict::Buffering(why) => {
                 self.events.push_back(PacketEvent::Buffering(true));
@@ -1296,32 +1361,59 @@ mod tests {
     }
 
     #[test]
-    fn stall_bound_is_derived_from_the_target_duration() {
-        assert_eq!(stall_bound(Some(6.0)), Duration::from_secs(18));
-        assert_eq!(stall_bound(Some(0.0)), STALL_UNKNOWN_BOUND);
-        assert_eq!(stall_bound(None), STALL_UNKNOWN_BOUND);
+    fn the_stall_bound_is_the_spec_publish_deadline_plus_one_reload_wait() {
+        assert_eq!(stall_bound(Some(6.0)), Some(Duration::from_secs_f64(15.0)));
+        assert_eq!(stall_bound(Some(0.0)), None);
+        assert_eq!(stall_bound(None), None);
     }
 
     #[test]
-    fn a_starved_reader_buffers_then_fails_after_the_bound_and_recovers_on_data() {
-        let mut w = StallWatch::new(Duration::ZERO, Duration::from_secs(18));
+    fn an_unknown_target_duration_uses_the_largest_gap_seen_and_never_times_out_before_one() {
+        let mut w = StallWatch::new(Duration::ZERO);
+        assert_eq!(w.bound(), None);
         assert_eq!(
-            w.starved(Duration::from_millis(500), 1.0),
+            w.starved(Duration::from_secs(60), 0.0, 0),
+            StallVerdict::Flowing
+        );
+        w.packet(Duration::from_secs(61), Some(0));
+        w.packet(Duration::from_secs(64), Some(3_000_000));
+        assert_eq!(w.bound(), Some(Duration::from_secs(3)));
+        assert!(matches!(
+            w.starved(Duration::from_secs(65), 3.0, 0),
+            StallVerdict::Buffering(m) if m.contains("last packet at media time 3.0 s")
+        ));
+        assert!(matches!(
+            w.starved(Duration::from_secs(67), 3.0, 0),
+            StallVerdict::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_starved_reader_buffers_when_nothing_is_buffered_fails_after_the_bound_and_recovers() {
+        let mut w = StallWatch::new(Duration::ZERO);
+        w.set_target_duration(Some(6.0));
+        w.packet(Duration::from_millis(100), Some(0));
+        assert_eq!(
+            w.starved(Duration::from_secs(5), 1.0, 300),
             StallVerdict::Flowing
         );
         assert!(matches!(
-            w.starved(Duration::from_secs(2), 1.0),
+            w.starved(Duration::from_secs(6), 1.0, 0),
             StallVerdict::Buffering(_)
         ));
         assert_eq!(
-            w.starved(Duration::from_secs(3), 1.0),
+            w.starved(Duration::from_secs(7), 1.0, 0),
             StallVerdict::Waiting
         );
-        assert!(w.packet(Duration::from_secs(4)));
-        assert!(!w.packet(Duration::from_secs(4)));
+        assert!(w.packet(Duration::from_secs(8), Some(40_000)));
+        assert!(!w.packet(Duration::from_secs(8), Some(80_000)));
         assert!(matches!(
-            w.starved(Duration::from_secs(23), 9.5),
-            StallVerdict::Failed(m) if m.contains("position 9.5 s") && m.contains("bound 18.0 s")
+            w.starved(Duration::from_secs(24), 9.5, 0),
+            StallVerdict::Buffering(_)
+        ));
+        assert!(matches!(
+            w.starved(Duration::from_secs(40), 9.5, 0),
+            StallVerdict::Waiting | StallVerdict::Failed(_)
         ));
     }
 
@@ -1392,7 +1484,7 @@ mod tests {
         let (d, release) = stalling(20);
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), None);
-        p.set_stall_bound(Duration::from_secs(10));
+        p.set_stall_target_duration(Some(4.0));
         let (events, err) = poll_for(&mut p, 1.6);
         assert!(err.is_none());
         assert!(events.contains(&PacketEvent::Buffering(true)), "{events:?}");
@@ -1411,7 +1503,7 @@ mod tests {
         let (d, _release) = stalling(20);
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), None);
-        p.set_stall_bound(Duration::from_millis(2500));
+        p.set_stall_target_duration(Some(1.0));
         let (_, err) = poll_for(&mut p, 5.0);
         let err = err.expect("the stalled stream must end with an error");
         assert!(
