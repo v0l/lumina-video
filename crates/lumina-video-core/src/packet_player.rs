@@ -122,6 +122,13 @@ impl StallWatch {
         self.last_packet = now;
     }
 
+    pub fn restart(&mut self, now: Duration) {
+        *self = StallWatch {
+            spec_bound: self.spec_bound,
+            ..StallWatch::new(now)
+        };
+    }
+
     pub fn packet(&mut self, now: Duration, pts_us: Option<i64>) -> bool {
         if self.packets > 0 && !self.buffering {
             self.longest_gap = self.longest_gap.max(now.saturating_sub(self.last_packet));
@@ -735,6 +742,7 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.audio_ended = self.audio.is_none();
         self.first_presented = self.sink.is_none();
         self.position_us = (secs * 1_000_000.0) as i64;
+        self.stall.restart(self.started_at.elapsed());
         self.events.push_back(PacketEvent::Position(secs));
         self.events.push_back(PacketEvent::Note(format!(
             "seek to {secs:.1} s, decoders reset"
@@ -1365,6 +1373,24 @@ mod tests {
         assert_eq!(stall_bound(Some(6.0)), Some(Duration::from_secs_f64(15.0)));
         assert_eq!(stall_bound(Some(0.0)), None);
         assert_eq!(stall_bound(None), None);
+    }
+
+    #[test]
+    fn a_restart_after_a_seek_waits_for_the_first_packet_before_judging_a_stall() {
+        let mut w = StallWatch::new(Duration::ZERO);
+        w.packet(Duration::from_millis(1), Some(0));
+        w.packet(Duration::from_millis(2), Some(40_000));
+        w.restart(Duration::from_millis(3));
+        for ms in [4, 50, 500] {
+            assert_eq!(
+                w.starved(Duration::from_millis(ms), 3.0, 0),
+                StallVerdict::Flowing
+            );
+        }
+        w.packet(Duration::from_millis(600), Some(3_000_000));
+        assert_eq!(w.bound(), None);
+        w.packet(Duration::from_millis(640), Some(3_040_000));
+        assert_eq!(w.bound(), Some(Duration::from_millis(40)));
     }
 
     #[test]
