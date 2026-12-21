@@ -149,6 +149,7 @@ fn displays() -> Vec<DisplayModes> {
                             scrgb: false,
                         },
                         formats: vec!["Rgb10a2Unorm".into()],
+                        output_now: None,
                     }),
                 ] {
                     out.push(DisplayModes {
@@ -193,6 +194,100 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
         },
         passthrough_routes: vec![],
     }
+}
+
+fn output_in(mode: lumina_video_core::display_probe::OutputMode) -> lumina_video_core::display_probe::OutputNow {
+    use lumina_video_core::display_probe::OutputMode;
+    lumina_video_core::display_probe::OutputNow {
+        name: Some("DP-5".into()),
+        mode,
+        transfer: match mode {
+            OutputMode::Sdr => "sRGB",
+            OutputMode::Pq => "PQ",
+            OutputMode::Hlg => "HLG",
+        }
+        .into(),
+        max_nits: Some(400),
+        reference_nits: Some(203),
+    }
+}
+
+#[test]
+fn hdr_is_sent_only_when_the_compositor_output_is_in_that_hdr_mode_or_was_not_read() {
+    use lumina_video_core::display_probe::OutputMode;
+    let hdr_sources: Vec<VideoSource> = sources()
+        .into_iter()
+        .filter(|v| v.colour.bit_depth >= 10)
+        .collect();
+    assert!(!hdr_sources.is_empty());
+    let gpu = gpus().into_iter().find(|g| g.rgb10a2_surface).unwrap();
+    let decoders = decoder_sets().into_iter().find(|d| d.2).unwrap().1;
+    let mut sent_hdr = 0usize;
+    let mut held_back = 0usize;
+    for caps in [DisplayCaps::hdr10(600.0), DisplayCaps::hlg(600.0)] {
+        for now in [
+            None,
+            Some(OutputMode::Sdr),
+            Some(OutputMode::Pq),
+            Some(OutputMode::Hlg),
+        ] {
+            for v in &hdr_sources {
+                let mut inputs = base(Some(v.clone()));
+                inputs.video_decoders = decoders.clone();
+                inputs.gpu = gpu.clone();
+                inputs.display = DisplayModes {
+                    caps,
+                    surface: Some(SurfaceOffer {
+                        hdr: SurfaceHdr { pq: true, hlg: true, scrgb: false },
+                        formats: vec!["Rgb10a2Unorm".into()],
+                        output_now: now.map(output_in),
+                    }),
+                    refresh_mhz: vec![],
+                    link_bit_depths: vec![8, 10],
+                };
+                let planned = plan(&inputs, &[]);
+                let Some(Ok(video)) = planned.video else {
+                    continue;
+                };
+                let out = video.render.output;
+                let hdr_out = matches!(out, OutputEncoding::Pq | OutputEncoding::Hlg);
+                let matches_mode = match now {
+                    None => true,
+                    Some(OutputMode::Sdr) => false,
+                    Some(OutputMode::Pq) => out == OutputEncoding::Pq,
+                    Some(OutputMode::Hlg) => out == OutputEncoding::Hlg,
+                };
+                assert!(
+                    !hdr_out || matches_mode,
+                    "{out:?} sent to an output in {now:?} mode"
+                );
+                if hdr_out {
+                    sent_hdr += 1;
+                } else if now.is_some() && caps.target != OutputEncoding::Srgb {
+                    held_back += usize::from(planned.rejected.iter().any(|r| {
+                        r.stage == "output" && r.reason.contains("DP-5") && r.reason.contains("mode")
+                    }));
+                }
+            }
+        }
+    }
+    assert!(sent_hdr > 0, "no cell sent HDR at all");
+    assert!(held_back > 0, "no cell named the output mode as the reason");
+}
+
+#[test]
+fn the_window_output_is_found_by_name_and_never_guessed_between_differing_outputs() {
+    use lumina_video_core::display_probe::{output_of_window, OutputMode};
+    let mut hdr = output_in(OutputMode::Pq);
+    hdr.name = Some("HDMI-A-1".into());
+    let both = [output_in(OutputMode::Sdr), hdr.clone()];
+    assert_eq!(output_of_window(&both, Some("HDMI-A-1")), Some(&hdr));
+    assert_eq!(output_of_window(&both, Some("DP-9")), None);
+    assert_eq!(output_of_window(&both, None), None);
+    assert_eq!(output_of_window(&both[..1], None), Some(&both[0]));
+    let same = [output_in(OutputMode::Sdr), output_in(OutputMode::Sdr)];
+    assert_eq!(output_of_window(&same, Some("DP-9")), Some(&same[0]));
+    assert_eq!(output_of_window(&[], Some("DP-5")), None);
 }
 
 #[test]
@@ -398,6 +493,7 @@ fn a_surface_offering_only_bgra8_srgb_plans_sdr_and_names_what_it_offers() {
         surface: Some(SurfaceOffer {
             hdr: SurfaceHdr::default(),
             formats: vec!["Bgra8Unorm SRGB".into()],
+            output_now: None,
         }),
         refresh_mhz: vec![],
         link_bit_depths: vec![10],

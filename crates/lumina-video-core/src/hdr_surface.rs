@@ -9,6 +9,7 @@ pub fn surface_offer(caps: &wgpu::SurfaceCapabilities) -> crate::playback_plan::
             .iter()
             .map(|f| format!("{:?} {:?}", f.format, f.color_spaces))
             .collect(),
+        output_now: None,
     }
 }
 

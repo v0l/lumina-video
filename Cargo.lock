@@ -3021,6 +3021,8 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
+ "wayland-client",
+ "wayland-protocols",
  "webpki-roots 1.0.4",
  "wgpu",
  "wgpu-hal",

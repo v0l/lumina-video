@@ -53,6 +53,8 @@ pub mod decode_attempts;
 #[cfg(target_os = "linux")]
 pub mod gpu_memory;
 pub mod display_probe;
+#[cfg(target_os = "linux")]
+pub mod compositor_output;
 #[cfg(all(
     ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")

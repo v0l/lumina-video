@@ -80,6 +80,41 @@ pub struct SurfaceHdr {
     pub scrgb: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputMode {
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputNow {
+    pub name: Option<String>,
+    pub mode: OutputMode,
+    pub transfer: String,
+    pub max_nits: Option<u32>,
+    pub reference_nits: Option<u32>,
+}
+
+impl OutputNow {
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or("the output")
+    }
+}
+
+pub fn output_of_window<'a>(
+    outputs: &'a [OutputNow],
+    monitor: Option<&str>,
+) -> Option<&'a OutputNow> {
+    let named = monitor.and_then(|m| outputs.iter().find(|o| o.name.as_deref() == Some(m)));
+    match (named, outputs) {
+        (Some(o), _) => Some(o),
+        (None, [only]) => Some(only),
+        (None, [first, rest @ ..]) if rest.iter().all(|o| o.mode == first.mode) => Some(first),
+        _ => None,
+    }
+}
+
 pub fn display_caps(edid: Option<&EdidHdr>, surface: SurfaceHdr) -> DisplayCaps {
     let Some(edid) = edid else {
         return DisplayCaps::sdr();

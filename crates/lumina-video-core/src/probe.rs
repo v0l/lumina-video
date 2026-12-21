@@ -154,6 +154,36 @@ fn gpu_json(a: &wgpu::Adapter, selection: &GpuSelection) -> Value {
     })
 }
 
+fn compositor_outputs_json(unread: &mut Vec<String>) -> Value {
+    #[cfg(target_os = "linux")]
+    let read = crate::compositor_output::read_outputs();
+    #[cfg(not(target_os = "linux"))]
+    let read: Result<Vec<crate::display_probe::OutputNow>, String> =
+        Err("not read on this platform".into());
+    match read {
+        Ok(outputs) => outputs
+            .iter()
+            .map(|o| {
+                json!({
+                    "name": o.name,
+                    "mode": match o.mode {
+                        crate::display_probe::OutputMode::Sdr => "sdr",
+                        crate::display_probe::OutputMode::Pq => "pq",
+                        crate::display_probe::OutputMode::Hlg => "hlg",
+                    },
+                    "transfer": o.transfer,
+                    "max_nits": o.max_nits,
+                    "reference_nits": o.reference_nits,
+                })
+            })
+            .collect(),
+        Err(why) => {
+            unread.push(format!("compositor outputs: {why}"));
+            Value::Null
+        }
+    }
+}
+
 fn display_json(d: &ConnectedDisplay) -> Value {
     json!({
         "connector": d.connector,
@@ -450,6 +480,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
     let sink_rows = sink_rows(&drm, asound);
     let passthrough = passthrough_routes(&displays, &drm, asound, &mut unread);
     let sinks = sinks_json(&mut unread);
+    let compositor_outputs = compositor_outputs_json(&mut unread);
     Report {
         json: json!({
             "gpus": gpus,
@@ -458,6 +489,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
                 "software": software_json(),
             },
             "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
+            "compositor_outputs": compositor_outputs,
             "audio": {
                 "host": audio_host_name(),
                 "sinks": sinks,

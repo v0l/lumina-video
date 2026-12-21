@@ -177,6 +177,7 @@ impl DecoderCaps {
 pub struct SurfaceOffer {
     pub hdr: SurfaceHdr,
     pub formats: Vec<String>,
+    pub output_now: Option<crate::display_probe::OutputNow>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -549,6 +550,27 @@ pub fn output_for_surface(
             reason: format!("{} offers no 10 bit surface", gpu.name),
         });
         return DisplayCaps::sdr();
+    }
+    if let Some(now) = &offer.output_now {
+        use crate::display_probe::OutputMode;
+        let in_that_mode = match caps.target {
+            OutputEncoding::Pq => now.mode == OutputMode::Pq,
+            OutputEncoding::Hlg => now.mode == OutputMode::Hlg,
+            OutputEncoding::ScrgbLinear => now.mode != OutputMode::Sdr,
+            OutputEncoding::Srgb => true,
+        };
+        if !in_that_mode {
+            rejected.push(Rejected {
+                stage: "output",
+                option: format!("{} output", output_name(caps.target)),
+                reason: format!(
+                    "{} is in {} mode now, so the picture is tone mapped; switch the output to HDR to get HDR",
+                    now.label(),
+                    now.transfer
+                ),
+            });
+            return DisplayCaps::sdr();
+        }
     }
     caps
 }
