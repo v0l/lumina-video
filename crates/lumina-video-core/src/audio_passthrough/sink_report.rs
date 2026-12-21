@@ -1,4 +1,6 @@
-use super::{plan_audio, AudioPlan, AudioSource, BitstreamCodec, Carrier, Eld, EldFormat, EldSad};
+use hwmedia::sink::{Bitstream, Eld, EldFormat, EldLayout, OutputKind, Reading, Sink, SinkEntry, SinkReading};
+
+use super::{plan_audio, AudioOutputCaps, AudioPlan, AudioSource, BitstreamCodec, Carrier};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SinkFormat {
@@ -139,49 +141,36 @@ impl PassthroughRoute {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DescriptorDetail {
-    Read,
-    Dropped,
-}
-
 const PREFERRED_SOURCE_RATE: u32 = 48_000;
 
-fn source_rate(sad: &EldSad) -> u32 {
-    if sad.rates_hz.contains(&PREFERRED_SOURCE_RATE) {
+fn source_rate(entry: &SinkEntry) -> u32 {
+    if entry.sample_rates.contains(&PREFERRED_SOURCE_RATE) {
         PREFERRED_SOURCE_RATE
     } else {
-        sad.rates_hz
+        entry
+            .sample_rates
             .first()
             .copied()
             .unwrap_or(PREFERRED_SOURCE_RATE)
     }
 }
 
-fn hdmi_support(
-    format: SinkFormat,
-    sad: Option<&EldSad>,
-    eld: &Eld,
-    detail: DescriptorDetail,
-) -> Support {
+fn hdmi_support(format: SinkFormat, entry: Option<&SinkEntry>, caps: &AudioOutputCaps) -> Support {
     let label = format.label();
-    let Some(sad) = sad else {
+    let Some(entry) = entry else {
         return Support::No(format!(
             "the sink does not list {}",
             format.eld_format().label()
         ));
     };
-    let Some(caps) = eld.caps() else {
-        return Support::No("no sink is connected".into());
-    };
-    let rate = source_rate(sad);
+    let rate = source_rate(entry);
     let source = AudioSource {
         codec: Some(format.codec()),
-        channels: u16::from(sad.max_channels),
+        channels: entry.max_channels,
         sample_rate: rate,
     };
     let carried = matches!(
-        plan_audio(&source, &caps),
+        plan_audio(&source, caps),
         AudioPlan::Passthrough { codec, .. } if codec == format.codec()
     );
     if !carried {
@@ -197,35 +186,35 @@ fn hdmi_support(
     if !format.object_audio() {
         return Support::Yes;
     }
-    match detail {
-        DescriptorDetail::Dropped => Support::Unknown(format!(
-            "the sink lists {} but this reading drops the descriptor byte that flags object audio",
+    match &entry.object_audio {
+        Reading::Read(true) => Support::Yes,
+        Reading::Read(false) => Support::No(format!(
+            "the sink lists {} without the object audio flag",
             format.eld_format().label()
         )),
-        DescriptorDetail::Read if sad.object_audio() => Support::Yes,
-        DescriptorDetail::Read => Support::No(format!(
-            "the sink lists {} without the object audio flag",
+        Reading::Unread(_) => Support::Unknown(format!(
+            "the sink lists {} but this reading drops the descriptor byte that flags object audio",
             format.eld_format().label()
         )),
     }
 }
 
-pub fn hdmi_route(
+fn hdmi_route_of(
     name: &str,
     source: &str,
-    eld: &Eld,
-    detail: DescriptorDetail,
+    entries: &[SinkEntry],
+    pcm_channels: u32,
 ) -> PassthroughRoute {
-    let descriptors = eld.descriptors();
+    let caps = AudioOutputCaps::from_sink_entries(entries);
     let formats = SinkFormat::ALL
         .iter()
         .map(|format| {
-            let sad = descriptors.iter().find(|s| s.format == format.eld_format());
+            let entry = entries.iter().find(|e| e.format == format.eld_format());
             FormatVerdict {
                 format: *format,
-                support: hdmi_support(*format, sad, eld, detail),
-                max_channels: sad.map(|s| s.max_channels),
-                rates_hz: sad.map(|s| s.rates_hz.clone()).unwrap_or_default(),
+                support: hdmi_support(*format, entry, &caps),
+                max_channels: entry.map(|e| u8::try_from(e.max_channels).unwrap_or(u8::MAX)),
+                rates_hz: entry.map(|e| e.sample_rates.clone()).unwrap_or_default(),
             }
         })
         .collect();
@@ -233,8 +222,38 @@ pub fn hdmi_route(
         kind: RouteKind::Hdmi,
         name: name.to_string(),
         source: source.to_string(),
-        pcm_channels: eld.layout().channels(),
+        pcm_channels,
         formats,
+    }
+}
+
+pub fn hdmi_route(name: &str, source: &str, eld: &Eld) -> PassthroughRoute {
+    let entries = match Sink::from_eld(OutputKind::Hdmi, name, source, eld) {
+        Reading::Read(sink) => sink.entries().to_vec(),
+        Reading::Unread(_) => Vec::new(),
+    };
+    hdmi_route_of(name, source, &entries, eld.layout().channels())
+}
+
+pub fn sink_route(sink: &Sink) -> Option<PassthroughRoute> {
+    match sink.kind {
+        OutputKind::Hdmi => {
+            let pcm_channels = sink.entry(EldFormat::Lpcm).map_or(0, |e| {
+                EldLayout::from_channels(u32::from(e.max_channels)).channels()
+            });
+            Some(hdmi_route_of(
+                &sink.name,
+                &sink.source,
+                sink.entries(),
+                pcm_channels,
+            ))
+        }
+        OutputKind::Spdif => {
+            let mut route = spdif_route(&sink.name);
+            route.source = sink.source.clone();
+            Some(route)
+        }
+        _ => None,
     }
 }
 
@@ -276,92 +295,64 @@ pub fn spdif_route(name: &str) -> PassthroughRoute {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlatformAudio {
-    pub codec: String,
-    pub max_channels: u16,
-    pub sample_rates: Vec<u32>,
-    pub unverified: Option<String>,
-    pub object_audio: Option<bool>,
-}
+pub type PlatformAudio = hwmedia::CodecCaps;
+pub type PlatformOutput = SinkReading;
 
-impl PlatformAudio {
-    pub fn new(
-        codec: &str,
-        max_channels: u16,
-        sample_rates: &[u32],
-        unverified: Option<&str>,
-        object_audio: Option<bool>,
-    ) -> PlatformAudio {
-        PlatformAudio {
-            codec: codec.to_string(),
-            max_channels,
-            sample_rates: sample_rates.to_vec(),
-            unverified: unverified.map(str::to_string),
-            object_audio,
-        }
+fn output_label(output: &PlatformOutput) -> String {
+    match output {
+        Reading::Unread(why) => format!("not read ({why})"),
+        Reading::Read(sink) => match sink.entries() {
+            [] => sink.name.clone(),
+            entries => format!(
+                "{}: {}",
+                sink.name,
+                entries
+                    .iter()
+                    .map(|e| e.format.short_label())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        },
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PlatformOutput {
-    Unread(String),
-    Speakers(String),
-    Hdmi { name: String, eld: Eld, object_audio: Option<bool> },
-    Spdif(String),
-    NoBitstream(String),
-}
-
-impl PlatformOutput {
-    pub fn label(&self) -> String {
-        match self {
-            PlatformOutput::Unread(why) => format!("not read ({why})"),
-            PlatformOutput::Speakers(n) | PlatformOutput::Spdif(n) | PlatformOutput::NoBitstream(n) => {
-                n.clone()
-            }
-            PlatformOutput::Hdmi { name, eld, .. } => format!("{name}: {}", eld.accepts_summary()),
+fn output_verdict(output: &PlatformOutput, format: SinkFormat) -> Support {
+    let sink = match output {
+        Reading::Unread(why) => {
+            return Support::Unknown(format!("the active sound output was not read: {why}"))
         }
-    }
-
-    fn verdict(&self, format: SinkFormat) -> Support {
-        match self {
-            PlatformOutput::Unread(why) => {
-                Support::Unknown(format!("the active sound output was not read: {why}"))
+        Reading::Read(sink) => sink,
+    };
+    match (&sink.bitstream, &sink.kind) {
+        (Bitstream::Absent(_), _) => Support::No(format!(
+            "the sound output is {}, which takes no bitstream",
+            sink.name
+        )),
+        (Bitstream::Unread(_), OutputKind::Spdif) => spdif_route(&sink.name)
+            .verdict(format)
+            .map(|v| v.support.clone())
+            .unwrap_or_else(|| Support::No("no verdict".into())),
+        (Bitstream::Unread(why), _) => Support::Unknown(format!(
+            "the sound output {} does not say what it accepts: {why}",
+            sink.name
+        )),
+        (Bitstream::Listed(entries), _) => {
+            let Some(entry) = entries.iter().find(|e| e.format == format.eld_format()) else {
+                return Support::No(format!(
+                    "the receiver does not list {}",
+                    format.eld_format().label()
+                ));
+            };
+            if !format.object_audio() {
+                return Support::Yes;
             }
-            PlatformOutput::Speakers(name) | PlatformOutput::NoBitstream(name) => {
-                Support::No(format!("the sound output is {name}, which takes no bitstream"))
-            }
-            PlatformOutput::Spdif(name) => {
-                let spdif = spdif_route(name);
-                spdif
-                    .verdict(format)
-                    .map(|v| v.support.clone())
-                    .unwrap_or_else(|| Support::No("no verdict".into()))
-            }
-            PlatformOutput::Hdmi { eld, object_audio, .. } => {
-                let sad = eld
-                    .descriptors()
-                    .into_iter()
-                    .find(|s| s.format == format.eld_format());
-                let Some(sad) = sad else {
-                    return Support::No(format!(
-                        "the receiver does not list {}",
-                        format.eld_format().label()
-                    ));
-                };
-                if !format.object_audio() {
-                    return Support::Yes;
-                }
-                if !sad.object_audio() {
-                    return Support::No(format!(
-                        "the receiver lists {} without the object audio flag",
-                        format.eld_format().label()
-                    ));
-                }
-                match object_audio {
-                    Some(false) => Support::No("the TV reports its link has no object audio".into()),
-                    _ => Support::Yes,
-                }
+            match &entry.object_audio {
+                Reading::Read(true) => Support::Yes,
+                Reading::Read(false) => Support::No(format!(
+                    "the receiver lists {} without object audio",
+                    format.eld_format().label()
+                )),
+                Reading::Unread(why) => Support::Unknown(why.clone()),
             }
         }
     }
@@ -383,7 +374,7 @@ pub fn platform_route(name: &str, offered: &[PlatformAudio]) -> PassthroughRoute
     platform_route_to(
         name,
         offered,
-        &PlatformOutput::Unread("the platform did not say".into()),
+        &Reading::Unread("the platform did not say".into()),
     )
 }
 
@@ -394,7 +385,7 @@ pub fn platform_route_to(
 ) -> PassthroughRoute {
     let listed = offered
         .iter()
-        .map(|o| o.codec.as_str())
+        .map(|o| o.codec.name())
         .collect::<Vec<_>>()
         .join(", ");
     let formats = SinkFormat::ALL
@@ -402,7 +393,7 @@ pub fn platform_route_to(
         .map(|format| {
             let entry = offered
                 .iter()
-                .find(|o| BitstreamCodec::from_codec_name(&o.codec, None) == Some(format.codec()));
+                .find(|o| BitstreamCodec::from_codec_name(o.codec.name(), None) == Some(format.codec()));
             let pipeline = match entry {
                 None => Support::No(format!(
                     "the platform pipeline takes only: {}",
@@ -425,7 +416,7 @@ pub fn platform_route_to(
                 },
             };
             let support = if entry.is_some() {
-                both(pipeline, output.verdict(*format))
+                both(pipeline, output_verdict(output, *format))
             } else {
                 pipeline
             };
@@ -442,10 +433,10 @@ pub fn platform_route_to(
     PassthroughRoute {
         kind: RouteKind::Platform,
         name: name.to_string(),
-        source: format!("the platform decoder list and the sound output ({})", output.label()),
+        source: format!("the platform decoder list and the sound output ({})", output_label(output)),
         pcm_channels: offered
             .iter()
-            .filter(|o| o.codec.starts_with("pcm"))
+            .filter(|o| o.codec.name().starts_with("pcm"))
             .map(|o| u32::from(o.max_channels))
             .max()
             .unwrap_or(0),
@@ -453,20 +444,3 @@ pub fn platform_route_to(
     }
 }
 
-const SPDIF_NAME_MARKS: [&str; 4] = ["digital", "s/pdif", "spdif", "iec958"];
-
-pub fn spdif_devices(proc_asound_pcm: &str) -> Vec<String> {
-    proc_asound_pcm
-        .lines()
-        .filter_map(|line| {
-            let (id, rest) = line.split_once(": ")?;
-            let name = rest.split(" : ").next()?.trim();
-            let playback = line.contains("playback");
-            let lower = name.to_lowercase();
-            let digital = SPDIF_NAME_MARKS.iter().any(|m| lower.contains(m));
-            let (card, device) = id.split_once('-')?;
-            let (card, device) = (card.parse::<u32>().ok()?, device.parse::<u32>().ok()?);
-            (playback && digital).then(|| format!("hw:{card},{device} {name}"))
-        })
-        .collect()
-}

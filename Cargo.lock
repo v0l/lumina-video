@@ -2318,18 +2318,21 @@ dependencies = [
 [[package]]
 name = "hwmedia"
 version = "0.1.0"
-source = "git+https://github.com/v0l/hwmedia?rev=870b4859c3f8325844265df812a505f9a471b043#870b4859c3f8325844265df812a505f9a471b043"
+source = "git+https://github.com/v0l/hwmedia?rev=310e03ce525df431742cee133a106ab009f40ab3#310e03ce525df431742cee133a106ab009f40ab3"
 dependencies = [
  "ash",
  "cudarc",
+ "jni 0.21.1",
  "js-sys",
  "kodecs-nvenc",
  "libc",
  "libloading 0.9.1",
  "log",
+ "ndk-context",
  "ndk-sys",
  "objc2 0.6.5",
  "objc2-audio-toolbox",
+ "objc2-core-audio",
  "objc2-core-audio-types",
  "objc2-core-foundation",
  "objc2-core-media",

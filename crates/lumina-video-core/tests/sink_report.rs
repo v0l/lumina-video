@@ -1,7 +1,10 @@
 use lumina_video_core::audio_passthrough::{
-    hdmi_route, platform_route, platform_route_to, spdif_devices, spdif_route, DescriptorDetail,
-    Eld, EldFormat, EldSad, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
+    hdmi_route, platform_route, platform_route_to, sink_route, spdif_route, DescriptorDetail,
+    Eld, EldFormat, EldSad, RouteKind, SinkFormat, Support,
 };
+#[path = "sink_support/mod.rs"]
+mod sink_support;
+use sink_support::platform_audio;
 
 const ALL_RATES: [u32; 7] = [32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 const JOC: u8 = 0x01;
@@ -88,7 +91,7 @@ fn the_descriptors_of_a_real_marantz_receiver_and_a_real_lg_tv_take_every_format
     ];
     for (name, sads, speakers, pcm_channels) in sinks {
         let eld = Eld::from_edid(&edid_from_sad_bytes(sads, speakers, name)).unwrap();
-        let route = hdmi_route("HDMI-A-1", "EDID", &eld, DescriptorDetail::Read);
+        let route = hdmi_route("HDMI-A-1", "EDID", &eld);
         assert_eq!(route.pcm_channels, pcm_channels, "{name}");
         for f in SinkFormat::ALL {
             assert_eq!(word(&route, f), "yes", "{name} {f:?}");
@@ -102,7 +105,7 @@ fn an_edid_from_an_atmos_receiver_reports_dd_dts_and_all_three_object_formats() 
     let eld = Eld::from_edid(&edid).expect("audio block");
     assert_eq!(eld.monitor_name, "AV RECEIVER");
     assert_eq!(eld.speaker_channels(), 8);
-    let route = hdmi_route("HDMI-A-1", "EDID", &eld, DescriptorDetail::Read);
+    let route = hdmi_route("HDMI-A-1", "EDID", &eld);
     assert_eq!(route.kind, RouteKind::Hdmi);
     assert_eq!(route.pcm_channels, 8);
     assert_eq!(route.accepted(), SinkFormat::ALL.to_vec());
@@ -123,7 +126,7 @@ fn a_tv_that_lists_dd_plus_without_the_joc_flag_is_dd_plus_and_not_atmos() {
         }
     }
     let eld = Eld::from_edid(&edid_with(&sads, 0x01, "TV")).unwrap();
-    let route = hdmi_route("HDMI-A-1", "EDID", &eld, DescriptorDetail::Read);
+    let route = hdmi_route("HDMI-A-1", "EDID", &eld);
     assert_eq!(word(&route, SinkFormat::DolbyDigitalPlus), "yes");
     for f in [
         SinkFormat::DolbyAtmosDdPlus,
@@ -136,8 +139,9 @@ fn a_tv_that_lists_dd_plus_without_the_joc_flag_is_dd_plus_and_not_atmos() {
 
 #[test]
 fn the_alsa_eld_text_drops_the_object_audio_byte_so_atmos_reads_unknown_not_no() {
-    let eld = Eld::from_descriptors("AVR", true, 0x4f, 0, &atmos_receiver());
-    let route = hdmi_route("hw:0,3", "ALSA ELD", &eld, DescriptorDetail::Dropped);
+    let mut eld = Eld::from_descriptors("AVR", true, 0x4f, 0, &atmos_receiver());
+    eld.detail = DescriptorDetail::Dropped;
+    let route = hdmi_route("hw:0,3", "ALSA ELD", &eld);
     assert_eq!(word(&route, SinkFormat::DolbyDigital), "yes");
     assert_eq!(word(&route, SinkFormat::DolbyTrueHd), "yes");
     for f in [
@@ -174,7 +178,7 @@ fn every_sink_in_the_generated_space_gets_a_verdict_and_a_reason_for_each_format
                     }
                 }
                 let eld = Eld::from_edid(&edid_with(&sads, 0x4f, "X")).unwrap();
-                let route = hdmi_route("c", "EDID", &eld, DescriptorDetail::Read);
+                let route = hdmi_route("c", "EDID", &eld);
                 assert_eq!(route.formats.len(), SinkFormat::ALL.len());
                 for v in &route.formats {
                     cells += 1;
@@ -234,28 +238,28 @@ fn spdif_carries_the_core_formats_only_and_says_the_receiver_cannot_be_read() {
 }
 
 #[test]
-fn spdif_outputs_are_found_in_the_alsa_pcm_list_by_name() {
-    let pcm = "00-03: HDMI 0 : HDMI 0 : playback 1\n\
-               01-00: ALC1220 Analog : ALC1220 Analog : playback 1 : capture 1\n\
-               01-01: ALC1220 Digital : ALC1220 Digital : playback 1\n\
-               02-00: USB Audio : USB Audio : capture 1\n\
-               03-02: IEC958 In : IEC958 In : capture 1\n";
-    assert_eq!(
-        spdif_devices(pcm),
-        vec!["hw:1,1 ALC1220 Digital".to_string()]
-    );
-    assert!(spdif_devices("").is_empty());
+fn a_spdif_sink_reading_becomes_a_spdif_route_with_its_own_source() {
+    let sink = hwmedia::sink::Sink {
+        name: "ALC1220 Digital".into(),
+        kind: hwmedia::sink::OutputKind::Spdif,
+        source: "/proc/asound/pcm hw:1,1".into(),
+        bitstream: hwmedia::sink::Bitstream::Unread("not listed".into()),
+    };
+    let route = sink_route(&sink).expect("a route");
+    assert_eq!(route.kind, RouteKind::Spdif);
+    assert_eq!(route.name, "ALC1220 Digital");
+    assert_eq!(route.source, "/proc/asound/pcm hw:1,1");
+    let analogue = hwmedia::sink::Sink {
+        kind: hwmedia::sink::OutputKind::Speakers,
+        bitstream: hwmedia::sink::Bitstream::Absent("analogue".into()),
+        ..sink
+    };
+    assert!(sink_route(&analogue).is_none());
 }
 
 #[test]
 fn a_platform_that_takes_only_pcm_refuses_every_bitstream_with_what_it_does_take() {
-    let pcm_only = [PlatformAudio {
-        codec: "pcm_s16le".into(),
-        max_channels: 6,
-        sample_rates: vec![48_000],
-        unverified: None,
-        object_audio: None,
-    }];
+    let pcm_only = [platform_audio("pcm_s16le", 6, &[48_000], None, None)];
     let route = platform_route("webOS Starfish", &pcm_only);
     assert_eq!(route.pcm_channels, 6);
     for f in SinkFormat::ALL {
@@ -267,24 +271,18 @@ fn a_platform_that_takes_only_pcm_refuses_every_bitstream_with_what_it_does_take
     }
     let with_ddp = [
         pcm_only[0].clone(),
-        PlatformAudio {
-            codec: "eac3".into(),
-            max_channels: 8,
-            sample_rates: vec![48_000],
-            unverified: None,
-            object_audio: None,
-        },
+        platform_audio("eac3", 8, &[48_000], None, None),
     ];
-    let earc = PlatformOutput::Hdmi {
-        name: "external_arc".into(),
-        eld: Eld::from_descriptors("avr", true, 0x4f, 0, &[]),
-        object_audio: None,
-    };
+    let earc = sink_support::hdmi(
+        "external_arc",
+        &Eld::from_descriptors("avr", true, 0x4f, 0, &[]),
+        None,
+    );
     let unread = platform_route("tv", &with_ddp);
     assert!(unread.accepted().is_empty());
     assert!(word(&unread, SinkFormat::DolbyDigitalPlus).contains("sound output was not read"));
     let no_sads = platform_route_to("tv", &with_ddp, &earc);
-    assert!(word(&no_sads, SinkFormat::DolbyDigitalPlus).starts_with("no: the receiver does not list"));
+    assert!(word(&no_sads, SinkFormat::DolbyDigitalPlus).starts_with("unknown: the sound output external_arc"));
     let route = platform_route_to("tv", &with_ddp, &c4_earc());
     assert_eq!(route.accepted(), vec![SinkFormat::DolbyDigitalPlus]);
     assert!(word(&route, SinkFormat::DolbyAtmosDdPlus).starts_with("unknown: "));
@@ -305,28 +303,18 @@ const C4_EARC_SADS: [[u8; 3]; 11] = [
     [0x5f, 0x7e, 0x03],
 ];
 
-fn c4_earc() -> PlatformOutput {
-    PlatformOutput::Hdmi {
-        name: "external_arc".into(),
-        eld: Eld {
-            monitor_name: "eARC".into(),
-            connected: true,
-            sads: C4_EARC_SADS.concat(),
-            speakers: 0,
-            audio_sync_delay_ms: 0,
-        },
-        object_audio: Some(true),
-    }
+fn c4_earc() -> hwmedia::sink::SinkReading {
+    sink_support::hdmi(
+        "external_arc",
+        &Eld::from_sad_bytes("eARC", C4_EARC_SADS.concat()),
+        Some(true),
+    )
 }
 
 #[test]
 fn the_c4_passes_dd_ddp_atmos_and_dts_only_when_its_pipeline_and_receiver_both_take_them() {
-    let entry = |codec: &str, ch, atmos| PlatformAudio {
-        codec: codec.into(),
-        max_channels: ch,
-        sample_rates: vec![32_000, 44_100, 48_000],
-        unverified: None,
-        object_audio: atmos,
+    let entry = |codec: &str, ch, atmos| {
+        platform_audio(codec, ch, &[32_000, 44_100, 48_000], None, atmos)
     };
     let c4 = [
         entry("pcm_s16le", 2, None),
@@ -345,10 +333,12 @@ fn the_c4_passes_dd_ddp_atmos_and_dts_only_when_its_pipeline_and_receiver_both_t
         ]
     );
     assert!(word(&route, SinkFormat::DolbyTrueHd).contains("takes only: pcm_s16le, ac3, eac3, dts"));
-    let speakers = platform_route_to("tv", &c4, &PlatformOutput::Speakers("tv_speaker".into()));
+    let speakers = platform_route_to("tv", &c4, &sink_support::speakers("tv_speaker"));
     assert!(speakers.accepted().is_empty());
     assert!(word(&speakers, SinkFormat::DolbyDigital).contains("tv_speaker, which takes no bitstream"));
-    let optical = platform_route_to("tv", &c4, &PlatformOutput::Spdif("external_optical".into()));
+    let bluetooth = platform_route_to("tv", &c4, &sink_support::no_bitstream("bt_soundbar"));
+    assert!(bluetooth.accepted().is_empty());
+    let optical = platform_route_to("tv", &c4, &sink_support::spdif("external_optical"));
     assert!(word(&optical, SinkFormat::DolbyDigitalPlus).starts_with("no: "));
     assert!(word(&optical, SinkFormat::DolbyDigital).starts_with("unknown: "));
 }
@@ -367,6 +357,11 @@ fn the_report_reads_the_connector_edid_first_and_the_alsa_eld_only_without_one()
     std::fs::write(
         connector.join("edid"),
         edid_with(&atmos_receiver(), 0x4f, "AVR"),
+    )
+    .unwrap();
+    std::fs::write(
+        asound.join("cards"),
+        " 0 [HDMI          ]: HDA-Intel - HDA NVidia\n                      HDA NVidia at 0x1\n 1 [PCH           ]: HDA-Intel - HDA Intel PCH\n                      HDA Intel PCH at 0x2\n",
     )
     .unwrap();
     std::fs::write(
@@ -408,7 +403,21 @@ fn the_report_reads_the_connector_edid_first_and_the_alsa_eld_only_without_one()
 
     std::fs::write(connector.join("status"), "disconnected\n").unwrap();
     let eld_only = passthrough_report(&drm, &asound).json;
-    assert_eq!(eld_only["passthrough"][0]["read_from"], "the ALSA ELD text");
+    assert_eq!(supported(&eld_only, 0, "Dolby Digital Plus"), "yes");
+    assert_eq!(
+        supported(&eld_only, 0, "Dolby Atmos (Dolby Digital Plus)"),
+        "yes"
+    );
+    assert!(eld_only["passthrough"][0]["read_from"]
+        .as_str()
+        .unwrap()
+        .contains("eld#0.0 and "));
+    std::fs::remove_file(connector.join("edid")).unwrap();
+    let eld_only = passthrough_report(&drm, &asound).json;
+    assert!(eld_only["passthrough"][0]["read_from"]
+        .as_str()
+        .unwrap()
+        .ends_with("eld#0.0"));
     assert_eq!(supported(&eld_only, 0, "Dolby Digital Plus"), "yes");
     assert_eq!(
         supported(&eld_only, 0, "Dolby Atmos (Dolby Digital Plus)"),

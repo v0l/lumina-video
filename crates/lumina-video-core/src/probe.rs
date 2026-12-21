@@ -205,15 +205,7 @@ fn platform_audio() -> Vec<crate::audio_passthrough::PlatformAudio> {
                 && e.media == hwmedia::Media::Audio
                 && e.output.present.is_some()
         })
-        .map(|e| {
-            crate::audio_passthrough::PlatformAudio::new(
-                e.codec.name(),
-                e.max_channels,
-                &e.sample_rates,
-                e.unverified.as_deref(),
-                e.object_audio,
-            )
-        })
+        .cloned()
         .collect()
 }
 
@@ -254,7 +246,7 @@ pub fn passthrough_table(report: &Report) -> String {
 
 pub fn passthrough_report(drm_dir: &Path, asound: &Path) -> Report {
     let mut unread = Vec::new();
-    let routes = passthrough_routes(&connected_displays(drm_dir), asound, &mut unread);
+    let routes = passthrough_routes(&connected_displays(drm_dir), drm_dir, asound, &mut unread);
     Report {
         json: json!({ "passthrough": routes, "unread": unread }),
     }
@@ -262,10 +254,11 @@ pub fn passthrough_report(drm_dir: &Path, asound: &Path) -> Report {
 
 fn passthrough_routes(
     displays: &[ConnectedDisplay],
+    drm: &Path,
     asound: &Path,
     unread: &mut Vec<String>,
 ) -> Vec<Value> {
-    detected_routes(displays, asound, unread)
+    detected_routes(displays, drm, asound, unread)
         .iter()
         .map(route_json)
         .collect()
@@ -273,46 +266,35 @@ fn passthrough_routes(
 
 pub fn detected_routes(
     displays: &[ConnectedDisplay],
+    drm: &Path,
     asound: &Path,
     unread: &mut Vec<String>,
 ) -> Vec<crate::audio_passthrough::PassthroughRoute> {
     use crate::audio_passthrough::{
-        hdmi_route, platform_route, spdif_devices, spdif_route, DescriptorDetail, Eld,
+        hdmi_route, platform_route, sink_route, OutputKind, SinkReading,
     };
     let mut routes = Vec::new();
     for d in displays {
         match &d.audio {
-            Some(eld) => routes.push(hdmi_route(
-                &d.connector,
-                "the connector EDID",
-                eld,
-                DescriptorDetail::Read,
-            )),
+            Some(eld) => routes.push(hdmi_route(&d.connector, "the connector EDID", eld)),
             None => unread.push(format!(
                 "passthrough: {} has no audio block in its EDID",
                 d.connector
             )),
         }
     }
-    if routes.is_empty() {
-        for path in eld_files(asound) {
-            let Some(eld) = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| Eld::parse_proc(&t))
-                .filter(|e| e.connected)
-            else {
-                continue;
-            };
-            routes.push(hdmi_route(
-                &path.display().to_string(),
-                "the ALSA ELD text",
-                &eld,
-                DescriptorDetail::Dropped,
-            ));
+    let hdmi_from_displays = !routes.is_empty();
+    for reading in sink_readings(drm, asound) {
+        match reading {
+            SinkReading::Read(sink) => {
+                if sink.kind == OutputKind::Hdmi && hdmi_from_displays {
+                    continue;
+                }
+                routes.extend(sink_route(&sink));
+            }
+            SinkReading::Unread(_) => {}
         }
     }
-    let pcm = std::fs::read_to_string(asound.join("pcm")).unwrap_or_default();
-    routes.extend(spdif_devices(&pcm).iter().map(|name| spdif_route(name)));
     let platform = platform_audio();
     if !platform.is_empty() {
         routes.push(platform_route("platform", &platform));
@@ -325,46 +307,14 @@ pub fn detected_routes(
     routes
 }
 
-fn eld_files(asound: &Path) -> Vec<std::path::PathBuf> {
-    let Ok(cards) = std::fs::read_dir(asound) else {
-        return Vec::new();
-    };
-    let mut files: Vec<std::path::PathBuf> = cards
-        .flatten()
-        .filter(|c| c.file_name().to_string_lossy().starts_with("card"))
-        .flat_map(|c| std::fs::read_dir(c.path()).into_iter().flatten().flatten())
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("eld#"))
-        })
-        .collect();
-    files.sort();
-    files
+fn sink_readings(drm: &Path, asound: &Path) -> Vec<crate::audio_passthrough::SinkReading> {
+    hwmedia::sink::read_asound(&hwmedia::sink::LinuxPaths { asound, drm })
 }
 
-fn eld_rows(asound: &Path) -> Vec<Value> {
-    eld_files(asound)
-        .into_iter()
-        .filter_map(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            let eld = crate::audio_passthrough::Eld::parse_proc_text(&text);
-            Some(json!({
-                "file": path.display().to_string(),
-                "connected": crate::audio_passthrough::Eld::proc_monitor_present(&text).unwrap_or(eld.connected),
-                "eld_valid": eld.connected,
-                "monitor": eld.monitor_name,
-                "formats": eld
-                    .descriptors()
-                    .iter()
-                    .map(|s| json!({
-                        "format": s.format.label(),
-                        "max_channels": s.max_channels,
-                        "rates_hz": s.rates_hz,
-                    }))
-                    .collect::<Vec<_>>(),
-            }))
-        })
+fn sink_rows(drm: &Path, asound: &Path) -> Vec<Value> {
+    sink_readings(drm, asound)
+        .iter()
+        .filter_map(|reading| serde_json::from_str(&hwmedia::sink::json(reading)).ok())
         .collect()
 }
 
@@ -496,12 +446,9 @@ pub fn caps(options: &ProbeOptions) -> Report {
             drm.display()
         ));
     }
-    let asound = Path::new("/proc/asound");
-    let elds = eld_rows(asound);
-    if elds.is_empty() {
-        unread.push(format!("passthrough: no ELD under {}", asound.display()));
-    }
-    let passthrough = passthrough_routes(&displays, asound, &mut unread);
+    let asound = Path::new(hwmedia::sink::ASOUND_DIR);
+    let sink_rows = sink_rows(&drm, asound);
+    let passthrough = passthrough_routes(&displays, &drm, asound, &mut unread);
     let sinks = sinks_json(&mut unread);
     Report {
         json: json!({
@@ -514,7 +461,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
             "audio": {
                 "host": audio_host_name(),
                 "sinks": sinks,
-                "eld": elds,
+                "sink_readings": sink_rows,
                 "passthrough": passthrough,
             },
             "unread": unread,
@@ -658,8 +605,8 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let asound = options
         .asound_dir
         .clone()
-        .unwrap_or_else(|| "/proc/asound".into());
-    let passthrough_routes = detected_routes(&connected_displays(&drm), &asound, &mut notes);
+        .unwrap_or_else(|| hwmedia::sink::ASOUND_DIR.into());
+    let passthrough_routes = detected_routes(&connected_displays(&drm), &drm, &asound, &mut notes);
     #[cfg(feature = "hwmedia")]
     let (decoders, decoders_not_offered) = {
         let (caps, absent) = crate::capabilities::hwmedia_backend_report();

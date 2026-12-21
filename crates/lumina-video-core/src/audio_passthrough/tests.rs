@@ -632,7 +632,7 @@ fn a_stereo_monitor_eld_from_proc_gives_stereo_pcm_only() {
     assert!(eld.connected);
     assert_eq!(eld.monitor_name, "DP MONITOR");
     assert_eq!(eld.sads, vec![(1 << 3) | 1, 0x07, 0]);
-    let caps = eld.caps().unwrap();
+    let caps = AudioOutputCaps::from_eld(&eld).unwrap();
     assert_eq!(caps.pcm_layouts, vec![ChannelLayout::Stereo]);
     assert_eq!(caps.pcm_rates, vec![32_000, 44_100, 48_000]);
     assert!(caps.passthrough.is_empty());
@@ -652,7 +652,7 @@ fn a_stereo_monitor_eld_from_proc_gives_stereo_pcm_only() {
 
 #[test]
 fn a_receiver_eld_from_proc_lists_every_bitstream() {
-    let caps = Eld::parse_proc_text(RECEIVER_ELD).caps().unwrap();
+    let caps = AudioOutputCaps::from_eld(&Eld::parse_proc_text(RECEIVER_ELD)).unwrap();
     assert_eq!(caps.pcm_layouts.last(), Some(&ChannelLayout::Surround71));
     assert_eq!(caps.max_carrier_rate, 192_000);
     assert!(caps.hbr);
@@ -671,7 +671,7 @@ fn a_receiver_eld_from_proc_lists_every_bitstream() {
 fn an_unplugged_port_has_no_caps() {
     let eld = Eld::parse_proc_text("monitor_present\t\t0\neld_valid\t\t0\n");
     assert!(!eld.connected);
-    assert_eq!(eld.caps(), None);
+    assert_eq!(AudioOutputCaps::from_eld(&eld), None);
 }
 
 #[test]
@@ -692,7 +692,7 @@ fn a_binary_eld_gives_its_name_and_descriptors() {
     assert_eq!(parsed.monitor_name, "AVR");
     assert_eq!(parsed.sads, sads);
     assert_eq!(
-        parsed.caps().unwrap().passthrough,
+        AudioOutputCaps::from_eld(&parsed).unwrap().passthrough,
         vec![BitstreamCodec::Eac3]
     );
     assert_eq!(Eld::parse_binary(&eld[..10]), None);

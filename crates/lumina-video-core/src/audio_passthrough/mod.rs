@@ -1,6 +1,5 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod bitstream;
-mod eld;
 pub mod framing;
 mod iec61937;
 mod sink_report;
@@ -21,12 +20,14 @@ pub use bitstream::{
     source_of, BitstreamReader, CompressedFrame, PassthroughError, PassthroughPlayer,
     PassthroughSink, Pump, SinkError, CODEC_CHANGE_PAUSE, SEEK_PAUSE,
 };
-pub use eld::{Eld, EldFormat, EldLayout, EldSad};
+use hwmedia::sink::{Reading, Sink, SinkEntry};
+pub use hwmedia::sink::{
+    DescriptorDetail, Eld, EldFormat, EldLayout, EldSad, OutputKind, SinkReading,
+};
 pub use framing::FramingError;
 pub use iec61937::{Iec61937Packer, PackError};
 pub use sink_report::{
-    hdmi_route, platform_route, platform_route_to, spdif_devices, spdif_route, DescriptorDetail,
-    FormatVerdict, PassthroughRoute, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
+    hdmi_route, platform_route, platform_route_to, sink_route, spdif_route, FormatVerdict, PassthroughRoute, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
     SPDIF_CHANNELS, SPDIF_MAX_CARRIER_HZ,
 };
 
@@ -107,32 +108,30 @@ impl Default for AudioOutputCaps {
     }
 }
 
-const SAD_LPCM: u8 = 1;
-const SAD_AC3: u8 = 2;
-const SAD_DTS: u8 = 7;
-const SAD_EAC3: u8 = 10;
-const SAD_DTS_HD: u8 = 11;
-const SAD_MAT: u8 = 12;
-
-const SAD_RATES: [u32; 7] = [32_000, 44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
-
 impl AudioOutputCaps {
     pub fn from_short_audio_descriptors(sads: &[u8]) -> Self {
+        let eld = Eld::from_sad_bytes("", sads.to_vec());
+        match Sink::from_eld(OutputKind::Hdmi, "", "", &eld) {
+            Reading::Read(sink) => Self::from_sink_entries(sink.entries()),
+            Reading::Unread(_) => Self::from_sink_entries(&[]),
+        }
+    }
+
+    pub fn from_eld(eld: &Eld) -> Option<Self> {
+        eld.connected
+            .then(|| Self::from_short_audio_descriptors(&eld.sads))
+    }
+
+    pub fn from_sink_entries(entries: &[SinkEntry]) -> Self {
         let mut caps = Self {
             pcm_layouts: Vec::new(),
             ..Self::default()
         };
-        for [head, rates, _] in sads.as_chunks::<3>().0.iter().copied() {
-            let coding = (head >> 3) & 0x0f;
-            let channels = u16::from(head & 0x07) + 1;
-            let rate_list: Vec<u32> = SAD_RATES
-                .iter()
-                .enumerate()
-                .filter(|(bit, _)| rates & (1 << bit) != 0)
-                .map(|(_, r)| *r)
-                .collect();
-            match coding {
-                SAD_LPCM => {
+        for entry in entries {
+            let channels = entry.max_channels;
+            let rate_list = &entry.sample_rates;
+            match entry.format {
+                EldFormat::Lpcm => {
                     let top = ChannelLayout::largest_within(channels);
                     for layout in [
                         ChannelLayout::Stereo,
@@ -143,7 +142,7 @@ impl AudioOutputCaps {
                             caps.pcm_layouts.push(layout);
                         }
                     }
-                    for rate in &rate_list {
+                    for rate in rate_list {
                         if !caps.pcm_rates.contains(rate) {
                             caps.pcm_rates.push(*rate);
                         }
@@ -153,21 +152,21 @@ impl AudioOutputCaps {
                         caps.hbr = true;
                     }
                 }
-                SAD_AC3 => caps.add_passthrough(BitstreamCodec::Ac3),
-                SAD_DTS => caps.add_passthrough(BitstreamCodec::Dts),
-                SAD_EAC3 => {
+                EldFormat::Ac3 => caps.add_passthrough(BitstreamCodec::Ac3),
+                EldFormat::Dts => caps.add_passthrough(BitstreamCodec::Dts),
+                EldFormat::Eac3 => {
                     caps.add_passthrough(BitstreamCodec::Eac3);
-                    for rate in &rate_list {
+                    for rate in rate_list {
                         if let Some(carrier) = Carrier::for_codec(BitstreamCodec::Eac3, *rate) {
                             caps.max_carrier_rate = caps.max_carrier_rate.max(carrier.sample_rate);
                         }
                     }
                 }
-                SAD_DTS_HD => {
+                EldFormat::DtsHd => {
                     caps.add_passthrough(BitstreamCodec::DtsHd);
                     caps.hbr = true;
                 }
-                SAD_MAT => {
+                EldFormat::TrueHd => {
                     caps.add_passthrough(BitstreamCodec::TrueHd);
                     caps.hbr = true;
                 }

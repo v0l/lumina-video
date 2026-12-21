@@ -168,7 +168,7 @@ fn proc_eld_files_are_read_from_a_card_tree() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].card, 3);
     assert_eq!(found[0].hdmi_device_hint(), "hdmi:CARD=3");
-    let caps = found[0].eld.caps().unwrap();
+    let caps = AudioOutputCaps::from_eld(&found[0].eld).unwrap();
     assert_eq!(caps.passthrough, vec![BitstreamCodec::Ac3]);
     assert!(caps.hbr);
     assert!(read_proc_elds(&root.join("missing")).is_empty());

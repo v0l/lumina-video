@@ -1,8 +1,11 @@
 use lumina_video_core::audio_buffer::{BufferChoice, BufferHistory, Trial};
 use lumina_video_core::audio_passthrough::{
     hdmi_route, platform_route, platform_route_to, spdif_route, DescriptorDetail, Eld,
-    PassthroughRoute, PlatformAudio, PlatformOutput, Support,
+    PassthroughRoute, Support,
 };
+#[path = "sink_support/mod.rs"]
+mod sink_support;
+use sink_support::platform_audio;
 use lumina_video_core::playback_plan::AUDIO_PASSTHROUGH_STAGE;
 use lumina_video_core::audio_policy::{AudioCodec, OutputPreference, Route, SinkCaps, TrackDesc};
 use lumina_video_core::colour::{
@@ -641,34 +644,25 @@ fn eld_of(sads: &[u8], speakers: u8) -> Eld {
         sads: sads.to_vec(),
         speakers,
         audio_sync_delay_ms: 0,
+        detail: DescriptorDetail::Read,
     }
 }
 
 fn hdmi(name: &str, sads: &[u8], detail: DescriptorDetail) -> PassthroughRoute {
-    hdmi_route(name, "test", &eld_of(sads, 0x4f), detail)
+    let mut eld = eld_of(sads, 0x4f);
+    eld.detail = detail;
+    hdmi_route(name, "test", &eld)
 }
 
 fn pcm_platform() -> PassthroughRoute {
     platform_route(
         "platform",
-        &[PlatformAudio {
-            codec: "pcm_s16le".into(),
-            max_channels: 6,
-            sample_rates: vec![48_000],
-            unverified: None,
-            object_audio: None,
-        }],
+        &[platform_audio("pcm_s16le", 6, &[48_000], None, None)],
     )
 }
 
-fn platform_entry(codec: &str, max_channels: u16) -> PlatformAudio {
-    PlatformAudio {
-        codec: codec.into(),
-        max_channels,
-        sample_rates: vec![48_000],
-        unverified: None,
-        object_audio: None,
-    }
+fn platform_entry(codec: &str, max_channels: u16) -> hwmedia::CodecCaps {
+    platform_audio(codec, max_channels, &[48_000], None, None)
 }
 
 fn bitstream_platform() -> PassthroughRoute {
@@ -682,7 +676,7 @@ fn bitstream_platform() -> PassthroughRoute {
     )
 }
 
-fn tv_pipeline(lists: &[&str], unverified: bool) -> Vec<PlatformAudio> {
+fn tv_pipeline(lists: &[&str], unverified: bool) -> Vec<hwmedia::CodecCaps> {
     let mut out = vec![platform_entry("pcm_s16le", 2)];
     for codec in lists {
         let mut e = platform_entry(codec, if *codec == "eac3" { 8 } else { 6 });
@@ -698,27 +692,27 @@ fn tv_pipeline(lists: &[&str], unverified: bool) -> Vec<PlatformAudio> {
     out
 }
 
-fn tv_outputs() -> Vec<(&'static str, PlatformOutput)> {
+fn tv_outputs() -> Vec<(&'static str, hwmedia::sink::SinkReading)> {
     vec![
-        ("unread", PlatformOutput::Unread("no luna-send".into())),
-        ("speakers", PlatformOutput::Speakers("tv_speaker".into())),
-        ("bluetooth", PlatformOutput::NoBitstream("bt_soundbar".into())),
-        ("optical", PlatformOutput::Spdif("external_optical".into())),
+        ("unread", hwmedia::sink::Reading::Unread("no luna-send".into())),
+        ("speakers", sink_support::speakers("tv_speaker")),
+        ("bluetooth", sink_support::no_bitstream("bt_soundbar")),
+        ("optical", sink_support::spdif("external_optical")),
         (
             "earc marantz",
-            PlatformOutput::Hdmi {
-                name: "external_arc".into(),
-                eld: eld_of(&MARANTZ_AVR_SADS, 0x4f),
-                object_audio: Some(true),
-            },
+            sink_support::hdmi(
+                "external_arc",
+                &eld_of(&MARANTZ_AVR_SADS, 0x4f),
+                Some(true),
+            ),
         ),
         (
             "arc dd soundbar",
-            PlatformOutput::Hdmi {
-                name: "external_arc".into(),
-                eld: eld_of(&DD_ONLY_SOUNDBAR_SADS, 0x01),
-                object_audio: Some(false),
-            },
+            sink_support::hdmi(
+                "external_arc",
+                &eld_of(&DD_ONLY_SOUNDBAR_SADS, 0x01),
+                Some(false),
+            ),
         ),
     ]
 }
