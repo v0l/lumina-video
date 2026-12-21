@@ -124,6 +124,7 @@ struct AudioHandleInner {
     played_generation: AtomicU64,
     played_order_violations: AtomicU64,
     played_order_worst_us: AtomicU64,
+    repeat_trimmed_samples: AtomicU64,
     played_first_us: AtomicU64,
     meter_frames: AtomicU64,
     meter_rms_milli: AtomicU32,
@@ -216,6 +217,7 @@ impl AudioHandle {
                 played_generation: AtomicU64::new(0),
                 played_order_violations: AtomicU64::new(0),
                 played_order_worst_us: AtomicU64::new(0),
+                repeat_trimmed_samples: AtomicU64::new(0),
                 played_first_us: AtomicU64::new(u64::MAX),
                 meter_frames: AtomicU64::new(0),
                 meter_rms_milli: AtomicU32::new(0),
@@ -440,6 +442,16 @@ impl AudioHandle {
 
     pub fn played_order_worst_us(&self) -> u64 {
         self.inner.played_order_worst_us.load(Ordering::Relaxed)
+    }
+
+    pub fn note_repeat_trimmed(&self, samples: usize) {
+        self.inner
+            .repeat_trimmed_samples
+            .fetch_add(samples as u64, Ordering::Relaxed);
+    }
+
+    pub fn repeat_trimmed_samples(&self) -> u64 {
+        self.inner.repeat_trimmed_samples.load(Ordering::Relaxed)
     }
 
     pub fn set_output_name(&self, name: Option<String>) {

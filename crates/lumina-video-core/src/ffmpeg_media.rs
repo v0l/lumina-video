@@ -1028,8 +1028,43 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
             },
             time_base: stream.time_base,
             next_pts: None,
+            run: None,
         }))
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SampleRun {
+    start: Duration,
+    frames: u64,
+    rate: u32,
+}
+
+impl SampleRun {
+    fn end(&self) -> Duration {
+        self.start + Duration::from_nanos(self.frames * 1_000_000_000 / u64::from(self.rate.max(1)))
+    }
+
+    fn stamp(run: &mut Option<SampleRun>, stamped: Duration, tick: Duration, frames: u64, rate: u32) -> Duration {
+        let continued = run
+            .filter(|r| r.rate == rate)
+            .map(|r| r.end())
+            .filter(|end| end.abs_diff(stamped) <= tick);
+        match (continued, run.as_mut()) {
+            (Some(at), Some(r)) => {
+                r.frames += frames;
+                at
+            }
+            _ => {
+                *run = Some(SampleRun { start: stamped, frames, rate });
+                stamped
+            }
+        }
+    }
+}
+
+fn tick_of(time_base: (i32, i32)) -> Duration {
+    ticks_to_duration(1, time_base).unwrap_or(Duration::ZERO)
 }
 
 struct FfmpegAudioDecode {
@@ -1038,6 +1073,7 @@ struct FfmpegAudioDecode {
     output: AudioOutput,
     time_base: (i32, i32),
     next_pts: Option<i64>,
+    run: Option<SampleRun>,
 }
 
 // SAFETY: the decoder and resampler are owned by this value alone and are only used
@@ -1102,10 +1138,13 @@ impl FfmpegAudioDecode {
             .take(wanted)
             .map(|b| f32::from_ne_bytes(*b))
             .collect();
-        let pts = self
-            .next_pts
-            .and_then(|t| ticks_to_duration(t, self.time_base))
-            .unwrap_or(Duration::ZERO);
+        let pts = match self.run {
+            Some(run) => run.end(),
+            None => self
+                .next_pts
+                .and_then(|t| ticks_to_duration(t, self.time_base))
+                .unwrap_or(Duration::ZERO),
+        };
         Some(AudioSamples {
             data,
             sample_rate: self.output.sample_rate,
@@ -1177,11 +1216,19 @@ impl AudioDecode for FfmpegAudioDecode {
                     .collect();
                 let ts = frame.pts().unwrap_or(0);
                 self.next_pts = Some(ts + frame.samples() as i64);
+                let stamped = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
+                let pts = SampleRun::stamp(
+                    &mut self.run,
+                    stamped,
+                    tick_of(self.time_base),
+                    (data.len() / channels) as u64,
+                    self.output.sample_rate,
+                );
                 Ok(Receive::Item(AudioSamples {
                     data,
                     sample_rate: self.output.sample_rate,
                     channels: self.output.channels,
-                    pts: ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO),
+                    pts,
                 }))
             }
             Err(ffmpeg::Error::Eof) => match self.flush_resampler_tail() {
@@ -1199,6 +1246,7 @@ impl AudioDecode for FfmpegAudioDecode {
         self.decoder.flush();
         self.resampler = None;
         self.next_pts = None;
+        self.run = None;
     }
 
     fn set_output_rate(&mut self, sample_rate: u32) {

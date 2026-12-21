@@ -77,6 +77,41 @@ pub enum FrameRoute {
     CudaBridge,
 }
 
+impl FrameRoute {
+    pub fn display(self) -> &'static str {
+        match self {
+            FrameRoute::CpuCopy => "Frames copied through system memory",
+            FrameRoute::DmaBuf => "Frames shared with the GPU, no copy",
+            FrameRoute::CudaBridge => "Frames stay on the GPU, no copy",
+        }
+    }
+}
+
+fn output_name(output: crate::colour::OutputEncoding) -> &'static str {
+    use crate::colour::OutputEncoding;
+    match output {
+        OutputEncoding::Srgb => "SDR picture",
+        OutputEncoding::Pq => "HDR10 picture",
+        OutputEncoding::Hlg => "HLG picture",
+        OutputEncoding::ScrgbLinear => "HDR picture, linear",
+    }
+}
+
+fn tone_map_text(tone_map: crate::colour::ToneMap) -> String {
+    use crate::colour::ToneMap;
+    match tone_map {
+        ToneMap::None => "no tone mapping".into(),
+        ToneMap::Bt2390 {
+            source_peak,
+            target_peak,
+            ..
+        } => format!("tone mapped from {source_peak:.0} to {target_peak:.0} nits"),
+        ToneMap::HlgOotf { display_peak } => {
+            format!("HLG adapted to a {display_peak:.0} nit display")
+        }
+    }
+}
+
 fn cuda_bridge_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Option<String> {
     if depth > CUDA_BRIDGE_BIT_DEPTH {
         return Some(format!(
@@ -340,16 +375,24 @@ pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
             ));
             out.push(chosen(
                 "frames",
-                format!("{:?}", v.frames),
-                format!("{} bit planes", v.texture_bit_depth),
+                v.frames.display().to_string(),
+                format!("{} bit", v.texture_bit_depth),
             ));
             if let Deinterlace::Fields { method, .. } = v.deinterlace {
-                out.push(chosen("deinterlace", format!("{method:?}"), String::new()));
+                out.push(chosen(
+                    "deinterlace",
+                    match method {
+                        DeinterlaceMethod::Bob => "Deinterlaced line by line",
+                        DeinterlaceMethod::MotionAdaptive => "Deinterlaced with motion detection",
+                    }
+                    .to_string(),
+                    String::new(),
+                ));
             }
             out.push(chosen(
                 "output",
-                format!("{:?}", v.render.output),
-                format!("tone map {:?}", v.render.tone_map),
+                output_name(v.render.output).to_string(),
+                tone_map_text(v.render.tone_map),
             ));
             if let Some(mhz) = v.refresh_mhz {
                 out.push(chosen(

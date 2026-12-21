@@ -8,7 +8,10 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
+use lumina_video_core::audio::AudioHandle;
 use lumina_video_core::audio_decoder::AudioDecoder;
+use lumina_video_core::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig};
+use lumina_video_core::ring_feed::RingFeed;
 use lumina_video_core::colour::{DolbyVisionBase, DolbyVisionProfile, Matrix, Primaries, Transfer};
 use lumina_video_core::decode_path::{
     DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
@@ -349,6 +352,62 @@ fn audio_resampled_to_a_new_rate_keeps_its_tail() {
     assert!(
         missing <= 2,
         "resampled 1 s of 44.1 kHz audio to {frames} frames at 48 kHz, {missing} lost at the end"
+    );
+}
+
+#[test]
+fn audio_in_blocks_shorter_than_the_container_tick_is_timed_without_gaps_or_overlaps() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-audio-short-blocks");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let src = dir.join("short-blocks.mka");
+    let status = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"])
+        .args(["-ac", "2", "-c:a", "truehd", "-strict", "-2"])
+        .arg(&src)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success(), "ffmpeg could not make the TrueHD fixture");
+
+    let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+        capacity_samples: 1 << 18,
+        prefill_samples: 0,
+    });
+    let mut feed = RingFeed::new(producer, AudioHandle::new(), 48_000);
+    feed.handle().start_playback_epoch();
+
+    let mut a = AudioDecoder::new(src.to_str().unwrap(), 48_000).expect("audio open");
+    let mut decoded = 0usize;
+    let mut blocks = 0usize;
+    let mut worst_us = 0i64;
+    let mut end_us: Option<u64> = None;
+    while let Some(s) = a.decode_next().unwrap() {
+        if let Some(end) = end_us {
+            worst_us = worst_us.max((s.media_us() as i64 - end as i64).abs());
+        }
+        end_us = Some(s.media_end_us());
+        decoded += s.data.len();
+        blocks += 1;
+        feed.write(&s);
+    }
+    let frame_us = 1_000_000 / 48_000 + 1;
+    assert!(blocks > 500, "only {blocks} blocks, the fixture is not short block audio");
+    assert_eq!(
+        feed.handle().repeat_trimmed_samples(),
+        0,
+        "decoded samples were cut as repeats of media already offered"
+    );
+    assert!(
+        worst_us <= frame_us,
+        "a block starts {worst_us} us away from the end of the one before it"
+    );
+    assert_eq!(
+        feed.metrics().total_written as usize,
+        decoded,
+        "decoded samples were dropped on the way to the sink"
     );
 }
 

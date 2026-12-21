@@ -1364,6 +1364,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "monotonic": {
                     "backward_jumps": handle.played_order_violations(),
                     "worst_jump_us": handle.played_order_worst_us(),
+                    "repeat_trimmed_samples": handle.repeat_trimmed_samples(),
                 },
                 "available": handle.is_available(),
                 "device": output.as_ref().map(|o| o.device.clone()),

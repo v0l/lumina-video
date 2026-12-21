@@ -129,9 +129,14 @@ impl RingFeed {
             }
         };
         let samples = match self.trim_behind_media(samples) {
-            Trim::Drop => return,
+            Trim::Drop => {
+                self.handle.note_repeat_trimmed(samples.data.len());
+                return;
+            }
             Trim::Keep => samples,
             Trim::From(t) => {
+                self.handle
+                    .note_repeat_trimmed(samples.data.len() - t.data.len());
                 trimmed = t;
                 &trimmed
             }

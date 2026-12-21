@@ -196,6 +196,43 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
 }
 
 #[test]
+fn no_option_of_any_video_cell_shows_a_code_name() {
+    use lumina_video_core::playback_plan::{options, OptionState};
+    let mut chosen_frames = 0usize;
+    let decoders = decoder_sets();
+    let gpus = gpus();
+    let displays = displays();
+    let first_display = &displays[0];
+    let frame_cells = decoders
+        .iter()
+        .flat_map(|d| gpus.iter().map(move |g| (d, g, first_display)));
+    let picture_cells = displays.iter().map(|d| (&decoders[0], &gpus[0], d));
+    for (dec, gpu, display) in frame_cells.chain(picture_cells) {
+        for v in sources() {
+            let mut inputs = base(Some(v));
+            inputs.video_decoders = dec.1.clone();
+            inputs.gpu = gpu.clone();
+            inputs.display = display.clone();
+            for o in options(&plan(&inputs, &[])) {
+                if o.state != OptionState::Chosen {
+                    continue;
+                }
+                chosen_frames += usize::from(o.stage == "frames");
+                for text in [&o.name, &o.reason] {
+                    let code = text.contains(['{', '}', '_'])
+                        || text.split_whitespace().any(|w| {
+                            w.chars().skip(1).any(char::is_uppercase)
+                                && w.chars().any(char::is_lowercase)
+                        });
+                    assert!(!code, "a code name is shown to the user: {o:?}");
+                }
+            }
+        }
+    }
+    assert!(chosen_frames > 0);
+}
+
+#[test]
 fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offered() {
     let sources = sources();
     let mut cells = 0usize;
