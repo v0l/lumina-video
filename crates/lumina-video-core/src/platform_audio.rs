@@ -294,6 +294,7 @@ pub struct PlatformOutput {
     playing: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     origin_us: Arc<AtomicU64>,
+    feeder: Option<std::thread::JoinHandle<()>>,
 }
 
 struct FromOrigin {
@@ -341,7 +342,7 @@ impl PlatformOutput {
             origin_us: origin_us.clone(),
         });
         let (p, s) = (playing.clone(), stop.clone());
-        let _ = std::thread::Builder::new()
+        let feeder = std::thread::Builder::new()
             .name("lumina-platform-audio".into())
             .spawn(move || {
                 let mut blocks = PcmBlocks::new(consumer, handle, rate, channels);
@@ -403,6 +404,7 @@ impl PlatformOutput {
             playing,
             stop,
             origin_us,
+            feeder: feeder.ok(),
         }
     }
 }
@@ -425,6 +427,9 @@ impl Transport for PlatformOutput {
 impl Drop for PlatformOutput {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(feeder) = self.feeder.take() {
+            let _ = feeder.join();
+        }
     }
 }
 
@@ -738,6 +743,44 @@ mod tests {
                 "bitstream {bitstream}"
             );
         }
+    }
+
+    #[test]
+    fn dropping_the_output_releases_the_sink_before_it_returns() {
+        struct Held(Arc<AtomicBool>);
+        impl PlatformPcmSink for Held {
+            fn offer(&mut self, _: &[u8], _: Duration) -> Result<PcmOffer, String> {
+                std::thread::sleep(Duration::from_millis(50));
+                Ok(PcmOffer::Busy)
+            }
+            fn restart(&mut self) {}
+        }
+        impl Drop for Held {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        let (producer, consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: RATE as usize * 2,
+            prefill_samples: 0,
+        });
+        let handle = AudioHandle::new();
+        handle.set_audio_format(RATE, 2);
+        let mut out = PlatformOutput::spawn(
+            consumer,
+            handle,
+            RATE,
+            2,
+            Duration::from_secs(1),
+            None,
+            Box::new(Held(released.clone())),
+        );
+        producer.write(&vec![0.5f32; 960 * 2]);
+        out.play();
+        std::thread::sleep(Duration::from_millis(20));
+        drop(out);
+        assert!(released.load(Ordering::Acquire));
     }
 
     #[test]
