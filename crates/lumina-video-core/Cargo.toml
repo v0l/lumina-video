@@ -15,7 +15,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
 base64 = "0.22"
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "4d330c551c81dc49d9679f85eb7ae2921450e61d", default-features = false }
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "f4ceb0c70480fa99733560eff8c188eab924711e", default-features = false }
 
 # Android native decoder + zero-copy
 [target.'cfg(target_os = "android")'.dependencies]

@@ -26,6 +26,7 @@ fn output(kind: OutputKind, name: &str, bitstream: Bitstream) -> SinkReading {
         name: name.to_string(),
         kind,
         source: "test".to_string(),
+        profile: None,
         bitstream,
     })
 }

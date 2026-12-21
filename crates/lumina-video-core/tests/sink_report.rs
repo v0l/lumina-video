@@ -243,6 +243,7 @@ fn a_spdif_sink_reading_becomes_a_spdif_route_with_its_own_source() {
         name: "ALC1220 Digital".into(),
         kind: hwmedia::sink::OutputKind::Spdif,
         source: "/proc/asound/pcm hw:1,1".into(),
+        profile: None,
         bitstream: hwmedia::sink::Bitstream::Unread("not listed".into()),
     };
     let route = sink_route(&sink).expect("a route");
