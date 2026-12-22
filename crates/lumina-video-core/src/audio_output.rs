@@ -168,10 +168,19 @@ pub enum PulseChoice {
     Unavailable(Vec<String>),
 }
 
+#[cfg(unix)]
 pub fn probe_pulse_socket(path: &std::path::Path) -> Result<(), String> {
     std::os::unix::net::UnixStream::connect(path)
         .map(|_| ())
         .map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+pub fn probe_pulse_socket(path: &std::path::Path) -> Result<(), String> {
+    Err(format!(
+        "{}: no unix sockets on this platform",
+        path.display()
+    ))
 }
 
 pub fn choose_pulse_server(

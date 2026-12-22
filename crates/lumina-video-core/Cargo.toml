@@ -65,6 +65,7 @@ objc2-foundation = { workspace = true }
 objc2-video-toolbox = { workspace = true }
 opus = { workspace = true }
 profiling = { version = "1.0" }
+serde_json = "1"
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
 wgpu = { version = "30" }
@@ -89,6 +90,8 @@ wgpu = { version = "30" }
 # Windows native Media Foundation decoder
 [target.'cfg(target_os = "windows")'.dependencies]
 cpal = { workspace = true }
+pollster = "0.4"
+serde_json = "1"
 windows = { version = "0.62", features = [
     "Win32_Media_MediaFoundation",
     "Win32_System_Com",

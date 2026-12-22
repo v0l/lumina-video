@@ -23,6 +23,7 @@ impl Device {
     pub fn label(&self) -> String {
         match self.backend {
             "nvidia" => format!("GPU {}", self.index),
+            PLATFORM_BACKEND => "system decoder".to_string(),
             _ => self.node.clone(),
         }
     }
@@ -30,6 +31,7 @@ impl Device {
     pub fn key(&self) -> String {
         match self.backend {
             "nvidia" => format!("cuda:{}", self.index),
+            PLATFORM_BACKEND => PLATFORM_BACKEND.to_string(),
             _ => format!("drm:{}", self.node),
         }
     }
@@ -314,9 +316,26 @@ fn driven_by_nvidia(sys_drm: &std::path::Path, node: &str) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(all(feature = "hwmedia", target_os = "macos"))]
+fn platform_devices() -> Vec<Device> {
+    vec![Device {
+        backend: PLATFORM_BACKEND,
+        index: 0,
+        ordinal: 0,
+        node: String::new(),
+    }]
+}
+
+#[cfg(not(all(feature = "hwmedia", target_os = "macos")))]
+fn platform_devices() -> Vec<Device> {
+    Vec::new()
+}
+
+pub const PLATFORM_BACKEND: &str = "platform";
+
 pub fn devices() -> Vec<Device> {
     if !cfg!(target_os = "linux") {
-        return Vec::new();
+        return platform_devices();
     }
     let mut out = nvidia_devices(std::path::Path::new("/proc/driver/nvidia/gpus"));
     out.extend(vaapi_devices_in(
@@ -644,6 +663,16 @@ pub fn pick_of(info: &DecodePathInfo, attempts: Vec<DecoderAttempt>) -> DecoderP
 mod tests {
     use super::*;
     use crate::media_backend::{DecodedVideo, Receive, StreamKind};
+
+    #[cfg(all(feature = "hwmedia", target_os = "macos"))]
+    #[test]
+    fn macos_offers_the_system_decoder_as_one_hardware_device() {
+        let d = devices();
+        assert_eq!(d.len(), 1, "{d:?}");
+        assert_eq!(d[0].backend, PLATFORM_BACKEND);
+        assert_eq!(d[0].key(), PLATFORM_BACKEND);
+        assert_eq!(hardware_candidates().len(), 1);
+    }
 
     struct Fake {
         support: Result<(), String>,

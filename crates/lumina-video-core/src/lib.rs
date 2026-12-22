@@ -107,7 +107,14 @@ pub mod presented;
 pub mod playback_plan;
 pub mod present_meter;
 pub mod presented_pacing;
-#[cfg(all(target_os = "linux", ffmpeg_backend))]
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-native-video")
+    ),
+    ffmpeg_backend
+))]
 pub mod probe;
 #[cfg(all(
     ffmpeg_backend,
@@ -214,7 +221,8 @@ pub mod deinterlace;
     target_os = "macos",
     target_os = "ios",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    all(target_os = "windows", feature = "windows-native-video")
 ))]
 pub mod gpu_video;
 

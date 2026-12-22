@@ -1446,7 +1446,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     })
 }
 
-#[cfg(device_audio_backend)]
+#[cfg(all(device_audio_backend, target_os = "linux"))]
 pub fn measure_audio(
     seconds_per_size: u64,
     history_file: Option<&std::path::Path>,
@@ -1478,7 +1478,7 @@ pub fn measure_audio(
     })
 }
 
-#[cfg(not(device_audio_backend))]
+#[cfg(not(all(device_audio_backend, target_os = "linux")))]
 pub fn measure_audio(
     _seconds_per_size: u64,
     _history_file: Option<&std::path::Path>,
@@ -1486,7 +1486,7 @@ pub fn measure_audio(
     Err("measure-audio needs the device-audio feature".into())
 }
 
-#[cfg(all(target_pointer_width = "64", feature = "hwmedia"))]
+#[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
 fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
     match renderer.cuda_bridge_stats() {
         Some(s) => json!({
@@ -1499,7 +1499,7 @@ fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
     }
 }
 
-#[cfg(not(all(target_pointer_width = "64", feature = "hwmedia")))]
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia")))]
 fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
     Value::Null
 }
