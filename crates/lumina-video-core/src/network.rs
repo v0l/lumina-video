@@ -401,6 +401,18 @@ pub fn fetch_text(url: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&fetched.bytes).into_owned())
 }
 
+pub fn fetch_head(
+    url: &str,
+    bytes: usize,
+    deadline: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let runtime = hls_runtime()?;
+    let range = Some((0, bytes.saturating_sub(1) as u64));
+    Ok(hls_fetch(&runtime, url, bytes, range, deadline)?
+        .bytes
+        .to_vec())
+}
+
 pub fn download_hls_vod(playlist_url: &str, dest: &std::path::Path) -> Result<(), String> {
     download_hls_vod_within(playlist_url, dest, HLS_REQUEST_DEADLINE)
 }

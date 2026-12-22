@@ -52,6 +52,8 @@ pub mod probe;
 pub mod decode_attempts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_open;
+pub mod audio_desc;
+pub mod stream_scan;
 #[cfg(target_os = "linux")]
 pub mod gpu_memory;
 pub mod display_probe;

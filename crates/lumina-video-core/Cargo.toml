@@ -9,6 +9,7 @@ keywords = ["video", "multimedia", "hardware-acceleration", "zero-copy"]
 categories = ["multimedia", "rendering"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 bytemuck = { version = "1.14", features = ["derive"] }
 dolby_vision = { version = "3.4.0", default-features = false }
 thiserror = { workspace = true }

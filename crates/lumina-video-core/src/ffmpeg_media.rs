@@ -834,6 +834,189 @@ pub fn stream_colour(stream: &StreamInfo) -> Option<crate::colour::ColourInfo> {
     }
 }
 
+pub struct StreamProbe {
+    pub colour: Option<crate::colour::ColourInfo>,
+    pub field_order: crate::playback_plan::FieldOrder,
+    pub dolby_vision_rpu: Option<Vec<u8>>,
+    pub scan: Option<crate::stream_scan::StreamFacts>,
+    pub pmt_audio: Vec<crate::audio_desc::PmtAudio>,
+}
+
+const SCAN_KEEP_BYTES: usize = 700_000;
+const SCAN_SPAN: Duration = Duration::from_millis(2500);
+const SCAN_MAX_BYTES: usize = 6_000_000;
+const TS_PACKET: usize = 188;
+const PMT_PACKETS: usize = 4096;
+
+fn probe_input(url: &str, deadline: std::time::Instant) -> Option<ffmpeg::format::context::Input> {
+    init().ok()?;
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    ffmpeg::format::input_with_interrupt(path, move || std::time::Instant::now() >= deadline).ok()
+}
+
+fn is_annexb(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1])
+}
+
+fn hevc_rpu_nals(annexb: &[u8]) -> Option<Vec<u8>> {
+    const UNSPEC62: u8 = 62;
+    let mut i = 0;
+    let mut starts = Vec::new();
+    while i + 3 < annexb.len() {
+        if annexb[i] == 0 && annexb[i + 1] == 0 && annexb[i + 2] == 1 {
+            starts.push(i + 3);
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    starts.iter().enumerate().find_map(|(n, &s)| {
+        let end = starts.get(n + 1).map(|e| e - 3).unwrap_or(annexb.len());
+        let nal = annexb.get(s..end)?;
+        ((nal.first()? >> 1) & 0x3f == UNSPEC62).then(|| nal.to_vec())
+    })
+}
+
+pub fn probe_stream(url: &str, timeout: Duration) -> StreamProbe {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut out = StreamProbe {
+        colour: None,
+        field_order: crate::playback_plan::FieldOrder::Unknown,
+        dolby_vision_rpu: None,
+        scan: None,
+        pmt_audio: Vec::new(),
+    };
+    let Some(mut input) = probe_input(url, deadline) else {
+        return out;
+    };
+    let is_ts = input.format().name().contains("mpegts");
+    let Some(stream) = input.streams().best(ffmpeg::media::Type::Video) else {
+        return out;
+    };
+    let info = stream_info(&stream);
+    let index = stream.index();
+    let tb = stream.time_base();
+    let scan_codec = match stream.parameters().id() {
+        ffmpeg::codec::Id::H264 => Some(crate::stream_scan::ScanCodec::H264),
+        ffmpeg::codec::Id::MPEG2VIDEO => Some(crate::stream_scan::ScanCodec::Mpeg2),
+        _ => None,
+    };
+    let hevc = stream.parameters().id() == ffmpeg::codec::Id::HEVC;
+    let length_size = (hevc && !is_annexb(&info.extradata))
+        .then(|| crate::annexb::headers_of(crate::annexb::NalCodec::Hevc, &info.extradata))
+        .flatten()
+        .map(|h| h.nal_length);
+    let stream_colour = stream_colour(&info);
+    let Ok(mut ctx) = ffmpeg::codec::context::Context::from_parameters(stream.parameters()) else {
+        return out;
+    };
+    ctx.set_threading(ffmpeg::codec::threading::Config::count(2));
+    let Ok(mut decoder) = ctx.decoder().video() else {
+        return out;
+    };
+    let mut frame = ffmpeg::frame::Video::empty();
+    let mut decoded = false;
+    let mut kept: Vec<u8> = Vec::new();
+    let (mut total, mut first_ts, mut last_ts) = (0usize, None::<i64>, None::<i64>);
+    let secs = |t: i64| t as f64 * tb.numerator() as f64 / tb.denominator().max(1) as f64;
+    for (s, packet) in input.packets() {
+        if std::time::Instant::now() >= deadline || total >= SCAN_MAX_BYTES {
+            break;
+        }
+        if s.index() != index {
+            continue;
+        }
+        let Some(data) = packet.data() else {
+            continue;
+        };
+        if let Some(t) = packet.dts().or(packet.pts()) {
+            first_ts.get_or_insert(t);
+            last_ts = Some(t);
+        }
+        total += data.len();
+        if scan_codec.is_some() && kept.len() < SCAN_KEEP_BYTES {
+            kept.extend_from_slice(data);
+        }
+        if hevc && out.dolby_vision_rpu.is_none() {
+            let annexb = match length_size.filter(|_| !is_annexb(data)) {
+                Some(n) => crate::annexb::to_annex_b(data, n, crate::annexb::NalCodec::Hevc)
+                    .map(|(b, _)| b),
+                None => Some(data.to_vec()),
+            };
+            out.dolby_vision_rpu = annexb.as_deref().and_then(hevc_rpu_nals);
+        }
+        if !decoded
+            && decoder.send_packet(&packet).is_ok()
+            && decoder.receive_frame(&mut frame).is_ok()
+        {
+            decoded = true;
+            out.colour = stream_colour
+                .as_ref()
+                .map(|c| c.with_frame(&frame_side_data(&frame)));
+            out.field_order = match (frame.is_interlaced(), frame.is_top_first()) {
+                (false, _) => crate::playback_plan::FieldOrder::Progressive,
+                (true, true) => crate::playback_plan::FieldOrder::TopFirst,
+                (true, false) => crate::playback_plan::FieldOrder::BottomFirst,
+            };
+        }
+        let span_done = matches!((first_ts, last_ts), (Some(a), Some(b)) if secs(b - a) >= SCAN_SPAN.as_secs_f64());
+        let scan_done = scan_codec.is_none() || (span_done && kept.len() >= SCAN_KEEP_BYTES / 4);
+        let rpu_done = !hevc || out.dolby_vision_rpu.is_some() || span_done;
+        if decoded && scan_done && rpu_done {
+            break;
+        }
+    }
+    drop(input);
+    if out.colour.is_none() {
+        out.colour = stream_colour;
+    }
+    if let Some(codec) = scan_codec {
+        let scan = match codec {
+            crate::stream_scan::ScanCodec::H264 => crate::stream_scan::scan_h264(&kept),
+            crate::stream_scan::ScanCodec::Mpeg2 => crate::stream_scan::scan_mpeg2(&kept),
+        };
+        out.scan = scan.map(|scan| {
+            let mut facts = crate::stream_scan::StreamFacts::from_scan(&scan);
+            facts.bitrate = match (first_ts, last_ts) {
+                (Some(a), Some(b)) if b > a && secs(b - a) >= 0.5 => {
+                    Some((total as f64 * 8.0 / secs(b - a)) as u64)
+                }
+                _ => None,
+            };
+            facts
+        });
+    }
+    if is_ts && std::time::Instant::now() < deadline {
+        out.pmt_audio = pmt_audio_in(&head_bytes(url, deadline));
+    }
+    out
+}
+
+pub fn pmt_audio_in(ts: &[u8]) -> Vec<crate::audio_desc::PmtAudio> {
+    let mut finder = crate::audio_desc::PmtFinder::default();
+    let start = ts.iter().position(|b| *b == 0x47).unwrap_or(0);
+    ts[start..]
+        .as_chunks::<TS_PACKET>()
+        .0
+        .iter()
+        .find_map(|packet| finder.push(packet))
+        .unwrap_or_default()
+}
+
+fn head_bytes(url: &str, deadline: std::time::Instant) -> Vec<u8> {
+    use std::io::Read;
+    let want = TS_PACKET * PMT_PACKETS;
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        return crate::network::fetch_head(url, want, left).unwrap_or_default();
+    }
+    let mut buf = Vec::new();
+    if let Ok(f) = std::fs::File::open(url.strip_prefix("file://").unwrap_or(url)) {
+        let _ = f.take(want as u64).read_to_end(&mut buf);
+    }
+    buf
+}
+
 fn frame_side_data(frame: &ffmpeg::frame::Video) -> crate::colour::FrameColour {
     let mut out = crate::colour::FrameColour::default();
     // SAFETY: frame wraps a valid AVFrame; side_data points at nb_side_data entries owned by
@@ -1045,7 +1228,13 @@ impl SampleRun {
         self.start + Duration::from_nanos(self.frames * 1_000_000_000 / u64::from(self.rate.max(1)))
     }
 
-    fn stamp(run: &mut Option<SampleRun>, stamped: Duration, tick: Duration, frames: u64, rate: u32) -> Duration {
+    fn stamp(
+        run: &mut Option<SampleRun>,
+        stamped: Duration,
+        tick: Duration,
+        frames: u64,
+        rate: u32,
+    ) -> Duration {
         let continued = run
             .filter(|r| r.rate == rate)
             .map(|r| r.end())
@@ -1056,7 +1245,11 @@ impl SampleRun {
                 at
             }
             _ => {
-                *run = Some(SampleRun { start: stamped, frames, rate });
+                *run = Some(SampleRun {
+                    start: stamped,
+                    frames,
+                    rate,
+                });
                 stamped
             }
         }
@@ -1194,16 +1387,14 @@ impl AudioDecode for FfmpegAudioDecode {
                     layout,
                 );
                 let frame_layout = frame.channel_layout();
-                resampler
-                    .run(&frame, &mut out)
-                    .map_err(|e| {
-                        MediaError::Decode(format!(
-                            "resample: {e} (frame {} Hz {frame_layout:?} ch, out {} Hz {} ch)",
-                            frame.rate(),
-                            self.output.sample_rate,
-                            self.output.channels
-                        ))
-                    })?;
+                resampler.run(&frame, &mut out).map_err(|e| {
+                    MediaError::Decode(format!(
+                        "resample: {e} (frame {} Hz {frame_layout:?} ch, out {} Hz {} ch)",
+                        frame.rate(),
+                        self.output.sample_rate,
+                        self.output.channels
+                    ))
+                })?;
                 let channels = self.output.channels.max(1) as usize;
                 let wanted = out.samples() * channels;
                 let data: Vec<f32> = out

@@ -3016,6 +3016,7 @@ dependencies = [
  "rodio",
  "rustls",
  "rustls-pemfile",
+ "serde",
  "serde_json",
  "symphonia-codec-aac",
  "symphonia-core",

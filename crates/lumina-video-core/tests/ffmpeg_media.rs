@@ -11,7 +11,6 @@ use std::time::Duration;
 use lumina_video_core::audio::AudioHandle;
 use lumina_video_core::audio_decoder::AudioDecoder;
 use lumina_video_core::audio_ring_buffer::{audio_ring_buffer, RingBufferConfig};
-use lumina_video_core::ring_feed::RingFeed;
 use lumina_video_core::colour::{DolbyVisionBase, DolbyVisionProfile, Matrix, Primaries, Transfer};
 use lumina_video_core::decode_path::{
     DecodePath, DecodePathReason, DecoderFactory, FallbackDecoder, HardwareProbe, StreamParams,
@@ -19,6 +18,7 @@ use lumina_video_core::decode_path::{
 use lumina_video_core::media_backend::{default_providers, AudioOutput, MediaProviders};
 use lumina_video_core::media_decoder::{MediaAudioDecoder, MediaVideoDecoder};
 use lumina_video_core::media_info::SubtitleKind;
+use lumina_video_core::ring_feed::RingFeed;
 use lumina_video_core::video::{PixelFormat, VideoDecoderBackend, VideoError};
 
 fn providers() -> Arc<MediaProviders> {
@@ -303,7 +303,10 @@ fn audio_decoder_resamples_to_stereo_f32_on_mkv_and_mp4() {
         let mut a = AudioDecoder::new(path.to_str().unwrap(), 44_100).expect("audio open");
         println!("metadata: {:?}", a.metadata());
         match a.decode_next() {
-            Ok(s) => println!("first frame: {:?}", s.map(|s| (s.pts, s.channels, s.sample_rate, s.data.len()))),
+            Ok(s) => println!(
+                "first frame: {:?}",
+                s.map(|s| (s.pts, s.channels, s.sample_rate, s.data.len()))
+            ),
             Err(e) => println!("first frame err: {e}"),
         }
         assert_eq!(a.metadata().sample_rate, 48_000);
@@ -365,7 +368,12 @@ fn audio_in_blocks_shorter_than_the_container_tick_is_timed_without_gaps_or_over
     let src = dir.join("short-blocks.mka");
     let status = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+        ])
         .args(["-ac", "2", "-c:a", "truehd", "-strict", "-2"])
         .arg(&src)
         .status()
@@ -394,7 +402,10 @@ fn audio_in_blocks_shorter_than_the_container_tick_is_timed_without_gaps_or_over
         feed.write(&s);
     }
     let frame_us = 1_000_000 / 48_000 + 1;
-    assert!(blocks > 500, "only {blocks} blocks, the fixture is not short block audio");
+    assert!(
+        blocks > 500,
+        "only {blocks} blocks, the fixture is not short block audio"
+    );
     assert_eq!(
         feed.handle().repeat_trimmed_samples(),
         0,
@@ -409,6 +420,76 @@ fn audio_in_blocks_shorter_than_the_container_tick_is_timed_without_gaps_or_over
         decoded,
         "decoded samples were dropped on the way to the sink"
     );
+}
+
+#[test]
+fn the_stream_probe_reads_field_order_scan_facts_and_the_dolby_vision_rpu() {
+    use lumina_video_core::ffmpeg_media::probe_stream;
+    use lumina_video_core::playback_plan::FieldOrder;
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("stream-probe");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let interlaced = dir.join("i25.ts");
+    let made = std::process::Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=720x576:rate=25:duration=4",
+        ])
+        .args([
+            "-c:v",
+            "libx264",
+            "-flags",
+            "+ilme+ildct",
+            "-top",
+            "1",
+            "-x264opts",
+            "tff=1",
+        ])
+        .args(["-f", "mpegts"])
+        .arg(&interlaced)
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(made, "ffmpeg could not make the interlaced fixture");
+    let started = std::time::Instant::now();
+    let p = probe_stream(interlaced.to_str().unwrap(), Duration::from_secs(10));
+    assert_eq!(p.field_order, FieldOrder::TopFirst);
+    let facts = p.scan.expect("an h264 stream is scanned");
+    assert!(facts.bitrate.is_some_and(|b| b > 0), "{facts:?}");
+    assert!(p.dolby_vision_rpu.is_none());
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+
+    let Some(dv) = common::dolby_vision_mp4(&dir, 8, 1, false) else {
+        common::fixture_failed("an HDR test file could not be made with ffmpeg and libx265");
+        return;
+    };
+    let p = probe_stream(dv.to_str().unwrap(), Duration::from_secs(10));
+    assert!(
+        p.dolby_vision_rpu.is_none(),
+        "the fixture has a config box and no RPU NALs"
+    );
+    assert_eq!(p.field_order, FieldOrder::Progressive);
+    assert!(p.colour.is_some_and(|c| c.dolby_vision.is_some()));
+
+    if let Ok(real) = std::env::var("LUMINA_DV_RPU_FILE") {
+        let p = probe_stream(&real, Duration::from_secs(20));
+        let rpu = p
+            .dolby_vision_rpu
+            .expect("a real Dolby Vision file carries an RPU NAL");
+        assert_eq!((rpu[0] >> 1) & 0x3f, 62);
+    }
+
+    let missing = probe_stream("/nonexistent/a.mkv", Duration::from_secs(2));
+    assert!(missing.colour.is_none() && missing.scan.is_none());
+    assert_eq!(missing.field_order, FieldOrder::Unknown);
 }
 
 #[test]
@@ -867,7 +948,16 @@ fn pause_ramp_mka(dir: &std::path::Path, seconds: u32, rate: u32) -> std::path::
     let status = std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "lavfi", "-i", &source])
-        .args(["-ar", rate.to_string().as_str(), "-ac", "2", "-channel_layout", "stereo", "-c:a", "pcm_s16le"])
+        .args([
+            "-ar",
+            rate.to_string().as_str(),
+            "-ac",
+            "2",
+            "-channel_layout",
+            "stereo",
+            "-c:a",
+            "pcm_s16le",
+        ])
         .arg(&out)
         .status()
         .expect("ffmpeg to make the pause fixture");
@@ -939,8 +1029,11 @@ fn audio_across_a_long_pause_survives_the_servers_idle_close() {
                 panic!("the fixture ended before {pause:?} of audio");
             }
             Err(e) => {
-                let local = AudioDecoder::new(source.to_str().unwrap(), 48_000)
-                    .and_then(|mut d| d.decode_next().map(|s| s.map(|s| (s.pts, s.channels, s.sample_rate, s.data.len()))));
+                let local =
+                    AudioDecoder::new(source.to_str().unwrap(), 48_000).and_then(|mut d| {
+                        d.decode_next()
+                            .map(|s| s.map(|s| (s.pts, s.channels, s.sample_rate, s.data.len())))
+                    });
                 cleanup();
                 panic!("the first read failed: {e} at pts {last_pts:?}; the local file reads: {local:?}");
             }
@@ -962,7 +1055,10 @@ fn audio_across_a_long_pause_survives_the_servers_idle_close() {
             Ok(Some(s)) => {
                 if s.pts < last_pts_after {
                     cleanup();
-                    panic!("the pts went backwards after resume: {:?} after {last_pts_after:?}", s.pts);
+                    panic!(
+                        "the pts went backwards after resume: {:?} after {last_pts_after:?}",
+                        s.pts
+                    );
                 }
                 last_pts_after = s.pts;
                 played_after_resume += 1;
@@ -999,7 +1095,8 @@ fn audio_across_a_long_pause_survives_the_servers_idle_close() {
 }
 
 #[test]
-fn a_ranged_source_dropped_mid_stream_reopens_through_the_same_windowed_open_and_keeps_a_monotonic_pts() {
+fn a_ranged_source_dropped_mid_stream_reopens_through_the_same_windowed_open_and_keeps_a_monotonic_pts(
+) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
@@ -1025,7 +1122,11 @@ fn a_ranged_source_dropped_mid_stream_reopens_through_the_same_windowed_open_and
     while last_pts < target {
         match decoder.decode_next() {
             Ok(Some(s)) => {
-                assert!(s.pts >= last_pts, "pts went backwards {:?} after {last_pts:?}", s.pts);
+                assert!(
+                    s.pts >= last_pts,
+                    "pts went backwards {:?} after {last_pts:?}",
+                    s.pts
+                );
                 last_pts = s.pts;
             }
             Ok(None) => break,
@@ -1052,8 +1153,12 @@ fn audio_survives_a_connection_dropped_mid_stream_with_no_idle_time() {
     let dir = common::scratch_dir("drop-midstream");
     pause_ramp_mka(&dir, 600, 48_000);
     let drop_after = 1_000_000;
-    let (server, stop) =
-        common::serve_idle_dropping(dir.clone(), Duration::from_secs(600), None, Some(drop_after));
+    let (server, stop) = common::serve_idle_dropping(
+        dir.clone(),
+        Duration::from_secs(600),
+        None,
+        Some(drop_after),
+    );
     let url = server.url("pause-ramp.mka");
     let cleanup = || {
         server.stop();
@@ -1082,7 +1187,10 @@ fn audio_survives_a_connection_dropped_mid_stream_with_no_idle_time() {
     let connections = server.stats.connections.load(Ordering::Relaxed);
     cleanup();
     assert!(last_pts >= target, "stopped at {last_pts:?}");
-    assert!(connections >= 2, "no reopen happened (connections {connections})");
+    assert!(
+        connections >= 2,
+        "no reopen happened (connections {connections})"
+    );
 }
 
 #[test]
@@ -1108,7 +1216,8 @@ fn a_forbidden_resume_read_is_reported_as_expired_not_as_a_read_failure() {
     let setup = setup_started.elapsed();
     let fill_target = Duration::from_millis(200);
     let packet_span =
-        Duration::from_nanos(1_000_000_000 / u64::from(decoder.metadata().sample_rate.max(1))) * 1024;
+        Duration::from_nanos(1_000_000_000 / u64::from(decoder.metadata().sample_rate.max(1)))
+            * 1024;
     let packets_needed = (fill_target.as_nanos() / packet_span.as_nanos().max(1) + 1) as u32;
     let fill_bound = setup + packet_span * packets_needed * 2;
     let mut last_pts = Duration::ZERO;
@@ -1146,4 +1255,3 @@ fn a_forbidden_resume_read_is_reported_as_expired_not_as_a_read_failure() {
         Ok(sample) => panic!("the 403 after the pause was ignored, decode_next returned {sample:?}"),
     }
 }
-
