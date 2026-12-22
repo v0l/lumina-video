@@ -210,3 +210,71 @@ impl FeedMeter {
         &self.send_gap
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player_api::PipelineReading;
+
+    #[test]
+    fn series_stats_come_from_the_last_samples_only() {
+        let mut s = Series::default();
+        for v in 0..1000 {
+            s.push(v as f32);
+        }
+        assert_eq!(s.len(), SAMPLES);
+        assert_eq!(s.min(), Some((1000 - SAMPLES) as f32));
+        assert_eq!(s.stats().unwrap().samples, SAMPLES);
+        assert_eq!(s.recent(3), vec![997.0, 998.0, 999.0]);
+    }
+
+    #[test]
+    fn the_network_rate_follows_a_fake_clock_through_the_shared_byte_rate() {
+        let mut m = FeedMeter::default();
+        let mut total = 0u64;
+        for tick in 0..=200 {
+            let t = tick as f64 * 0.1;
+            total += if t < 10.0 { 300_000 } else { 100_000 };
+            m.read_total(t, total);
+        }
+        let mut r = PipelineReading::default();
+        m.fill_pump(&mut r, 20.0);
+        assert_eq!(r.feed.as_ref().unwrap().net_last_second_kb_s, Some(8000));
+        let ten = r.average_bitrate.unwrap();
+        assert!((ten as f64 - 8_000_000.0).abs() < 1_000_000.0, "{ten}");
+    }
+
+    #[test]
+    fn the_feed_meter_counts_late_sends_jumps_and_gaps() {
+        let mut m = FeedMeter::default();
+        m.set_frame_interval_us(Some(41_708));
+        let mut clock = 0i64;
+        for i in 0..10 {
+            let due = i * 41_708 + if i == 6 { 41_708 } else { 0 };
+            m.sent(i as f64 * 0.041708, due, Some(clock));
+            clock = due + if i == 4 { 60_000 } else { -50_000 };
+        }
+        let mut r = PipelineReading::default();
+        m.fill_sends(&mut r);
+        let f = r.feed.unwrap();
+        assert_eq!(f.sent, 10);
+        assert_eq!(f.due_jumps, 1);
+        assert_eq!(r.late_frames, Some(1));
+        let gap = f.send_gap_ms.unwrap();
+        assert!((gap.median_ms - 41.7).abs() < 0.1, "{gap:?}");
+    }
+
+    #[test]
+    fn the_frame_interval_is_learned_from_display_order_steps() {
+        let mut m = FeedMeter::default();
+        for i in 0..20 {
+            m.sent(
+                i as f64 * 0.04,
+                i * 41_708 + if i >= 12 { 83_416 } else { 0 },
+                None,
+            );
+        }
+        assert_eq!(m.frame_interval_us(), Some(41_708));
+        assert_eq!(m.due_jumps, 1);
+    }
+}
