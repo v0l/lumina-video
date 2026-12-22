@@ -4,7 +4,7 @@ use crate::media_names::channel_layout;
 
 pub use crate::player_api::AudioPlanReading;
 
-pub fn track_label(track: &TrackDesc) -> String {
+pub(crate) fn track_label(track: &TrackDesc) -> String {
     format!(
         "{} {}",
         track.codec.display(),
