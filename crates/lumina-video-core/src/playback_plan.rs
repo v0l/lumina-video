@@ -173,6 +173,8 @@ impl DecoderCaps {
     }
 }
 
+pub const WINDOWED_ON_AN_SDR_OUTPUT: &str = "the picture is in a window";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SurfaceOffer {
     pub hdr: SurfaceHdr,
@@ -567,7 +569,7 @@ pub fn output_for_surface(
                 stage: "output",
                 option: format!("{} output", output_name(caps.target)),
                 reason: format!(
-                    "{} is in {} mode and the picture is in a window, so it is tone mapped; fullscreen sends HDR and the compositor switches the output",
+                    "{} is in {} mode and {WINDOWED_ON_AN_SDR_OUTPUT}, so it is tone mapped; fullscreen sends HDR and the compositor switches the output",
                     now.label(),
                     now.transfer
                 ),
