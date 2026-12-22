@@ -170,6 +170,8 @@ pub struct CorePlayer {
     init_cancel: Arc<std::sync::atomic::AtomicBool>,
     /// Promise for async initialization result
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
+    decode_pin: crate::decode_open::Pin,
+    decode_attempts: Arc<Mutex<Option<Arc<crate::decode_open::Attempts>>>>,
     /// Android player ID for multi-player frame isolation
     #[cfg(target_os = "android")]
     android_player_id: u64,
@@ -225,6 +227,8 @@ impl CorePlayer {
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
+            decode_pin: crate::decode_open::Pin::Any,
+            decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
             android_player_id: 0,
             #[cfg(target_os = "linux")]
@@ -290,6 +294,8 @@ impl CorePlayer {
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
+            decode_pin: crate::decode_open::Pin::Any,
+            decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
             android_player_id: 0,
             #[cfg(target_os = "linux")]
@@ -328,7 +334,11 @@ impl CorePlayer {
 
     #[cfg(all(
         ffmpeg_backend,
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     pub fn attach_audio(&mut self) -> bool {
         if self.audio_thread.is_some() {
@@ -373,8 +383,10 @@ impl CorePlayer {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (&variant_height, &opened_url);
         let init_cancel = Arc::clone(&self.init_cancel);
+        let decode_pin = self.decode_pin.clone();
+        let decode_attempts = Arc::clone(&self.decode_attempts);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = &init_cancel;
+        let _ = (&init_cancel, &decode_pin, &decode_attempts);
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
@@ -433,17 +445,13 @@ impl CorePlayer {
                     }
                     None => url,
                 };
-                match crate::media_backend::default_providers() {
-                    Some(providers) => crate::media_decoder::MediaVideoDecoder::open_with_cancel(
-                        &url,
-                        Arc::new(providers),
-                        ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref()),
-                        Arc::clone(&init_cancel),
-                    )
-                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>),
-                    None => Err(VideoError::DecoderInit(
-                        "no media backend is built, enable the ffmpeg feature".to_string(),
-                    )),
+                match crate::decode_open::open_session(&url, &decode_pin, Arc::clone(&init_cancel))
+                {
+                    Ok(opened) => {
+                        *decode_attempts.lock() = Some(opened.attempts);
+                        Ok(Box::new(opened.decoder) as Box<dyn VideoDecoderBackend + Send>)
+                    }
+                    Err(e) => Err(VideoError::DecoderInit(e)),
                 }
             };
 
@@ -890,7 +898,11 @@ impl CorePlayer {
 
     #[cfg(all(
         ffmpeg_backend,
-        any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
     ))]
     fn audio_url(&self) -> String {
         self.opened_url
@@ -1068,6 +1080,21 @@ impl CorePlayer {
             Some(handle) => Some(handle.get()),
             None => self.decode_path.clone(),
         }
+    }
+
+    pub fn pin_decoder(&mut self, pin: crate::decode_open::Pin) {
+        self.decode_pin = pin;
+    }
+
+    pub fn decoder_pick(&self) -> Option<crate::decode_open::DecoderPick> {
+        let info = self.decode_path()?;
+        let attempts = self
+            .decode_attempts
+            .lock()
+            .as_ref()
+            .map(|a| a.list())
+            .unwrap_or_default();
+        Some(crate::decode_open::pick_of(&info, attempts))
     }
 
     pub fn media_info(&self) -> crate::media_info::MediaInfo {

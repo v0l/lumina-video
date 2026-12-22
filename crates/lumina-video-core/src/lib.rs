@@ -50,6 +50,8 @@ pub mod present_meter;
 pub mod probe;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_attempts;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod decode_open;
 #[cfg(target_os = "linux")]
 pub mod gpu_memory;
 pub mod display_probe;
