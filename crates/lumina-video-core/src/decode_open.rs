@@ -389,6 +389,13 @@ pub fn hardware_candidates() -> Vec<Candidate> {
 
 pub fn providers(candidates: Vec<Candidate>, attempts: Arc<Attempts>) -> Option<MediaProviders> {
     let mut p = crate::media_backend::default_providers()?;
+    #[cfg(all(
+        ffmpeg_backend,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    if semi_planar_software() {
+        p.software_video = Arc::new(crate::ffmpeg_media::FfmpegVideoProvider { semi_planar: true });
+    }
     let bad = known_bad();
     p.hardware_video = candidates
         .into_iter()
@@ -404,6 +411,15 @@ pub fn providers(candidates: Vec<Candidate>, attempts: Arc<Attempts>) -> Option<
 }
 
 static FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static SEMI_PLANAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_semi_planar_software(on: bool) {
+    SEMI_PLANAR.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+fn semi_planar_software() -> bool {
+    SEMI_PLANAR.load(std::sync::atomic::Ordering::SeqCst)
+}
 const FORCE_NONE: u8 = 0;
 const FORCE_SOFT: u8 = 1;
 const FORCE_HARD: u8 = 2;

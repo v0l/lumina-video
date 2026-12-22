@@ -20,7 +20,7 @@ pub fn providers() -> MediaProviders {
     MediaProviders {
         demuxer: Arc::new(FfmpegDemuxerProvider),
         hardware_video: Vec::new(),
-        software_video: Arc::new(FfmpegVideoProvider),
+        software_video: Arc::new(FfmpegVideoProvider::default()),
         audio: Arc::new(FfmpegAudioProvider),
         subtitle: Arc::new(FfmpegSubtitleProvider),
     }
@@ -568,7 +568,10 @@ impl FfmpegDemuxer {
     }
 }
 
-pub struct FfmpegVideoProvider;
+#[derive(Default)]
+pub struct FfmpegVideoProvider {
+    pub semi_planar: bool,
+}
 
 impl VideoDecoderProvider for FfmpegVideoProvider {
     fn name(&self) -> &str {
@@ -608,6 +611,7 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
                 decoder,
                 scaler: None,
                 time_base: (1, 1_000_000),
+                semi_planar: self.semi_planar,
             }),
             packets: Box::new(FfPacketFactory::new()),
         })
@@ -632,6 +636,7 @@ impl VideoDecoderProvider for FfmpegVideoProvider {
             decoder,
             scaler: None,
             time_base: stream.time_base,
+            semi_planar: self.semi_planar,
         }))
     }
 }
@@ -1064,6 +1069,7 @@ struct FfmpegVideoDecode {
     decoder: ffmpeg::decoder::Video,
     scaler: Option<ffmpeg::software::scaling::Context>,
     time_base: (i32, i32),
+    semi_planar: bool,
 }
 
 // SAFETY: the decoder and scaler are owned by this value alone and are only used
@@ -1072,6 +1078,67 @@ unsafe impl Send for FfmpegVideoDecode {}
 
 impl FfmpegVideoDecode {
     fn convert(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, MediaError> {
+        match frame.format() {
+            ffmpeg::format::Pixel::NV12 => return Ok(copy_planes(frame, PixelFormat::Nv12, 2)),
+            ffmpeg::format::Pixel::P010LE => return Ok(copy_planes(frame, PixelFormat::P010, 2)),
+            _ => {}
+        }
+        if self.semi_planar {
+            return self.scale_to(frame, semi_planar_for(frame.format()));
+        }
+        self.convert_planar(frame)
+    }
+
+    fn scale_to(
+        &mut self,
+        frame: &ffmpeg::frame::Video,
+        (target, out_format): (ffmpeg::format::Pixel, PixelFormat),
+    ) -> Result<CpuFrame, MediaError> {
+        let (src, w, h) = (frame.format(), frame.width(), frame.height());
+        let stale = self.scaler.as_ref().is_none_or(|s| {
+            let i = s.input();
+            i.format != src || i.width != w || i.height != h || s.output().format != target
+        });
+        if stale {
+            self.scaler = Some(
+                ffmpeg::software::scaling::Context::get(
+                    src,
+                    w,
+                    h,
+                    target,
+                    w,
+                    h,
+                    ffmpeg::software::scaling::Flags::BILINEAR,
+                )
+                .map_err(|e| MediaError::Decode(format!("scaler: {e}")))?,
+            );
+        }
+        let Some(scaler) = self.scaler.as_mut() else {
+            return Err(MediaError::Decode("scaler missing".into()));
+        };
+        let mut out = ffmpeg::frame::Video::empty();
+        scaler
+            .run(frame, &mut out)
+            .map_err(|e| MediaError::Decode(format!("scale: {e}")))?;
+        let planes = out_format.num_planes();
+        Ok(copy_planes(&out, out_format, planes))
+    }
+}
+
+pub fn semi_planar_for(src: ffmpeg::format::Pixel) -> (ffmpeg::format::Pixel, PixelFormat) {
+    use ffmpeg::format::Pixel;
+    match src {
+        Pixel::YUV420P10LE
+        | Pixel::YUV422P10LE
+        | Pixel::YUV444P10LE
+        | Pixel::YUV420P12LE
+        | Pixel::P010LE => (Pixel::P010LE, PixelFormat::P010),
+        _ => (Pixel::NV12, PixelFormat::Nv12),
+    }
+}
+
+impl FfmpegVideoDecode {
+    fn convert_planar(&mut self, frame: &ffmpeg::frame::Video) -> Result<CpuFrame, MediaError> {
         match frame.format() {
             ffmpeg::format::Pixel::YUV420P => Ok(copy_planes(frame, PixelFormat::Yuv420p, 3)),
             ffmpeg::format::Pixel::NV12 => Ok(copy_planes(frame, PixelFormat::Nv12, 2)),
