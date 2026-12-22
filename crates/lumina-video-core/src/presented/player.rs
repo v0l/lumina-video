@@ -261,6 +261,7 @@ impl PresentedPlayer {
         );
         Ok(PacketAudio::open_platform_bitstream(
             stream.time_base,
+            stream.sample_rate,
             AudioHandle::new(),
             Box::new(sink),
         ))
