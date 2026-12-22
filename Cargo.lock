@@ -3018,6 +3018,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2",
  "symphonia-codec-aac",
  "symphonia-core",
  "tempfile",

@@ -93,6 +93,17 @@ pub mod packet_player;
     target_os = "windows"
 ))]
 pub mod platform_audio;
+pub mod media_names;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod player_api;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod player_builder;
+#[cfg(all(
+    target_os = "linux",
+    ffmpeg_backend,
+    any(feature = "hwmedia", feature = "tv-pipeline")
+))]
+pub mod presented;
 pub mod playback_plan;
 pub mod present_meter;
 pub mod presented_pacing;

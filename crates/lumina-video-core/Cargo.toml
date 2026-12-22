@@ -131,6 +131,7 @@ default = ["ffmpeg", "device-audio"]
 ffmpeg = ["dep:ffmpeg-next"]
 device-audio = ["dep:cpal"]
 hwmedia = ["hwmedia/wgpu", "hwmedia/nvidia", "hwmedia/vaapi", "hwmedia/v4l2", "hwmedia/webos"]
+tv-pipeline = ["hwmedia/webos"]
 windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
 
 [lints.rust]
@@ -142,6 +143,7 @@ rustls-pemfile = "2"
 
 [dev-dependencies]
 pollster = "0.4"
+sha2 = "0.10"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(unix)'.dev-dependencies]

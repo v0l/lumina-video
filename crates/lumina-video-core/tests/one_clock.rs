@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 const CLOCK_USERS: [&str; 2] = ["src/frame_scheduler.rs", "src/packet_player.rs"];
 
+const CLOCK_FOLLOWERS: [&str; 2] = ["src/presented/ndl_sink.rs", "src/presented/video_feed.rs"];
+
 const RETIRED_TIME_DECISIONS: [&str; 12] = [
     "video_pts_bias",
     "offset_rebase",
@@ -49,7 +51,9 @@ fn every_player_path_reads_the_one_media_clock() {
         .iter()
         .filter(|(path, text)| {
             let name = path.to_string_lossy();
-            is_player_path(text) && !name.ends_with("media_clock.rs")
+            is_player_path(text)
+                && !name.ends_with("media_clock.rs")
+                && !CLOCK_FOLLOWERS.iter().any(|f| name.ends_with(f))
         })
         .map(|(path, _)| path.to_string_lossy().into_owned())
         .collect();
@@ -62,6 +66,12 @@ fn every_player_path_reads_the_one_media_clock() {
     );
     for (path, text) in &sources {
         let name = path.to_string_lossy();
+        if CLOCK_FOLLOWERS.iter().any(|u| name.ends_with(u)) {
+            assert!(
+                text.contains("fn set_clock(") && !text.contains("MediaClock::new"),
+                "{name} follows the packet player's clock sample and must not keep a clock of its own"
+            );
+        }
         if CLOCK_USERS.iter().any(|u| name.ends_with(u)) {
             assert!(
                 text.contains("MediaClock"),
