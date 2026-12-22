@@ -43,10 +43,14 @@ impl PresentedLayer {
         any(feature = "hwmedia", feature = "tv-pipeline")
     ))]
     pub fn platform(screen: (u32, u32)) -> Option<PresentedLayer> {
-        Some(
-            PresentedLayer::new(hwmedia::webos::backend(), screen)
-                .with_sound(crate::presented::sound_output::tv_sound()),
-        )
+        let layer = PresentedLayer::new(hwmedia::webos::backend(), screen)
+            .with_sound(crate::presented::sound_output::tv_sound());
+        let offer = layer.offer();
+        if offer.state != OptionState::Chosen {
+            tracing::info!("no platform layer here: {}", offer.reason);
+            return None;
+        }
+        Some(layer)
     }
 
     #[cfg(not(all(
