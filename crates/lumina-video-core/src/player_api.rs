@@ -170,6 +170,26 @@ pub struct AudioPlanReading {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct AudioOut {
+    pub passthrough: bool,
+    pub codec: String,
+    pub channels: u32,
+    pub atmos: bool,
+}
+
+impl AudioOut {
+    pub fn display(&self) -> String {
+        let layout = crate::media_names::channel_layout(self.channels);
+        if self.passthrough {
+            let atmos = if self.atmos { " Atmos" } else { "" };
+            format!("{}{atmos} bitstream, {layout}", self.codec)
+        } else {
+            format!("PCM {layout}")
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PresentedReading {
     pub backend: String,
     pub hardware: bool,
@@ -181,7 +201,7 @@ pub struct PresentedReading {
     pub size: (u32, u32),
     pub frame_rate: Option<f32>,
     pub audio_codec: Option<String>,
-    pub audio_note: Option<String>,
+    pub audio_out: Option<AudioOut>,
     pub audio_plan: AudioPlanReading,
     pub dolby_vision: Option<String>,
 }
@@ -252,7 +272,7 @@ impl PresentedReading {
             size,
             frame_rate: frame_rate.filter(|f| *f > 0.0),
             audio_codec: None,
-            audio_note: None,
+            audio_out: None,
             audio_plan: Default::default(),
             dolby_vision: None,
         }

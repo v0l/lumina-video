@@ -411,6 +411,21 @@ impl PresentedPlayer {
                 }
             })
         });
+        let audio_out = audio_info.as_ref().map(|a| {
+            let passthrough = self.passthrough.get();
+            crate::player_api::AudioOut {
+                passthrough,
+                codec: crate::audio_policy::AudioCodec::classify(&a.codec)
+                    .display()
+                    .to_string(),
+                channels: if passthrough {
+                    a.channels
+                } else {
+                    u32::from(crate::packet_audio::OUTPUT_CHANNELS)
+                },
+                atmos: a.object_audio(),
+            }
+        });
         let audio_note = audio_info.as_ref().map(|a| {
             let codec = crate::media_names::audio_codec_name(&a.codec);
             let atmos = if a.object_audio() { " Atmos" } else { "" };
@@ -436,7 +451,7 @@ impl PresentedPlayer {
             decoded_size: size,
             presented: video_info.as_ref().map(|v| PresentedReading {
                 audio_codec: audio_info.as_ref().map(|a| a.codec.clone()),
-                audio_note: audio_note.clone(),
+                audio_out: audio_out.clone(),
                 audio_plan: audio_plan.clone(),
                 dolby_vision: dolby_vision.clone(),
                 ..PresentedReading::describe(
