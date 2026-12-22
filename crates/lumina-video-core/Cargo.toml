@@ -28,6 +28,7 @@ ndk = { version = "0.9", features = ["api-level-26", "media"] }
 ndk-context = "0.1"
 ndk-sys = { version = "0.6" }
 opus = { workspace = true }
+pollster = "0.4"
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
 webpki-roots = { workspace = true }

@@ -193,14 +193,24 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
     adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
 #[derive(Debug, Clone, Default)]
 pub struct GpuSelection {
     pub pci_bus: Option<String>,
     pub masked: wgpu::Features,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "android",
+    target_os = "ios"
+))]
 pub fn open_gpu(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
