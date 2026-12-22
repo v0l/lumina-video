@@ -156,11 +156,12 @@ fn the_plan_lists_the_route_first_and_then_what_the_chosen_route_negotiated() {
         .negotiate()
         .plan()
         .unwrap();
-    assert_eq!(frames[0].stage, ROUTE_STAGE);
     assert!(
-        frames
-            .iter()
-            .any(|o| o.stage != ROUTE_STAGE && o.state == OptionState::Chosen),
+        frames.iter().all(|o| o.stage != ROUTE_STAGE),
+        "no layer was offered, so there is no route to choose between: {frames:?}"
+    );
+    assert!(
+        frames.iter().any(|o| o.state == OptionState::Chosen),
         "{frames:?}"
     );
 

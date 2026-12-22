@@ -557,7 +557,11 @@ impl PlayerConfig {
     }
 
     pub fn plan(&self) -> Result<Vec<PlanOption>, String> {
-        let mut options = self.route_options();
+        let mut options = if self.builder.layer.is_some() {
+            self.route_options()
+        } else {
+            Vec::new()
+        };
         options.extend(self.source_options()?);
         Ok(options)
     }
