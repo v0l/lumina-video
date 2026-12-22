@@ -20,8 +20,18 @@ pub mod abr;
 pub mod android_media;
 pub mod annexb;
 pub mod audio;
-pub mod audio_tap;
-pub mod numbered_audio;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audio_buffer;
+pub mod audio_desc;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audio_only;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+))]
+pub mod audio_output;
 pub mod audio_passthrough;
 pub mod audio_policy;
 #[cfg(any(
@@ -30,56 +40,38 @@ pub mod audio_policy;
     target_os = "windows",
     all(target_os = "linux", feature = "device-audio")
 ))]
-pub mod audio_output;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "android",
-    target_os = "windows",
-    all(target_os = "linux", feature = "device-audio")
-))]
 pub(crate) mod audio_pump;
+pub mod audio_tap;
+pub mod capabilities;
 pub mod colour;
 pub mod colour_parse;
-pub mod dolby_vision_route;
-pub mod decode_path;
-pub mod capabilities;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod audio_buffer;
-pub mod present_meter;
-#[cfg(all(target_os = "linux", ffmpeg_backend))]
-pub mod probe;
+#[cfg(target_os = "linux")]
+pub mod compositor_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_attempts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_open;
-pub mod audio_desc;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod audio_only;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod metrics;
-pub mod stream_scan;
-#[cfg(target_os = "linux")]
-pub mod gpu_memory;
+pub mod decode_path;
 pub mod display_probe;
-#[cfg(target_os = "linux")]
-pub mod compositor_output;
+pub mod dolby_vision_route;
 #[cfg(all(
     ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
-#[cfg(all(
-    ffmpeg_backend,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-pub mod ranged_http;
+#[cfg(target_os = "linux")]
+pub mod gpu_memory;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod hls_open;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_clock;
 pub mod media_decoder;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod hls_open;
 pub mod media_info;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod metrics;
+pub mod numbered_audio;
+pub mod output_choice;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
@@ -93,16 +85,24 @@ pub mod packet_audio;
     target_os = "android",
     target_os = "windows"
 ))]
-pub mod platform_audio;
+pub mod packet_player;
 #[cfg(any(
     target_os = "macos",
     target_os = "linux",
     target_os = "android",
     target_os = "windows"
 ))]
-pub mod packet_player;
+pub mod platform_audio;
 pub mod playback_plan;
+pub mod present_meter;
 pub mod presented_pacing;
+#[cfg(all(target_os = "linux", ffmpeg_backend))]
+pub mod probe;
+#[cfg(all(
+    ffmpeg_backend,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod ranged_http;
 pub mod read_ahead;
 #[cfg(any(
     target_os = "macos",
@@ -111,6 +111,9 @@ pub mod read_ahead;
     target_os = "windows"
 ))]
 pub mod ring_feed;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod stream_probe;
+pub mod stream_scan;
 pub mod subtitles;
 pub mod tonemap;
 pub mod video;
@@ -194,6 +197,8 @@ pub mod windows_video;
 ))]
 pub mod zero_copy;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod deinterlace;
 #[cfg(any(
     target_os = "macos",
     target_os = "ios",
@@ -201,13 +206,6 @@ pub mod zero_copy;
     target_os = "android"
 ))]
 pub mod gpu_video;
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "linux",
-    target_os = "android"
-))]
-pub mod deinterlace;
 
 #[cfg(any(
     target_os = "macos",

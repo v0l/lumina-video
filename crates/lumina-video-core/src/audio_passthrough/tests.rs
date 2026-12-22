@@ -710,7 +710,12 @@ fn descriptors_are_typed_with_channels_and_rates() {
     assert_eq!(sads[4].format, EldFormat::TrueHd);
     assert_eq!(
         eld.bitstreams(),
-        vec![EldFormat::Ac3, EldFormat::Dts, EldFormat::Eac3, EldFormat::TrueHd]
+        vec![
+            EldFormat::Ac3,
+            EldFormat::Dts,
+            EldFormat::Eac3,
+            EldFormat::TrueHd
+        ]
     );
     assert!(eld.accepts(EldFormat::TrueHd));
     assert!(!eld.accepts(EldFormat::DtsHd));

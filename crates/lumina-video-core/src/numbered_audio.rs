@@ -105,9 +105,11 @@ impl PlayedOrder {
     }
 
     pub fn observe(&self, buffer: &[f32], flushes_applied: u64) {
-        self.offered.fetch_add(buffer.len() as u64, Ordering::Relaxed);
+        self.offered
+            .fetch_add(buffer.len() as u64, Ordering::Relaxed);
         if let Some(v) = buffer.iter().find(|v| **v != 0.0) {
-            self.first_nonzero_bits.store(u64::from(v.to_bits()) + 1, Ordering::Relaxed);
+            self.first_nonzero_bits
+                .store(u64::from(v.to_bits()) + 1, Ordering::Relaxed);
         }
         let mut run = self.run.lock().unwrap_or_else(|e| e.into_inner());
         if flushes_applied > 0 {
@@ -171,7 +173,8 @@ mod tests {
     #[test]
     fn a_repeat_and_a_backward_jump_are_counted_and_a_flush_starts_a_new_run() {
         let order = PlayedOrder::default();
-        let frames = |ns: &[u64]| -> Vec<f32> { ns.iter().flat_map(|n| encode_frame_f32(*n)).collect() };
+        let frames =
+            |ns: &[u64]| -> Vec<f32> { ns.iter().flat_map(|n| encode_frame_f32(*n)).collect() };
         order.observe(&frames(&[10, 11, 12, 12, 13, 5, 6]), 0);
         let r = order.reading();
         assert_eq!(r.violations, 2);

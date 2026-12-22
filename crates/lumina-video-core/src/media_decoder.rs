@@ -384,7 +384,9 @@ impl MediaVideoDecoder {
                 active,
             }
         });
-        let video = opening_video_stream(&info).cloned().ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
+        let video = opening_video_stream(&info)
+            .cloned()
+            .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
@@ -414,7 +416,8 @@ impl MediaVideoDecoder {
         demuxer
             .set_active_streams(&[video.index])
             .map_err(video_error)?;
-        let demuxer: Box<dyn Demuxer> = Box::new(crate::read_ahead::ReadAhead::spawn_checked(demuxer));
+        let demuxer: Box<dyn Demuxer> =
+            Box::new(crate::read_ahead::ReadAhead::spawn_checked(demuxer));
         Ok(Self {
             cancel,
             providers,
@@ -955,6 +958,14 @@ impl VideoDecoderBackend for MediaVideoDecoder {
 
     fn media_info(&self) -> Option<MediaInfoHandle> {
         Some(self.media.clone())
+    }
+
+    #[cfg(all(
+        ffmpeg_backend,
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    fn stream_colour(&self) -> Option<crate::colour::ColourInfo> {
+        self.colour()
     }
 
     fn decode_path(&self) -> DecodePathInfo {
@@ -2239,7 +2250,9 @@ mod tests {
     #[test]
     fn a_software_decoder_slower_than_the_frame_interval_moves_playback_to_a_smaller_variant() {
         let mut info = two_variant_info();
-        info.streams.iter_mut().for_each(|s| s.frame_rate = Some(200.0));
+        info.streams
+            .iter_mut()
+            .for_each(|s| s.frame_rate = Some(200.0));
         let mut providers = fake_providers(info, true);
         if let Some(p) = Arc::get_mut(&mut providers) {
             p.software_video = Arc::new(SlowProvider);

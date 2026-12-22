@@ -592,7 +592,10 @@ mod tests {
         let monitor = refresh_mhz_from_edid(&parse_hex(MONITOR));
         for set in [&odyssey, &monitor] {
             assert!(!set.is_empty());
-            assert!(set.iter().all(|m| (23_000..=500_000).contains(m)), "{set:?}");
+            assert!(
+                set.iter().all(|m| (23_000..=500_000).contains(m)),
+                "{set:?}"
+            );
         }
         assert!(refresh_mhz_from_edid(&[0u8; 128]).is_empty());
         assert!(refresh_mhz_from_edid(&[]).is_empty());

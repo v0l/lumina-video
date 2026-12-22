@@ -399,9 +399,7 @@ impl RingBufferConsumer {
 
         // Buffer empty
         if rp == wp {
-            if !self.starved
-                && s.alive.load(Ordering::Acquire)
-                && !s.ended.load(Ordering::Acquire)
+            if !self.starved && s.alive.load(Ordering::Acquire) && !s.ended.load(Ordering::Acquire)
             {
                 self.starved = true;
                 s.underrun_count.fetch_add(1, Ordering::Relaxed);
@@ -553,7 +551,8 @@ mod tests {
     }
 
     #[test]
-    fn a_successor_made_after_a_flush_was_seen_does_not_replay_it_and_one_made_before_still_sees_it() {
+    fn a_successor_made_after_a_flush_was_seen_does_not_replay_it_and_one_made_before_still_sees_it(
+    ) {
         let (producer, mut first) = audio_ring_buffer(RingBufferConfig {
             capacity_samples: 1024,
             prefill_samples: 2,

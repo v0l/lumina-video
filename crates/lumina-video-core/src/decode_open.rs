@@ -63,6 +63,17 @@ pub struct DecoderPick {
     pub attempts: Vec<DecoderAttempt>,
 }
 
+impl DecoderPick {
+    pub fn named(element: &str, hardware: bool) -> DecoderPick {
+        DecoderPick {
+            element: element.to_string(),
+            hardware,
+            reason: None,
+            attempts: Vec::new(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Attempts(Mutex<Vec<DecoderAttempt>>);
 

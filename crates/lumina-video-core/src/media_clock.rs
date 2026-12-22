@@ -448,8 +448,10 @@ mod tests {
 
     #[test]
     fn two_frames_stamped_together_before_a_gap_are_both_shown_one_refresh_apart() {
-        let mut queue: std::collections::VecDeque<Duration> =
-            [1_040u64, 1_040, 1_120, 1_160].iter().map(|p| ms(*p)).collect();
+        let mut queue: std::collections::VecDeque<Duration> = [1_040u64, 1_040, 1_120, 1_160]
+            .iter()
+            .map(|p| ms(*p))
+            .collect();
         queue[0] = Duration::from_micros(1_039_989);
         let mut shown = Vec::new();
         for clock in [1_040u64, 1_057, 1_074, 1_120] {

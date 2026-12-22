@@ -194,7 +194,11 @@ mod tests {
         let offer = surface_offer(&caps);
         assert_eq!(offer.hdr, SurfaceHdr::default());
         assert_eq!(offer.formats.len(), 1);
-        assert!(offer.formats[0].contains("Bgra8Unorm"), "{:?}", offer.formats);
+        assert!(
+            offer.formats[0].contains("Bgra8Unorm"),
+            "{:?}",
+            offer.formats
+        );
     }
 
     #[test]

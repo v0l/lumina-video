@@ -29,7 +29,11 @@ pub fn set_host(id: Option<cpal::HostId>) {
 
 static REJECTED_HOSTS: Mutex<Vec<cpal::HostId>> = Mutex::new(Vec::new());
 
-fn usable_host(wanted: cpal::HostId, available: &[cpal::HostId], rejected: &[cpal::HostId]) -> cpal::HostId {
+fn usable_host(
+    wanted: cpal::HostId,
+    available: &[cpal::HostId],
+    rejected: &[cpal::HostId],
+) -> cpal::HostId {
     if !rejected.contains(&wanted) {
         return wanted;
     }
@@ -53,13 +57,20 @@ pub fn reject_host(id: cpal::HostId, reason: &str) -> bool {
     tracing::warn!(
         "Audio host {} rejected: {reason}; {}",
         id.name(),
-        if another_left { "trying the next host" } else { "no host left to try" }
+        if another_left {
+            "trying the next host"
+        } else {
+            "no host left to try"
+        }
     );
     another_left
 }
 
 fn replace_rejected(wanted: cpal::HostId) -> cpal::Host {
-    let rejected = REJECTED_HOSTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let rejected = REJECTED_HOSTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
     let id = usable_host(wanted, &cpal::available_hosts(), &rejected);
     cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
 }
@@ -73,6 +84,18 @@ fn forced_host() -> Option<cpal::Host> {
             None
         }
     }
+}
+
+pub fn prefer_named(name: &str) {
+    set_preferred_output(find_output_id(name));
+}
+
+pub fn prefer_alsa(pcm: &str) {
+    set_preferred_output(Some(alsa_output_id(pcm)));
+}
+
+pub fn prefer_default() {
+    set_preferred_output(None);
 }
 
 pub fn set_preferred_output(id: Option<String>) {
@@ -121,13 +144,18 @@ pub fn find_output_id(needle: &str) -> Option<String> {
 }
 
 fn find_in(needle: &str, listed: &[OutputDevice]) -> Option<String> {
-    let exact = listed.iter().find(|d| d.id == needle || d.id.ends_with(&format!(":{needle}")));
+    let exact = listed
+        .iter()
+        .find(|d| d.id == needle || d.id.ends_with(&format!(":{needle}")));
     exact
         .or_else(|| listed.iter().find(|d| d.id.contains(needle)))
         .map(|d| d.id.clone())
 }
 
-pub fn choose_device_id<'a>(wanted: Option<&str>, listed: &'a [OutputDevice]) -> Option<&'a OutputDevice> {
+pub fn choose_device_id<'a>(
+    wanted: Option<&str>,
+    listed: &'a [OutputDevice],
+) -> Option<&'a OutputDevice> {
     wanted.and_then(|w| listed.iter().find(|d| d.id == w))
 }
 
@@ -339,7 +367,10 @@ mod tests {
         let available = [PulseAudio, Alsa];
         assert_eq!(usable_host(PulseAudio, &available, &[]), PulseAudio);
         assert_eq!(usable_host(PulseAudio, &available, &[PulseAudio]), Alsa);
-        assert_eq!(usable_host(PulseAudio, &available, &[PulseAudio, Alsa]), PulseAudio);
+        assert_eq!(
+            usable_host(PulseAudio, &available, &[PulseAudio, Alsa]),
+            PulseAudio
+        );
     }
 
     #[test]
@@ -369,7 +400,8 @@ mod tests {
         let socket = dir.join("native");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let candidates = vec![PathBuf::from("/nonexistent/pulse/native"), socket.clone()];
-        let choice = choose_pulse_server(None, Some("/tmp/xdg-none"), &candidates, probe_pulse_socket);
+        let choice =
+            choose_pulse_server(None, Some("/tmp/xdg-none"), &candidates, probe_pulse_socket);
         assert_eq!(choice, PulseChoice::Found(socket));
         drop(listener);
         let _ = std::fs::remove_dir_all(dir);
@@ -379,14 +411,24 @@ mod tests {
     fn an_environment_server_wins_and_a_missing_socket_lists_every_reason() {
         let candidates = vec![PathBuf::from("/a/native"), PathBuf::from("/b/native")];
         assert_eq!(
-            choose_pulse_server(Some("unix:/x"), None, &candidates, pretend_only("/b/native")),
+            choose_pulse_server(
+                Some("unix:/x"),
+                None,
+                &candidates,
+                pretend_only("/b/native")
+            ),
             PulseChoice::FromEnvironment("unix:/x".into())
         );
         assert_eq!(
             choose_pulse_server(None, None, &candidates, pretend_only("/b/native")),
             PulseChoice::Found(PathBuf::from("/b/native"))
         );
-        match choose_pulse_server(None, Some("/run/user/1"), &candidates, pretend_only("/nowhere")) {
+        match choose_pulse_server(
+            None,
+            Some("/run/user/1"),
+            &candidates,
+            pretend_only("/nowhere"),
+        ) {
             PulseChoice::Unavailable(reasons) => assert_eq!(reasons.len(), 3, "{reasons:?}"),
             other => panic!("{other:?}"),
         }
@@ -410,34 +452,65 @@ mod tests {
 
     fn listed() -> Vec<OutputDevice> {
         vec![
-            OutputDevice { id: "alsa:default".into(), name: "Default".into(), is_default: true },
-            OutputDevice { id: "alsa:hw:1".into(), name: "HDMI".into(), is_default: false },
+            OutputDevice {
+                id: "alsa:default".into(),
+                name: "Default".into(),
+                is_default: true,
+            },
+            OutputDevice {
+                id: "alsa:hw:1".into(),
+                name: "HDMI".into(),
+                is_default: false,
+            },
         ]
     }
 
     #[test]
     fn a_chosen_output_is_found_by_id_and_an_unknown_one_is_not() {
         let l = listed();
-        assert_eq!(choose_device_id(Some("alsa:hw:1"), &l).map(|d| d.name.as_str()), Some("HDMI"));
+        assert_eq!(
+            choose_device_id(Some("alsa:hw:1"), &l).map(|d| d.name.as_str()),
+            Some("HDMI")
+        );
         assert!(choose_device_id(Some("alsa:gone"), &l).is_none());
         assert!(choose_device_id(None, &l).is_none());
     }
 
     #[test]
     fn a_raw_hw_device_is_chosen_through_plughw_so_the_stream_is_converted() {
-        assert_eq!(alsa_output_id("hw:CARD=vc4hdmi0,DEV=0"), "alsa:plughw:CARD=vc4hdmi0,DEV=0");
-        assert_eq!(alsa_output_id("plughw:CARD=x,DEV=0"), "alsa:plughw:CARD=x,DEV=0");
+        assert_eq!(
+            alsa_output_id("hw:CARD=vc4hdmi0,DEV=0"),
+            "alsa:plughw:CARD=vc4hdmi0,DEV=0"
+        );
+        assert_eq!(
+            alsa_output_id("plughw:CARD=x,DEV=0"),
+            "alsa:plughw:CARD=x,DEV=0"
+        );
         assert_eq!(alsa_output_id("default"), "alsa:default");
     }
 
     #[test]
     fn a_server_node_name_finds_the_device_whose_id_ends_with_it() {
         let l = vec![
-            OutputDevice { id: "pipewire:alsa_output.hdmi".into(), name: "HDMI".into(), is_default: false },
-            OutputDevice { id: "pipewire:tvb-null".into(), name: "Null".into(), is_default: false },
+            OutputDevice {
+                id: "pipewire:alsa_output.hdmi".into(),
+                name: "HDMI".into(),
+                is_default: false,
+            },
+            OutputDevice {
+                id: "pipewire:tvb-null".into(),
+                name: "Null".into(),
+                is_default: false,
+            },
         ];
-        assert_eq!(find_in("tvb-null", &l).as_deref(), Some("pipewire:tvb-null"));
-        assert_eq!(find_in("hdmi", &l).as_deref(), Some("pipewire:alsa_output.hdmi"));
+        assert_eq!(
+            find_in("tvb-null", &l).as_deref(),
+            Some("pipewire:tvb-null")
+        );
+        assert_eq!(
+            find_in("hdmi", &l).as_deref(),
+            Some("pipewire:alsa_output.hdmi")
+        );
         assert_eq!(find_in("gone", &l), None);
     }
 

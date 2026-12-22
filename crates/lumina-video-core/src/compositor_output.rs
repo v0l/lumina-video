@@ -163,12 +163,10 @@ pub fn read_outputs() -> Result<Vec<OutputNow>, String> {
     let mut held = Vec::new();
     for (index, (name, version)) in outputs.iter().enumerate() {
         state.outputs.push(Entry::default());
-        let output: wl_output::WlOutput = globals.registry().bind(
-            *name,
-            (*version).min(WL_OUTPUT_NAME_SINCE),
-            &handle,
-            index,
-        );
+        let output: wl_output::WlOutput =
+            globals
+                .registry()
+                .bind(*name, (*version).min(WL_OUTPUT_NAME_SINCE), &handle, index);
         let colour = manager.get_output(&output, &handle, index);
         let description = colour.get_image_description(&handle, index);
         held.push((output, colour, description));

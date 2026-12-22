@@ -97,7 +97,9 @@ impl AbrController {
     fn sustainable(&self, index: usize, interval: Duration) -> bool {
         let pixels = self.pixels.get(index).copied().unwrap_or(0);
         match self.decode_ns_per_pixel {
-            Some(per_pixel) if pixels > 0 => per_pixel * pixels as f64 <= interval.as_nanos() as f64,
+            Some(per_pixel) if pixels > 0 => {
+                per_pixel * pixels as f64 <= interval.as_nanos() as f64
+            }
             _ => true,
         }
     }

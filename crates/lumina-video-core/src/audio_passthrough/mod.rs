@@ -20,14 +20,15 @@ pub use bitstream::{
     source_of, BitstreamReader, CompressedFrame, PassthroughError, PassthroughPlayer,
     PassthroughSink, Pump, SinkError, CODEC_CHANGE_PAUSE, SEEK_PAUSE,
 };
-use hwmedia::sink::{Reading, Sink, SinkEntry};
+pub use framing::FramingError;
 pub use hwmedia::sink::{
     DescriptorDetail, Eld, EldFormat, EldLayout, EldSad, OutputKind, SinkReading,
 };
-pub use framing::FramingError;
+use hwmedia::sink::{Reading, Sink, SinkEntry};
 pub use iec61937::{Iec61937Packer, PackError};
 pub use sink_report::{
-    hdmi_route, platform_route, platform_route_to, sink_route, spdif_route, FormatVerdict, PassthroughRoute, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
+    hdmi_route, platform_route, platform_route_to, sink_route, spdif_route, FormatVerdict,
+    PassthroughRoute, PlatformAudio, PlatformOutput, RouteKind, SinkFormat, Support,
     SPDIF_CHANNELS, SPDIF_MAX_CARRIER_HZ,
 };
 

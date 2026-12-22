@@ -98,7 +98,14 @@ pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64,
     };
     let pass = SandDetile::new(device).map_err(|e| e.to_string())?;
     let took = pass
-        .measure(device, queue, layout, side, side, WideSamples::for_device(device))
+        .measure(
+            device,
+            queue,
+            layout,
+            side,
+            side,
+            WideSamples::for_device(device),
+        )
         .map_err(|e| e.to_string())?;
     let megapixels = f64::from(side) * f64::from(side) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
     Ok(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels)
@@ -241,7 +248,8 @@ pub fn open_gpu(
     Ok((adapter, device, queue))
 }
 
-static OPENED: std::sync::Mutex<Option<crate::playback_plan::GpuCaps>> = std::sync::Mutex::new(None);
+static OPENED: std::sync::Mutex<Option<crate::playback_plan::GpuCaps>> =
+    std::sync::Mutex::new(None);
 
 #[cfg(any(
     target_os = "linux",
@@ -296,8 +304,16 @@ pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
             name: entry_name(e),
             hardware: true,
             codec: e.codec.name().to_string(),
-            max_width: if e.max_width == 0 { UNBOUNDED } else { e.max_width },
-            max_height: if e.max_height == 0 { UNBOUNDED } else { e.max_height },
+            max_width: if e.max_width == 0 {
+                UNBOUNDED
+            } else {
+                e.max_width
+            },
+            max_height: if e.max_height == 0 {
+                UNBOUNDED
+            } else {
+                e.max_height
+            },
             bit_depths: e.bit_depths.clone(),
             native: native_kinds(e),
             pci_bus_id: e
@@ -366,7 +382,15 @@ pub fn software_decoders() -> Vec<DecoderCaps> {
                 .video()
                 .ok()
                 .and_then(|v| v.formats())
-                .map(|formats| formats.map(|f| f.descriptor().map(|d| depth_of_format_name(d.name())).unwrap_or(8)).collect())
+                .map(|formats| {
+                    formats
+                        .map(|f| {
+                            f.descriptor()
+                                .map(|d| depth_of_format_name(d.name()))
+                                .unwrap_or(8)
+                        })
+                        .collect()
+                })
                 .unwrap_or_default();
             depths.sort_unstable();
             depths.dedup();
@@ -386,7 +410,9 @@ pub fn software_decoders() -> Vec<DecoderCaps> {
 
 pub fn depth_of_format_name(name: &str) -> u8 {
     let deep = |d: &str| {
-        ["le", "be"].iter().any(|e| name.contains(&format!("{d}{e}")))
+        ["le", "be"]
+            .iter()
+            .any(|e| name.contains(&format!("{d}{e}")))
             || name.contains(&format!("p0{d}"))
     };
     if deep("12") {
@@ -406,9 +432,7 @@ pub fn video_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
 }
 
 #[cfg(device_audio_backend)]
-pub fn sink_range(
-    device: &cpal::Device,
-) -> Result<crate::playback_plan::SinkRange, String> {
+pub fn sink_range(device: &cpal::Device) -> Result<crate::playback_plan::SinkRange, String> {
     use cpal::traits::DeviceTrait;
     let configs: Vec<_> = device
         .supported_output_configs()
@@ -458,10 +482,16 @@ mod tests {
     #[test]
     fn only_hardware_video_decode_entries_become_hardware_decoders() {
         let mut caps = hwmedia::Capabilities::empty("fake");
-        caps.entries
-            .push(entry(hwmedia::Codec::Hevc, hwmedia::Implementation::Hardware, &[8, 10]));
-        caps.entries
-            .push(entry(hwmedia::Codec::H264, hwmedia::Implementation::NotHardware, &[8]));
+        caps.entries.push(entry(
+            hwmedia::Codec::Hevc,
+            hwmedia::Implementation::Hardware,
+            &[8, 10],
+        ));
+        caps.entries.push(entry(
+            hwmedia::Codec::H264,
+            hwmedia::Implementation::NotHardware,
+            &[8],
+        ));
         let found = hardware_decoders(&caps);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].codec, "hevc");
@@ -535,8 +565,11 @@ mod tests {
     fn a_hardware_only_hevc_set_still_plays_h264_through_the_builds_software_decoder() {
         use crate::playback_plan::*;
         let mut caps = hwmedia::Capabilities::empty("fake");
-        caps.entries
-            .push(entry(hwmedia::Codec::Hevc, hwmedia::Implementation::Hardware, &[8, 10]));
+        caps.entries.push(entry(
+            hwmedia::Codec::Hevc,
+            hwmedia::Implementation::Hardware,
+            &[8, 10],
+        ));
         let inputs = inputs_for(&caps, &[], ("h264", 8, 1920, 1080), true);
         let chosen = plan(&inputs, &[]).video.unwrap().unwrap().decoder;
         assert!(!chosen.hardware);
@@ -558,7 +591,9 @@ mod tests {
                 for native in [vec![], vec![hwmedia::NativeKind::DmaBuf]] {
                     for max in [(1920u32, 1088u32), (4096, 4096)] {
                         for dmabuf_import in [false, true] {
-                            for source in [(8u8, 1920u32, 1080u32), (10, 3840, 1604), (10, 1280, 720)] {
+                            for source in
+                                [(8u8, 1920u32, 1080u32), (10, 3840, 1604), (10, 1280, 720)]
+                            {
                                 cells += 1;
                                 let mut caps = hwmedia::Capabilities::empty("linux");
                                 let absent = match implementation {
@@ -595,7 +630,10 @@ mod tests {
                                 match implementation {
                                     None => {
                                         assert!(!video.decoder.hardware, "{label}");
-                                        assert!(named("decoder", "no V4L2 decoder node"), "{label}");
+                                        assert!(
+                                            named("decoder", "no V4L2 decoder node"),
+                                            "{label}"
+                                        );
                                     }
                                     Some(hwmedia::Implementation::Unverified) => {
                                         assert!(!video.decoder.hardware, "{label}");
@@ -611,11 +649,18 @@ mod tests {
                                         let dmabuf = !native.is_empty() && dmabuf_import;
                                         assert_eq!(
                                             video.frames,
-                                            if dmabuf { FrameRoute::DmaBuf } else { FrameRoute::CpuCopy },
+                                            if dmabuf {
+                                                FrameRoute::DmaBuf
+                                            } else {
+                                                FrameRoute::CpuCopy
+                                            },
                                             "{label}"
                                         );
                                         assert_eq!(
-                                            named("frames", "dmabuf import refused: scripted refusal"),
+                                            named(
+                                                "frames",
+                                                "dmabuf import refused: scripted refusal"
+                                            ),
                                             !native.is_empty() && !dmabuf_import,
                                             "{label}"
                                         );
@@ -635,25 +680,33 @@ mod tests {
     fn the_build_lists_its_software_decoders_with_their_bit_depths() {
         let found = software_decoders();
         assert!(found.iter().all(|d| !d.hardware));
-        assert!(found.iter().any(|d| d.codec == "h264" && d.accepts_depth(8)));
+        assert!(found
+            .iter()
+            .any(|d| d.codec == "h264" && d.accepts_depth(8)));
     }
 
     #[test]
     fn a_device_opened_by_lumina_reports_its_own_features_in_the_gpu_caps() {
         let instance = wgpu::Instance::default();
-        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, &GpuSelection::default()) else {
+        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, &GpuSelection::default())
+        else {
             return;
         };
         let caps = gpu_caps(&adapter, &device);
         assert_eq!(
             caps.texture_format_16bit_norm,
-            device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
+            device
+                .features()
+                .contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM)
         );
         assert_eq!(
             caps.max_texture_dimension,
             device.limits().max_texture_dimension_2d
         );
-        assert_eq!(wanted_features(&adapter) & !adapter.features(), wgpu::Features::empty());
+        assert_eq!(
+            wanted_features(&adapter) & !adapter.features(),
+            wgpu::Features::empty()
+        );
     }
 
     #[test]

@@ -375,12 +375,22 @@ impl AudioHandle {
         crate::audio_tap::AudioTap::new(shared)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
     pub(crate) fn tap_generation(&self) -> u64 {
         self.inner.sample_tap_generation.load(Ordering::Acquire)
     }
 
-    #[cfg(any(target_os = "macos", target_os = "android", target_os = "windows", all(target_os = "linux", feature = "device-audio")))]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
     pub(crate) fn attached_tap(&self) -> Option<Arc<crate::audio_tap::TapShared>> {
         self.inner
             .sample_tap
@@ -411,19 +421,30 @@ impl AudioHandle {
 
     pub fn note_played(&self, generation: u64, media_us: u64) {
         if generation != self.inner.played_generation.load(Ordering::Acquire) {
-            self.inner.played_generation.store(generation, Ordering::Release);
+            self.inner
+                .played_generation
+                .store(generation, Ordering::Release);
             self.reset_played_order();
         }
         let last = self.inner.played_media_us.load(Ordering::Relaxed);
         if media_us < last {
-            let step = (last - media_us).max(self.inner.played_order_worst_us.load(Ordering::Relaxed));
-            self.inner.played_order_worst_us.store(step, Ordering::Relaxed);
-            self.inner.played_order_violations.fetch_add(1, Ordering::Relaxed);
+            let step =
+                (last - media_us).max(self.inner.played_order_worst_us.load(Ordering::Relaxed));
+            self.inner
+                .played_order_worst_us
+                .store(step, Ordering::Relaxed);
+            self.inner
+                .played_order_violations
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
-        self.inner.played_media_us.store(media_us, Ordering::Relaxed);
+        self.inner
+            .played_media_us
+            .store(media_us, Ordering::Relaxed);
         if media_us < self.inner.played_first_us.load(Ordering::Relaxed) {
-            self.inner.played_first_us.store(media_us, Ordering::Relaxed);
+            self.inner
+                .played_first_us
+                .store(media_us, Ordering::Relaxed);
         }
     }
 
@@ -455,7 +476,11 @@ impl AudioHandle {
     }
 
     pub fn set_output_name(&self, name: Option<String>) {
-        *self.inner.output_name.lock().unwrap_or_else(|e| e.into_inner()) = name;
+        *self
+            .inner
+            .output_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = name;
     }
 
     pub fn output_report(&self) -> Option<AudioOutputReport> {
@@ -473,7 +498,11 @@ impl AudioHandle {
     }
 
     pub fn status(&self) -> AudioStatus {
-        self.inner.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.inner
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn update_status(&self, f: impl FnOnce(&mut AudioStatus)) {
@@ -533,9 +562,10 @@ impl AudioHandle {
             sum += f64::from(*s) * f64::from(*s);
         }
         let rms = (sum / samples.len() as f64).sqrt();
-        self.inner
-            .meter_frames
-            .fetch_add((samples.len() / usize::from(channels.max(1))) as u64, Ordering::Relaxed);
+        self.inner.meter_frames.fetch_add(
+            (samples.len() / usize::from(channels.max(1))) as u64,
+            Ordering::Relaxed,
+        );
         self.inner
             .meter_rms_milli
             .store((rms * 1000.0) as u32, Ordering::Relaxed);
@@ -562,7 +592,9 @@ impl AudioHandle {
             return;
         }
         let us = frames as u64 * 1_000_000 / rate;
-        self.inner.largest_callback_us.fetch_max(us, Ordering::Relaxed);
+        self.inner
+            .largest_callback_us
+            .fetch_max(us, Ordering::Relaxed);
     }
 
     pub fn largest_callback(&self) -> Duration {
@@ -588,7 +620,9 @@ impl AudioHandle {
         self.inner
             .callback_base_q16
             .store(base_q16, Ordering::Relaxed);
-        self.inner.callback_wall_us.store(wall_us, Ordering::Relaxed);
+        self.inner
+            .callback_wall_us
+            .store(wall_us, Ordering::Relaxed);
         self.inner
             .callback_seq
             .store(seq.wrapping_add(2), Ordering::Release);
@@ -707,8 +741,12 @@ impl AudioHandle {
         let now = self.inner.wall.now_us();
         let pos_us = position.as_micros() as u64;
         if self.inner.paced_anchor_wall_us.load(Ordering::Relaxed) == 0 {
-            self.inner.paced_anchor_pos_us.store(pos_us, Ordering::Relaxed);
-            self.inner.paced_anchor_wall_us.store(now.max(1), Ordering::Relaxed);
+            self.inner
+                .paced_anchor_pos_us
+                .store(pos_us, Ordering::Relaxed);
+            self.inner
+                .paced_anchor_wall_us
+                .store(now.max(1), Ordering::Relaxed);
         }
         let anchor_wall = self.inner.paced_anchor_wall_us.load(Ordering::Relaxed);
         let anchor_pos = self.inner.paced_anchor_pos_us.load(Ordering::Relaxed);
@@ -716,7 +754,9 @@ impl AudioHandle {
             + now.saturating_sub(anchor_wall)
             + lead.as_micros() as u64
             + self.output_delay().as_micros() as u64;
-        self.set_native_position(Duration::from_micros(pos_us.min(limit)).max(Duration::from_micros(1)));
+        self.set_native_position(
+            Duration::from_micros(pos_us.min(limit)).max(Duration::from_micros(1)),
+        );
     }
 
     /// Sets the base PTS for audio position calculation (first sample's PTS).
@@ -896,7 +936,9 @@ impl AudioHandle {
         self.reset_played_order();
 
         let now_us = self.inner.wall.now_us();
-        self.inner.fastest_speed_bits.store(self.speed().to_bits(), Ordering::Relaxed);
+        self.inner
+            .fastest_speed_bits
+            .store(self.speed().to_bits(), Ordering::Relaxed);
         self.inner.clock_anchor_us.store(now_us, Ordering::Release);
         self.inner
             .playback_epoch_us
@@ -942,7 +984,9 @@ impl AudioHandle {
     }
 
     fn reset_played_order(&self) {
-        self.inner.played_first_us.store(u64::MAX, Ordering::Release);
+        self.inner
+            .played_first_us
+            .store(u64::MAX, Ordering::Release);
         self.inner.played_media_us.store(0, Ordering::Release);
         self.inner.played_order_worst_us.store(0, Ordering::Release);
     }
@@ -1226,10 +1270,17 @@ mod cpal_impl {
             // Sample rate is either the caller's override (MoQ content rate) or device native.
             // cpal/OS audio handles resampling if stream rate != device native rate.
             let device_name = crate::audio_output::device_name_of(&device);
-            let host_name = device.id().ok().map(|i| i.host().name()).unwrap_or("unknown");
+            let host_name = device
+                .id()
+                .ok()
+                .map(|i| i.host().name())
+                .unwrap_or("unknown");
             let server_host = crate::audio_buffer::is_server_host(host_name);
             let policy = &policy.with_server_floor(server_host.then(|| {
-                crate::audio_buffer::first_window_floor(ring_config.prefill_samples, device_channels)
+                crate::audio_buffer::first_window_floor(
+                    ring_config.prefill_samples,
+                    device_channels,
+                )
             }));
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
@@ -1264,8 +1315,12 @@ mod cpal_impl {
                 ) {
                     Ok(stream) => {
                         let chosen = match stream_config.buffer_size {
-                            cpal::BufferSize::Fixed(f) => crate::audio_buffer::BufferChoice::Fixed(f),
-                            cpal::BufferSize::Default => crate::audio_buffer::BufferChoice::DeviceDefault,
+                            cpal::BufferSize::Fixed(f) => {
+                                crate::audio_buffer::BufferChoice::Fixed(f)
+                            }
+                            cpal::BufferSize::Default => {
+                                crate::audio_buffer::BufferChoice::DeviceDefault
+                            }
                         };
                         break (producer, stream, template, chosen);
                     }
@@ -1312,8 +1367,12 @@ mod cpal_impl {
                         channels: device_channels,
                         sample_rate: stream_sample_rate,
                         buffer_size: match choice {
-                            crate::audio_buffer::BufferChoice::Fixed(f) => cpal::BufferSize::Fixed(f),
-                            crate::audio_buffer::BufferChoice::DeviceDefault => cpal::BufferSize::Default,
+                            crate::audio_buffer::BufferChoice::Fixed(f) => {
+                                cpal::BufferSize::Fixed(f)
+                            }
+                            crate::audio_buffer::BufferChoice::DeviceDefault => {
+                                cpal::BufferSize::Default
+                            }
                         },
                     };
                     let built = build_cpal_stream(
@@ -1327,7 +1386,9 @@ mod cpal_impl {
                     );
                     match built {
                         Ok(stream) => {
-                            tracing::info!("Audio stream on {rebuild_name} rebuilt with {choice:?}");
+                            tracing::info!(
+                                "Audio stream on {rebuild_name} rebuilt with {choice:?}"
+                            );
                             if was_playing {
                                 if let Err(e) = stream.play() {
                                     return Err(format!("cpal stream play failed: {e}"));
@@ -1401,7 +1462,10 @@ mod cpal_impl {
             self.state
         }
 
-        pub fn tune(&mut self, refill_gap: Option<crate::audio_buffer::RefillGap>) -> Option<String> {
+        pub fn tune(
+            &mut self,
+            refill_gap: Option<crate::audio_buffer::RefillGap>,
+        ) -> Option<String> {
             let note = self
                 .session
                 .tick(self.began.elapsed(), self.handle.underruns(), refill_gap);
@@ -1501,7 +1565,8 @@ mod cpal_impl {
             .build_output_stream(
                 *config,
                 move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
-                    callback_policy.note_callback_frames(data.len() / usize::from(config_channels.max(1)));
+                    callback_policy
+                        .note_callback_frames(data.len() / usize::from(config_channels.max(1)));
                     let ts = info.timestamp();
                     let delay = ts.playback.saturating_duration_since(ts.callback);
                     pump.set_device_delay(delay, device_delay_samples(delay, samples_per_sec));
@@ -1593,13 +1658,25 @@ mod cpal_impl {
         }
 
         #[test]
-        fn a_device_with_no_measured_history_starts_at_the_smallest_size_it_reports_and_a_rangeless_one_gets_its_default() {
+        fn a_device_with_no_measured_history_starts_at_the_smallest_size_it_reports_and_a_rangeless_one_gets_its_default(
+        ) {
             let policy = crate::audio_buffer::AudioBufferPolicy::default();
-            let config =
-                output_stream_config(2, 48_000, &range(128, 256), "unmeasured sink", &policy, false);
+            let config = output_stream_config(
+                2,
+                48_000,
+                &range(128, 256),
+                "unmeasured sink",
+                &policy,
+                false,
+            );
             assert_eq!(config.buffer_size, cpal::BufferSize::Fixed(128));
             assert_eq!(
-                device_buffer_size(&cpal::SupportedBufferSize::Unknown, "unmeasured sink", &policy, false),
+                device_buffer_size(
+                    &cpal::SupportedBufferSize::Unknown,
+                    "unmeasured sink",
+                    &policy,
+                    false
+                ),
                 cpal::BufferSize::Default
             );
         }
@@ -1620,7 +1697,9 @@ mod cpal_impl {
             assert!(is_buffer_size_error(
                 "Failed to build cpal stream: Buffer size 1024 is not in the supported range 128..=256"
             ));
-            assert!(!is_buffer_size_error("Failed to build cpal stream: device busy"));
+            assert!(!is_buffer_size_error(
+                "Failed to build cpal stream: device busy"
+            ));
         }
 
         #[test]
@@ -1742,7 +1821,8 @@ mod tests {
     }
 
     #[test]
-    fn a_passthrough_sink_that_reports_a_burst_cannot_move_the_clock_past_wall_time_plus_its_lead() {
+    fn a_passthrough_sink_that_reports_a_burst_cannot_move_the_clock_past_wall_time_plus_its_lead()
+    {
         let wall = Arc::new(StepWall(AtomicU64::new(5_000_000)));
         let h = AudioHandle::with_wall_clock(wall.clone());
         h.start_playback_epoch();
@@ -1787,7 +1867,10 @@ mod tests {
         h.set_user_delay_ms(200);
         let after = h.position().abs_diff(video_pts);
         let moved = after.abs_diff(before);
-        assert!(moved.abs_diff(Duration::from_millis(200)) <= period, "{moved:?}");
+        assert!(
+            moved.abs_diff(Duration::from_millis(200)) <= period,
+            "{moved:?}"
+        );
         h.add_samples_played(256 * 2);
         assert!(h.position() > video_pts + Duration::from_millis(200));
     }
@@ -1810,7 +1893,10 @@ mod tests {
         h.set_underruns(3);
         h.set_output_delay(Duration::from_millis(40));
         let r = h.output_report().unwrap();
-        assert_eq!((r.device.as_str(), r.underruns, r.queued_ms), ("HDMI", 3, 40));
+        assert_eq!(
+            (r.device.as_str(), r.underruns, r.queued_ms),
+            ("HDMI", 3, 40)
+        );
     }
 
     #[test]

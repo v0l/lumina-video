@@ -486,7 +486,10 @@ pub fn route_refusals(
     }
     let decodes = have.iter().any(|r| *r != Route::Passthrough);
     if !decodes {
-        out.push((Route::DecodeNative, format!("no decoder for {name} in this build")));
+        out.push((
+            Route::DecodeNative,
+            format!("no decoder for {name} in this build"),
+        ));
     }
     out
 }
@@ -770,7 +773,11 @@ mod tests {
         };
         let film = t(0, AudioCodec::Ac3, 6, "eng", true);
         assert_eq!(
-            plan(std::slice::from_ref(&film), &stereo_bar, OutputPreference::Auto)[0],
+            plan(
+                std::slice::from_ref(&film),
+                &stereo_bar,
+                OutputPreference::Auto
+            )[0],
             (0, Route::Passthrough, Tier::LossyBitstream)
         );
         assert_eq!(stereo_bar.maps_bitstream_down(&film), Some(2));
@@ -868,14 +875,21 @@ mod tests {
         let got = plan(&atmos_film(), &receiver(), OutputPreference::PreferPcm);
         assert_eq!(got[0], (1, Route::DecodeNative, Tier::LossyPcm));
         assert!(got.contains(&(0, Route::Passthrough, Tier::LosslessBitstream)));
-        let lossless = got.iter().position(|c| c.2 == Tier::LosslessBitstream).unwrap();
+        let lossless = got
+            .iter()
+            .position(|c| c.2 == Tier::LosslessBitstream)
+            .unwrap();
         let lossy_pcm = got.iter().position(|c| c.2 == Tier::LossyPcm).unwrap();
         assert!(lossy_pcm < lossless);
     }
 
     #[test]
     fn prefer_passthrough_keeps_the_bitstream_tiers_first() {
-        let got = plan(&atmos_film(), &receiver(), OutputPreference::PreferPassthrough);
+        let got = plan(
+            &atmos_film(),
+            &receiver(),
+            OutputPreference::PreferPassthrough,
+        );
         assert_eq!(got[0], (0, Route::Passthrough, Tier::LosslessBitstream));
     }
 
@@ -889,8 +903,14 @@ mod tests {
     #[test]
     fn dts_hd_master_audio_passes_through_a_receiver_and_falls_to_the_core_on_pcm() {
         let on_receiver = plan(&dts_film(), &receiver(), OutputPreference::Auto);
-        assert_eq!(on_receiver[0], (0, Route::Passthrough, Tier::LosslessBitstream));
-        assert_eq!(on_receiver[1], (1, Route::Passthrough, Tier::LossyBitstream));
+        assert_eq!(
+            on_receiver[0],
+            (0, Route::Passthrough, Tier::LosslessBitstream)
+        );
+        assert_eq!(
+            on_receiver[1],
+            (1, Route::Passthrough, Tier::LossyBitstream)
+        );
         let on_tv = plan(&dts_film(), &SinkCaps::pcm(2), OutputPreference::Auto);
         assert_eq!(on_tv, vec![(1, Route::DecodeDownmix, Tier::Downmix)]);
     }
@@ -918,7 +938,10 @@ mod tests {
     #[test]
     fn only_truehd_has_a_candidate_on_a_receiver_and_none_on_a_tv_without_a_decoder() {
         let on_receiver = plan(&only_truehd(), &receiver(), OutputPreference::Auto);
-        assert_eq!(on_receiver, vec![(0, Route::Passthrough, Tier::LosslessBitstream)]);
+        assert_eq!(
+            on_receiver,
+            vec![(0, Route::Passthrough, Tier::LosslessBitstream)]
+        );
         let on_tv = plan(&only_truehd(), &SinkCaps::pcm(2), OutputPreference::Auto);
         assert!(on_tv.is_empty());
     }
@@ -964,7 +987,13 @@ mod tests {
             native: &all,
             other: &none,
         };
-        let got = plan_audio(&tracks, &SinkCaps::pcm(6), &d, OutputPreference::Auto, Some("jpn"));
+        let got = plan_audio(
+            &tracks,
+            &SinkCaps::pcm(6),
+            &d,
+            OutputPreference::Auto,
+            Some("jpn"),
+        );
         assert_eq!(got[0].track, 1);
     }
 
@@ -1012,7 +1041,14 @@ mod tests {
         let mut cells = 0;
         for sink_channels in [1, 2, 6, 8] {
             for accepts in [false, true] {
-                for (native, other) in [(&all as &dyn Fn(&TrackDesc) -> bool, &none as &dyn Fn(&TrackDesc) -> bool), (&none, &all), (&all, &all)] {
+                for (native, other) in [
+                    (
+                        &all as &dyn Fn(&TrackDesc) -> bool,
+                        &none as &dyn Fn(&TrackDesc) -> bool,
+                    ),
+                    (&none, &all),
+                    (&all, &all),
+                ] {
                     for codec in codecs {
                         for channels in [1, 2, 6, 8] {
                             let mut sink = SinkCaps::pcm(sink_channels);
@@ -1021,7 +1057,8 @@ mod tests {
                             }
                             let d = Decoders { native, other };
                             let track = t(0, codec, channels, "eng", true);
-                            let got = plan_audio(&[track], &sink, &d, OutputPreference::PreferPcm, None);
+                            let got =
+                                plan_audio(&[track], &sink, &d, OutputPreference::PreferPcm, None);
                             assert!(got[0].route != Route::Passthrough, "{codec:?} {channels}ch sink {sink_channels} accepts {accepts}: {got:?}");
                             cells += 1;
                         }

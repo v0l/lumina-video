@@ -19,9 +19,9 @@ use crate::media_backend::{
     ticks_to_duration, DecodedVideo, DecoderOptions, MediaError, Packet, RawCodec, RawVideoDecoder,
     RawVideoSpec, Receive, StreamInfo, VideoDecode, VideoDecoderProvider,
 };
+use crate::playback_plan::{frame_route, FrameRoute};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::video::MacOSGpuSurface;
-use crate::playback_plan::{frame_route, FrameRoute};
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 #[cfg(target_os = "linux")]
 use crate::video::{CudaSurface, DmaBufPlane, LinuxGpuSurface};
@@ -220,12 +220,13 @@ fn native_surface(
     match native.kind {
         #[cfg(target_os = "linux")]
         NativeKind::DmaBuf => {
-            let format = drm_pixel_format(native.drm_fourcc, native.drm_modifier).ok_or_else(|| {
-                MediaError::Unsupported(format!(
-                    "DMABuf fourcc {:#x} with modifier {:#x} has no lumina pixel format",
-                    native.drm_fourcc, native.drm_modifier
-                ))
-            })?;
+            let format =
+                drm_pixel_format(native.drm_fourcc, native.drm_modifier).ok_or_else(|| {
+                    MediaError::Unsupported(format!(
+                        "DMABuf fourcc {:#x} with modifier {:#x} has no lumina pixel format",
+                        native.drm_fourcc, native.drm_modifier
+                    ))
+                })?;
             let owner = native
                 .owner
                 .clone()
@@ -516,9 +517,7 @@ impl HwmediaVideoDecode {
                     self.pending.push_front(chunk);
                     return Ok(());
                 }
-                Err(SubmitError::Failed(e, _)) => {
-                    return Err(media_error("hwmedia submit", &e))
-                }
+                Err(SubmitError::Failed(e, _)) => return Err(media_error("hwmedia submit", &e)),
             }
         }
         if self.draining && self.flush.is_none() {

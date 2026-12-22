@@ -94,12 +94,13 @@ impl RingFeed {
         self.handle.playback_epoch()?;
         let m = self.producer.metrics();
         let baseline = *self.overflow_at_epoch.get_or_insert(m.overflow_count);
-        (m.total_read == 0 && (m.overflow_count > baseline || self.refused_for_lack_of_room())).then(|| {
-            format!(
-                "the output took no audio while {} samples were offered past a full buffer",
-                m.capacity_samples
-            )
-        })
+        (m.total_read == 0 && (m.overflow_count > baseline || self.refused_for_lack_of_room()))
+            .then(|| {
+                format!(
+                    "the output took no audio while {} samples were offered past a full buffer",
+                    m.capacity_samples
+                )
+            })
     }
 
     pub fn handle(&self) -> &AudioHandle {
@@ -198,10 +199,17 @@ impl RingFeed {
         let skip = skip.min(samples.data.len());
         tracing::debug!("dropping {skip} samples that repeat media already offered");
         Trim::From(AudioSamples {
-            data: samples.data.get(skip..).map(<[f32]>::to_vec).unwrap_or_default(),
+            data: samples
+                .data
+                .get(skip..)
+                .map(<[f32]>::to_vec)
+                .unwrap_or_default(),
             sample_rate: samples.sample_rate,
             channels: samples.channels,
-            pts: samples.pts + Duration::from_micros((skip / channels) as u64 * 1_000_000 / u64::from(samples.sample_rate.max(1))),
+            pts: samples.pts
+                + Duration::from_micros(
+                    (skip / channels) as u64 * 1_000_000 / u64::from(samples.sample_rate.max(1)),
+                ),
         })
     }
 

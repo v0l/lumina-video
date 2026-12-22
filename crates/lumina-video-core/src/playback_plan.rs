@@ -481,7 +481,9 @@ fn unknown_peak_from_source(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected
             rejected.push(Rejected {
                 stage: "output",
                 option: "display peak luminance".into(),
-                reason: "neither the display nor the source reports a peak, HDR output is not promised".into(),
+                reason:
+                    "neither the display nor the source reports a peak, HDR output is not promised"
+                        .into(),
             });
             return DisplayCaps::sdr();
         }
@@ -613,7 +615,11 @@ fn plan_video(
     let display = effective_display(inputs, rejected);
     let render = plan_colour(&v.colour, &display);
     let (texture_bit_depth, colour_path, planes) = if depth <= 8 {
-        (8, ColourPath::PassThrough, [PlaneFormat::R8, PlaneFormat::Rg8])
+        (
+            8,
+            ColourPath::PassThrough,
+            [PlaneFormat::R8, PlaneFormat::Rg8],
+        )
     } else {
         let (path, planes) = ten_bit_layout(inputs.gpu.texture_format_16bit_norm);
         if path == ColourPath::TenBitInHalfFloat {
@@ -734,7 +740,8 @@ fn pick_decoder(
         } else if chosen.is_some() {
             Some(BETTER_DECODER.to_string())
         } else {
-            detile_refusal(d, v.width, v.height, v.frame_rate, &inputs.gpu).filter(|_| alternative(d))
+            detile_refusal(d, v.width, v.height, v.frame_rate, &inputs.gpu)
+                .filter(|_| alternative(d))
         };
         match reason {
             Some(reason) => rejected.push(Rejected {
@@ -877,7 +884,12 @@ fn plan_audio_stage(
                 option: "sink ranges".into(),
                 reason: format!("could not read the sink ({why}); the source rate and channels are kept for decoded audio"),
             });
-            let widest = a.tracks.iter().map(|t| t.channels).max().unwrap_or_default();
+            let widest = a
+                .tracks
+                .iter()
+                .map(|t| t.channels)
+                .max()
+                .unwrap_or_default();
             SinkRange {
                 name: inputs.sink.name.clone(),
                 caps: SinkCaps::pcm(widest),
@@ -956,7 +968,8 @@ fn plan_audio_stage(
             reason: format!("sink takes {channels}, downmixing"),
         });
     }
-    let decision = crate::audio_buffer::decide(&sink.name, sink.buffer_frames, &inputs.buffer_history);
+    let decision =
+        crate::audio_buffer::decide(&sink.name, sink.buffer_frames, &inputs.buffer_history);
     let buffer = decision.choice;
     rejected.push(Rejected {
         stage: "audio buffer",

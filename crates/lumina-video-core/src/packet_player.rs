@@ -1163,11 +1163,9 @@ mod tests {
             notes.contains(&"seek to 120.0 s, decoders reset"),
             "{notes:?}"
         );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0))
-        );
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, PacketEvent::Position(s) if *s >= 120.0)));
     }
 
     #[test]

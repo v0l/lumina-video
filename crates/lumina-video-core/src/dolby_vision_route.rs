@@ -121,8 +121,15 @@ mod tests {
     fn profile_7_is_sent_as_single_layer_8_1_and_others_as_they_are() {
         let p7 = DolbyVisionRoute::plan(info(DolbyVisionProfile::P7, true, 6));
         let sent = p7.sent();
-        assert_eq!((sent.profile, sent.el_present, sent.bl_compatibility_id), (DolbyVisionProfile::P8, false, 1));
-        assert!(p7.label().contains("enhancement layer dropped"), "{}", p7.label());
+        assert_eq!(
+            (sent.profile, sent.el_present, sent.bl_compatibility_id),
+            (DolbyVisionProfile::P8, false, 1)
+        );
+        assert!(
+            p7.label().contains("enhancement layer dropped"),
+            "{}",
+            p7.label()
+        );
         for p in [DolbyVisionProfile::P5, DolbyVisionProfile::P8] {
             let r = DolbyVisionRoute::plan(info(p, false, 1));
             assert_eq!(r.sent(), info(p, false, 1));
@@ -162,6 +169,8 @@ mod tests {
     fn a_broken_rpu_is_an_error_with_the_reason() {
         let mut au = ANNEX_B_START.to_vec();
         au.extend_from_slice(&[0x7c, 0x01, 0x19, 0x08, 0x09, 0x00]);
-        assert!(convert_access_unit_to_81(&au).unwrap_err().starts_with("RPU"));
+        assert!(convert_access_unit_to_81(&au)
+            .unwrap_err()
+            .starts_with("RPU"));
     }
 }

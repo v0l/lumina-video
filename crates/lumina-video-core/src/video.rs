@@ -1264,6 +1264,10 @@ pub trait VideoDecoderBackend: Send {
         None
     }
 
+    fn stream_colour(&self) -> Option<crate::colour::ColourInfo> {
+        None
+    }
+
     fn cancel_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
         None
     }

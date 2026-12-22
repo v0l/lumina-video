@@ -306,7 +306,10 @@ impl FailureMemory {
             let Some(key) = &f.device else {
                 return true;
             };
-            let now = devices.iter().find(|d| &d.key == key).and_then(|d| d.free_bytes);
+            let now = devices
+                .iter()
+                .find(|d| &d.key == key)
+                .and_then(|d| d.free_bytes);
             match (now, f.free_at_failure) {
                 (Some(now), Some(then)) => !(now > then && now >= estimate),
                 _ => true,
@@ -373,11 +376,7 @@ pub struct Attempts {
 }
 
 impl Attempts {
-    pub fn plan(
-        need: StreamNeed,
-        options: DecodeOptions,
-        memory: &mut FailureMemory,
-    ) -> Attempts {
+    pub fn plan(need: StreamNeed, options: DecodeOptions, memory: &mut FailureMemory) -> Attempts {
         let estimate = estimate_decode_bytes(&need);
         memory.forget_recovered(&options.devices, estimate);
         let ordered = order(&options.candidates, &options.devices, estimate);
@@ -444,8 +443,16 @@ impl Attempts {
             FailureKind::NotNegotiated => "could not accept this stream".to_string(),
             FailureKind::NoFirstFrame => raw.to_string(),
             FailureKind::InitFailed => {
-                let plain = raw.rsplit("Decoder initialization failed: ").next().unwrap_or(raw);
-                let short: String = plain.trim().trim_end_matches('.').chars().take(120).collect();
+                let plain = raw
+                    .rsplit("Decoder initialization failed: ")
+                    .next()
+                    .unwrap_or(raw);
+                let short: String = plain
+                    .trim()
+                    .trim_end_matches('.')
+                    .chars()
+                    .take(120)
+                    .collect();
                 format!("could not start: {short}")
             }
         }
@@ -614,12 +621,11 @@ mod tests {
     }
 
     fn nv(n: u32) -> DecodeCandidate {
-        DecodeCandidate::hardware(
-            "nvh265dec",
-            Some(gpu(n)),
-            257,
-        )
-        .with_factory(if n == 0 { "nvh265dec" } else { "nvh265device1dec" })
+        DecodeCandidate::hardware("nvh265dec", Some(gpu(n)), 257).with_factory(if n == 0 {
+            "nvh265dec"
+        } else {
+            "nvh265device1dec"
+        })
     }
 
     fn sw() -> DecodeCandidate {
@@ -748,10 +754,19 @@ mod tests {
         assert_eq!(rows[0].label, "Tried GPU 1");
         assert!(rows[0].value.contains("could not accept"));
         assert_eq!(rows[1].label, "Tried GPU 0");
-        assert!(rows[1].value.contains("nvh265dec: out of memory, 1.8 GB free, needs about 0.2 GB"), "{}", rows[1].value);
+        assert!(
+            rows[1]
+                .value
+                .contains("nvh265dec: out of memory, 1.8 GB free, needs about 0.2 GB"),
+            "{}",
+            rows[1].value
+        );
         assert_eq!(rows[2].value, "avdec_h265: playing");
         let verdict = a.verdict().unwrap();
-        assert!(verdict.starts_with("no hardware decoder could start: "), "{verdict}");
+        assert!(
+            verdict.starts_with("no hardware decoder could start: "),
+            "{verdict}"
+        );
         assert!(verdict.contains("GPU 0") && verdict.contains("GPU 1"));
         assert!(!a.has_more());
     }
@@ -761,11 +776,19 @@ mod tests {
         let mut m = FailureMemory::new();
         let mut a = plan_with(vec![report(0, 90.0), report(1, 90.0)], &mut m);
         a.advance();
-        a.fail(classify("decoder blew up"), "Decoder initialization failed: decoder blew up", &mut m);
+        a.fail(
+            classify("decoder blew up"),
+            "Decoder initialization failed: decoder blew up",
+            &mut m,
+        );
         a.advance();
         a.stalled(Duration::from_secs(8), &mut m);
         let rows = a.rows();
-        assert!(rows[0].value.contains("could not start: decoder blew up"), "{}", rows[0].value);
+        assert!(
+            rows[0].value.contains("could not start: decoder blew up"),
+            "{}",
+            rows[0].value
+        );
         assert!(rows[1].value.contains("no picture after 8 s"));
         assert_eq!(m.len(), 2);
     }
@@ -823,6 +846,11 @@ mod tests {
         a.advance();
         a.playing();
         let s = a.summary();
-        assert!(s.contains("GPU 1") && s.contains("GPU 0") && s.contains("no hardware decoder could start"), "{s}");
+        assert!(
+            s.contains("GPU 1")
+                && s.contains("GPU 0")
+                && s.contains("no hardware decoder could start"),
+            "{s}"
+        );
     }
 }

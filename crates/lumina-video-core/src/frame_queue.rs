@@ -1196,7 +1196,11 @@ impl AudioTransport for Box<dyn AudioTransport> {
 
 #[cfg(all(
     ffmpeg_backend,
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 impl AudioTransport for crate::packet_audio::NullOutput {
     fn play(&mut self) {
@@ -1210,7 +1214,11 @@ impl AudioTransport for crate::packet_audio::NullOutput {
 
 #[cfg(all(
     ffmpeg_backend,
-    any(all(target_os = "linux", feature = "device-audio"), target_os = "macos", target_os = "windows")
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
 ))]
 const MAX_EMPTY_DECODES_SEEKING: u32 = 100;
 #[cfg(all(
@@ -1519,8 +1527,7 @@ fn decode_prefill(
     prefill: usize,
 ) {
     let mut empty = 0;
-    while !stop_flag.load(Ordering::Acquire)
-        && feed.fill_level() + feed.pending_samples() < prefill
+    while !stop_flag.load(Ordering::Acquire) && feed.fill_level() + feed.pending_samples() < prefill
     {
         match decoder.decode_next() {
             Ok(Some(samples)) => {
@@ -1622,7 +1629,8 @@ fn audio_thread_main(
         .prefill_samples
         .min(ring_config.capacity_samples / 2);
     let channels = if null_output { 2 } else { channels };
-    let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) = if null_output {
+    let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) = if null_output
+    {
         let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
         handle.set_available(true);
         handle.set_output_name(Some("null".to_string()));
@@ -1796,7 +1804,9 @@ fn audio_thread_main(
             }
             Err(e) => {
                 if feed.awaiting_first() {
-                    handle.report_start_failure(format!("audio decode failed before the first sample: {e}"));
+                    handle.report_start_failure(format!(
+                        "audio decode failed before the first sample: {e}"
+                    ));
                     return;
                 }
                 if e.is_stream_read() {
@@ -2295,5 +2305,4 @@ mod tests {
         assert!(queue.is_empty());
         assert!(!queue.is_eos());
     }
-
 }

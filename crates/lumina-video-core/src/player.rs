@@ -171,6 +171,7 @@ pub struct CorePlayer {
     /// Promise for async initialization result
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     decode_pin: crate::decode_open::Pin,
+    stream_colour: Option<crate::colour::ColourInfo>,
     decode_attempts: Arc<Mutex<Option<Arc<crate::decode_open::Attempts>>>>,
     /// Android player ID for multi-player frame isolation
     #[cfg(target_os = "android")]
@@ -228,6 +229,7 @@ impl CorePlayer {
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
+            stream_colour: None,
             decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -295,6 +297,7 @@ impl CorePlayer {
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
+            stream_colour: None,
             decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
             android_player_id: 0,
@@ -363,6 +366,22 @@ impl CorePlayer {
         self.scheduler.set_audio_handle(self.audio_handle.clone());
         self.audio_thread = Some(audio_thread);
         true
+    }
+
+    #[cfg(not(all(
+        ffmpeg_backend,
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    )))]
+    pub fn attach_audio(&mut self) -> bool {
+        self.audio_handle.is_available()
+    }
+
+    pub fn stream_colour(&self) -> Option<crate::colour::ColourInfo> {
+        self.stream_colour.clone()
     }
 
     /// Starts async initialization of the decoder.
@@ -547,6 +566,7 @@ impl CorePlayer {
                 self.media_info = decoder.media_info();
                 self.decode_path = Some(decoder.decode_path());
                 self.decode_path_handle = decoder.decode_path_handle();
+                self.stream_colour = decoder.stream_colour();
                 self.metadata = Some(metadata.clone());
 
                 let uses_native_audio = decoder.handles_audio_internally();

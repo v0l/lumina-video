@@ -84,9 +84,7 @@ fn run(
         if let Some(cmd) = cmd {
             let (generation, result, reply) = match cmd {
                 Cmd::Seek(g, to, reply) => (g, demuxer.seek(to), reply),
-                Cmd::Active(g, streams, reply) => {
-                    (g, demuxer.set_active_streams(&streams), reply)
-                }
+                Cmd::Active(g, streams, reply) => (g, demuxer.set_active_streams(&streams), reply),
             };
             epoch = generation;
             done = false;
@@ -242,10 +240,7 @@ impl ReadAhead {
         }
     }
 
-    fn restart(
-        &mut self,
-        cmd: impl FnOnce(u64, Option<Reply>) -> Cmd,
-    ) -> Result<(), MediaError> {
+    fn restart(&mut self, cmd: impl FnOnce(u64, Option<Reply>) -> Cmd) -> Result<(), MediaError> {
         self.epoch += 1;
         self.peeked = None;
         self.ended = false;
@@ -499,7 +494,10 @@ mod tests {
             d.seek(Duration::from_secs(1)),
             Err(MediaError::Seek(_))
         ));
-        assert!(matches!(d.set_active_streams(&[0]), Err(MediaError::Open(_))));
+        assert!(matches!(
+            d.set_active_streams(&[0]),
+            Err(MediaError::Open(_))
+        ));
     }
 
     #[test]

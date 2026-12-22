@@ -338,7 +338,12 @@ fn ten_bit_as_half_float(frame: &CpuFrame) -> Option<CpuFrame> {
             }
         })
         .collect();
-    Some(CpuFrame::new(frame.format, frame.width, frame.height, planes))
+    Some(CpuFrame::new(
+        frame.format,
+        frame.width,
+        frame.height,
+        planes,
+    ))
 }
 
 fn pad_rows(data: &[u8], stride: usize, row_bytes: usize, rows: u32) -> (u32, Cow<'_, [u8]>) {
@@ -1146,7 +1151,10 @@ impl VideoRenderer {
                 Ok(hwmedia::DmaBufPlane {
                     fd: p.fd,
                     offset: u32::try_from(p.offset).map_err(|_| {
-                        GpuVideoError::Import(format!("plane offset {} does not fit 32 bits", p.offset))
+                        GpuVideoError::Import(format!(
+                            "plane offset {} does not fit 32 bits",
+                            p.offset
+                        ))
                     })?,
                     stride: p.stride,
                 })
@@ -1174,7 +1182,9 @@ impl VideoRenderer {
             .map_err(|e| GpuVideoError::Import(e.message))?;
         let mut planes = imported.planes.into_iter().map(|p| p.texture);
         let (Some(luma), Some(chroma)) = (planes.next(), planes.next()) else {
-            return Err(GpuVideoError::Import("the de-tile pass gave fewer than two planes".into()));
+            return Err(GpuVideoError::Import(
+                "the de-tile pass gave fewer than two planes".into(),
+            ));
         };
         let format = if layout.wide() {
             PixelFormat::P010

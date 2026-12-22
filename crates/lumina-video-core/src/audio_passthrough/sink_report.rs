@@ -1,4 +1,6 @@
-use hwmedia::sink::{Bitstream, Eld, EldFormat, EldLayout, OutputKind, Reading, Sink, SinkEntry, SinkReading};
+use hwmedia::sink::{
+    Bitstream, Eld, EldFormat, EldLayout, OutputKind, Reading, Sink, SinkEntry, SinkReading,
+};
 
 use super::{plan_audio, AudioOutputCaps, AudioPlan, AudioSource, BitstreamCodec, Carrier};
 
@@ -391,9 +393,9 @@ pub fn platform_route_to(
     let formats = SinkFormat::ALL
         .iter()
         .map(|format| {
-            let entry = offered
-                .iter()
-                .find(|o| BitstreamCodec::from_codec_name(o.codec.name(), None) == Some(format.codec()));
+            let entry = offered.iter().find(|o| {
+                BitstreamCodec::from_codec_name(o.codec.name(), None) == Some(format.codec())
+            });
             let pipeline = match entry {
                 None => Support::No(format!(
                     "the platform pipeline takes only: {}",
@@ -433,7 +435,10 @@ pub fn platform_route_to(
     PassthroughRoute {
         kind: RouteKind::Platform,
         name: name.to_string(),
-        source: format!("the platform decoder list and the sound output ({})", output_label(output)),
+        source: format!(
+            "the platform decoder list and the sound output ({})",
+            output_label(output)
+        ),
         pcm_channels: offered
             .iter()
             .filter(|o| o.codec.name().starts_with("pcm"))
@@ -443,4 +448,3 @@ pub fn platform_route_to(
         formats,
     }
 }
-

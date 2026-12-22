@@ -5,16 +5,14 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::audio_policy::{AudioCodec, OutputPreference, SinkCaps, TrackDesc};
-use crate::capabilities::{
-    open_gpu, software_decoders, GpuSelection, UNBOUNDED,
-};
+use crate::capabilities::{open_gpu, software_decoders, GpuSelection, UNBOUNDED};
 use crate::colour::{DisplayCaps, DisplayKind};
 use crate::display_probe::{connected_displays, display_caps, ConnectedDisplay, SurfaceHdr};
 use crate::media_backend::{default_providers, StreamKind};
 use crate::media_info::redact_credentials;
 use crate::playback_plan::{
-    plan as negotiate, AudioSource, DecoderCaps, DisplayModes, PlaybackInputs,
-    PlaybackPlan, SinkRange, VideoSource,
+    plan as negotiate, AudioSource, DecoderCaps, DisplayModes, PlaybackInputs, PlaybackPlan,
+    SinkRange, VideoSource,
 };
 
 #[derive(Clone)]
@@ -97,7 +95,13 @@ fn scalar(v: &Value) -> String {
 }
 
 fn dec_json(d: &DecoderCaps) -> Value {
-    let size = |v: u32| if v == UNBOUNDED { Value::Null } else { json!(v) };
+    let size = |v: u32| {
+        if v == UNBOUNDED {
+            Value::Null
+        } else {
+            json!(v)
+        }
+    };
     json!({
         "name": d.name,
         "hardware": d.hardware,
@@ -419,8 +423,8 @@ fn hardware_json() -> Vec<Value> {
 pub fn dmabuf_probe(options: &ProbeOptions) -> Result<Report, String> {
     use hwmedia::wgpu_import::dma_heap::{heap_names, probe_heap};
     let instance = wgpu::Instance::default();
-    let (adapter, device, _queue) = open_gpu(&instance, None, &options.selection)
-        .map_err(|e| format!("gpu: {e}"))?;
+    let (adapter, device, _queue) =
+        open_gpu(&instance, None, &options.selection).map_err(|e| format!("gpu: {e}"))?;
     let info = adapter.get_info();
     let heaps: Vec<Value> = heap_names()
         .iter()
@@ -535,7 +539,14 @@ fn pick_display(
             let refresh_mhz = refresh(d.refresh_mhz.clone());
             notes.push(format!("display: {}", d.connector));
             DisplayModes {
-                caps: display_caps(d.hdr.as_ref(), SurfaceHdr { pq: true, hlg: true, scrgb: false }),
+                caps: display_caps(
+                    d.hdr.as_ref(),
+                    SurfaceHdr {
+                        pq: true,
+                        hlg: true,
+                        scrgb: false,
+                    },
+                ),
                 surface: None,
                 refresh_mhz,
                 link_bit_depths: Vec::new(),
@@ -606,8 +617,8 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         sample_rate: rate,
     });
     let instance = wgpu::Instance::default();
-    let (adapter, device, queue) = open_gpu(&instance, None, &options.selection)
-        .map_err(|e| format!("gpu: {e}"))?;
+    let (adapter, device, queue) =
+        open_gpu(&instance, None, &options.selection).map_err(|e| format!("gpu: {e}"))?;
     let gpu = crate::capabilities::gpu_caps_measured(&adapter, &device, &queue);
     let deinterlacer = match video.as_ref().filter(|v| v.field_order.interlaced()) {
         Some(v) => crate::capabilities::deinterlace_caps(&device, &queue, v.width, v.height),
@@ -628,7 +639,9 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     };
     if let Some(limit) = options.sink_max_channels {
         sink.caps.max_channels = sink.caps.max_channels.min(limit.max(1));
-        notes.push(format!("audio sink limited to {limit} channels by the app's speaker setting"));
+        notes.push(format!(
+            "audio sink limited to {limit} channels by the app's speaker setting"
+        ));
     }
     let drm = options
         .drm_dir
@@ -677,7 +690,6 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         notes,
     })
 }
-
 
 fn deinterlace_json(d: crate::playback_plan::Deinterlace) -> Value {
     match d {
@@ -739,7 +751,10 @@ pub fn plan_options(
     options: &ProbeOptions,
 ) -> Result<Vec<crate::playback_plan::PlanOption>, String> {
     let probed = probe_source(source, options)?;
-    Ok(crate::playback_plan::options(&negotiate(&probed.inputs, &[])))
+    Ok(crate::playback_plan::options(&negotiate(
+        &probed.inputs,
+        &[],
+    )))
 }
 
 pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
@@ -960,7 +975,10 @@ pub fn prepared_open(
     Err("prepared open needs the device-audio feature".into())
 }
 
-pub fn first_sound(source: &str, variant_height: Option<u32>) -> Result<Option<FirstSound>, String> {
+pub fn first_sound(
+    source: &str,
+    variant_height: Option<u32>,
+) -> Result<Option<FirstSound>, String> {
     let Some(providers) = crate::media_backend::default_providers() else {
         return Ok(None);
     };
@@ -1079,15 +1097,17 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         });
     }
     let instance = wgpu::Instance::default();
-    let (adapter, device, queue) = open_gpu(&instance, None, &options.probe.selection)
-        .map_err(|e| format!("gpu: {e}"))?;
+    let (adapter, device, queue) =
+        open_gpu(&instance, None, &options.probe.selection).map_err(|e| format!("gpu: {e}"))?;
     let errors: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = errors.clone();
     device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
-        sink.lock().unwrap_or_else(|p| p.into_inner()).push(e.to_string());
+        sink.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(e.to_string());
     }));
-    let hardware_disabled = options.software
-        || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware);
+    let hardware_disabled =
+        options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware);
     if hardware_disabled {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     }
@@ -1674,4 +1694,3 @@ impl FieldPresenter<'_> {
         }
     }
 }
-

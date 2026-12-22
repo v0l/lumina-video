@@ -467,7 +467,9 @@ mod tests {
         let (producer, mut blocks, handle) = rig();
         handle.set_audio_base_pts(Duration::from_secs(1345));
         producer.write(&vec![0.5f32; 960 * 2 * 3]);
-        let stamps: Vec<Duration> = std::iter::from_fn(|| blocks.next_block()).map(|b| b.1).collect();
+        let stamps: Vec<Duration> = std::iter::from_fn(|| blocks.next_block())
+            .map(|b| b.1)
+            .collect();
         assert_eq!(
             stamps,
             vec![

@@ -50,7 +50,8 @@ impl GapTracker {
 }
 
 pub fn settle_window(period: Option<Duration>, gap: RefillGap) -> Duration {
-    gap.span.max(period.unwrap_or_default() * P99_DENOMINATOR as u32)
+    gap.span
+        .max(period.unwrap_or_default() * P99_DENOMINATOR as u32)
 }
 
 pub fn first_window_floor(prefill_samples: usize, channels: u16) -> u32 {
@@ -105,8 +106,15 @@ pub struct AudioBufferPolicy {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TuneVerdict {
     Wait,
-    Settled { choice: BufferChoice, underruns: u64 },
-    StepUp { choice: BufferChoice, underruns: u64, reason: String },
+    Settled {
+        choice: BufferChoice,
+        underruns: u64,
+    },
+    StepUp {
+        choice: BufferChoice,
+        underruns: u64,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -121,9 +129,9 @@ pub struct BufferTuner {
 impl BufferTuner {
     pub fn new(choice: BufferChoice, rate: u32, ring_span: Duration) -> Self {
         let period = match choice {
-            BufferChoice::Fixed(frames) if rate > 0 => {
-                Some(Duration::from_micros(u64::from(frames) * 1_000_000 / u64::from(rate)))
-            }
+            BufferChoice::Fixed(frames) if rate > 0 => Some(Duration::from_micros(
+                u64::from(frames) * 1_000_000 / u64::from(rate),
+            )),
             _ => None,
         };
         Self {
@@ -284,10 +292,7 @@ impl<S> TuningSession<S> {
                         self.sink = sink;
                         self.choice = next;
                         self.tuner = BufferTuner::new(next, self.rate, self.ring_span);
-                        Some(format!(
-                            "{}: {reason}, stepping to {next:?}",
-                            self.device
-                        ))
+                        Some(format!("{}: {reason}, stepping to {next:?}", self.device))
                     }
                     Err(e) => {
                         if let BufferChoice::Fixed(frames) = next {
@@ -424,7 +429,10 @@ impl AudioBufferPolicy {
         let mut all = self.history.clone();
         let learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
         for (device, trials) in &learned.devices {
-            all.devices.entry(device.clone()).or_default().extend(trials.iter().copied());
+            all.devices
+                .entry(device.clone())
+                .or_default()
+                .extend(trials.iter().copied());
         }
         all
     }
@@ -552,11 +560,7 @@ pub fn ladder(min: u32, max: u32) -> Vec<u32> {
     out
 }
 
-pub fn decide(
-    device: &str,
-    range: Option<(u32, u32)>,
-    history: &BufferHistory,
-) -> BufferDecision {
+pub fn decide(device: &str, range: Option<(u32, u32)>, history: &BufferHistory) -> BufferDecision {
     let Some((min, max)) = range else {
         return BufferDecision {
             choice: BufferChoice::DeviceDefault,
@@ -700,7 +704,11 @@ fn run_trial(device: cpal::Device, frames: u32, seconds: u64) -> Result<Trial, S
     }
     player.pause();
     let delivered = policy.take_callback_frames();
-    if delivered > (frames as usize).saturating_mul(2).max(frames as usize + 64) {
+    if delivered
+        > (frames as usize)
+            .saturating_mul(2)
+            .max(frames as usize + 64)
+    {
         return Err(format!(
             "asked for {frames} frames but the device delivered {delivered} per callback, the request was not honoured"
         ));
@@ -734,7 +742,10 @@ mod tests {
     #[test]
     fn the_window_covers_every_refill_the_estimate_used_and_as_many_callbacks_as_refills() {
         let ms = Duration::from_millis;
-        let gap = |p99, span| RefillGap { p99: ms(p99), span: ms(span) };
+        let gap = |p99, span| RefillGap {
+            p99: ms(p99),
+            span: ms(span),
+        };
         assert_eq!(settle_window(Some(ms(3)), gap(20, 20_000)), ms(20_000));
         assert_eq!(settle_window(Some(ms(3_000)), gap(68, 20_000)), ms(300_000));
         assert_eq!(settle_window(None, gap(20, 25_000)), ms(25_000));
@@ -748,15 +759,25 @@ mod tests {
         let mut t = Duration::ZERO;
         assert!(g.measured().is_none());
         for i in 0..=REFILLS_NEEDED {
-            assert!(g.measured().is_none() || i == REFILLS_NEEDED, "measured too early at {i}");
-            t += if i % 50 == 0 { Duration::from_millis(68) } else { Duration::from_millis(20) };
+            assert!(
+                g.measured().is_none() || i == REFILLS_NEEDED,
+                "measured too early at {i}"
+            );
+            t += if i % 50 == 0 {
+                Duration::from_millis(68)
+            } else {
+                Duration::from_millis(20)
+            };
             g.note(t);
         }
         let m = g.measured().unwrap();
         assert_eq!(m.p99, Duration::from_millis(68));
         assert!(m.span > Duration::from_secs(20));
         let mut t2 = BufferTuner::new(BufferChoice::Fixed(128), 48_000, Duration::from_millis(500));
-        assert_eq!(t2.observe(Duration::from_secs(1_000), 0, None), TuneVerdict::Wait);
+        assert_eq!(
+            t2.observe(Duration::from_secs(1_000), 0, None),
+            TuneVerdict::Wait
+        );
         let mut t3 = BufferTuner::new(BufferChoice::Fixed(128), 48_000, Duration::from_millis(500));
         assert_eq!(t3.observe(Duration::ZERO, 0, None), TuneVerdict::Wait);
         assert!(matches!(
@@ -769,7 +790,10 @@ mod tests {
 
     impl Lcg {
         fn unit(&mut self) -> f64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             (self.0 >> 11) as f64 / (1u64 << 53) as f64
         }
     }
@@ -783,7 +807,11 @@ mod tests {
             g.note(now);
             let mut sorted: Vec<Duration> = Vec::new();
             for _ in 0..refills {
-                let stall = if rng.unit() < 0.03 { period.mul_f64(4.0 * rng.unit()) } else { Duration::ZERO };
+                let stall = if rng.unit() < 0.03 {
+                    period.mul_f64(4.0 * rng.unit())
+                } else {
+                    Duration::ZERO
+                };
                 let gap = period + stall;
                 now += gap;
                 sorted.push(gap);
@@ -803,8 +831,15 @@ mod tests {
         let derived = spread(REFILLS_NEEDED);
         let fewer_tail_events = spread(REFILLS_NEEDED / 2);
         assert!(few > period, "{few:?} with {P99_DENOMINATOR} refills");
-        assert!(derived <= period, "{derived:?} with {REFILLS_NEEDED} refills");
-        assert!(fewer_tail_events > period, "{fewer_tail_events:?} with {} refills", REFILLS_NEEDED / 2);
+        assert!(
+            derived <= period,
+            "{derived:?} with {REFILLS_NEEDED} refills"
+        );
+        assert!(
+            fewer_tail_events > period,
+            "{fewer_tail_events:?} with {} refills",
+            REFILLS_NEEDED / 2
+        );
     }
 
     #[test]
@@ -824,22 +859,37 @@ mod tests {
         let range = Some((1, 100_000));
         let plan = policy.plan_for("pulse sink", range);
         assert_eq!(plan[0].choice, BufferChoice::Fixed(2_400));
-        assert!(plan[0].reason.contains("can hold seconds"), "{}", plan[0].reason);
+        assert!(
+            plan[0].reason.contains("can hold seconds"),
+            "{}",
+            plan[0].reason
+        );
         assert_eq!(plan.last().unwrap().choice, BufferChoice::DeviceDefault);
         assert_eq!(
-            plan.iter().filter(|d| d.choice == BufferChoice::DeviceDefault).count(),
+            plan.iter()
+                .filter(|d| d.choice == BufferChoice::DeviceDefault)
+                .count(),
             1
         );
         let measured = AudioBufferPolicy::default()
             .with_server_floor(Some(frames_covering(Duration::from_millis(68), 48_000)));
-        assert_eq!(measured.choose("pulse sink", range).choice, BufferChoice::Fixed(3_264));
         assert_eq!(
-            measured.plan_for("pulse sink", range).last().unwrap().choice,
+            measured.choose("pulse sink", range).choice,
+            BufferChoice::Fixed(3_264)
+        );
+        assert_eq!(
+            measured
+                .plan_for("pulse sink", range)
+                .last()
+                .unwrap()
+                .choice,
             BufferChoice::DeviceDefault
         );
         policy.note_default_refused("pulse sink", "underran");
         let after = policy.plan_for("pulse sink", range);
-        assert!(after.iter().all(|d| d.choice != BufferChoice::DeviceDefault));
+        assert!(after
+            .iter()
+            .all(|d| d.choice != BufferChoice::DeviceDefault));
         assert!(policy
             .describe_plan("pulse sink", range)
             .iter()
@@ -859,7 +909,10 @@ mod tests {
         TuningSession::new(
             "tv",
             range,
-            StreamTiming { rate: 48_000, ring_span: Duration::from_millis(500) },
+            StreamTiming {
+                rate: 48_000,
+                ring_span: Duration::from_millis(500),
+            },
             policy.clone(),
             first,
             first,
@@ -890,7 +943,10 @@ mod tests {
             if let Some(n) = session.tick(
                 now,
                 underruns,
-                Some(RefillGap { p99: Duration::from_millis(20), span: Duration::from_secs(8) }),
+                Some(RefillGap {
+                    p99: Duration::from_millis(20),
+                    span: Duration::from_secs(8),
+                }),
             ) {
                 notes.push(n);
             }
@@ -912,14 +968,28 @@ mod tests {
         );
         assert_eq!(session.choice(), BufferChoice::Fixed(512));
         assert!(session.is_settled());
-        assert!(notes.iter().any(|n| n.contains("stepping to Fixed(256)")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("stepping to Fixed(256)")),
+            "{notes:?}"
+        );
         assert!(notes.iter().any(|n| n.contains("is kept")), "{notes:?}");
         let saved = load_history(Some(&file));
         let trials = &saved.devices["tv"];
-        assert!(trials.contains(&Trial { frames: 128, underruns: 3 * 20 }) || trials.iter().any(|t| t.frames == 128 && t.underruns > 0));
-        assert!(trials.contains(&Trial { frames: 512, underruns: 0 }));
+        assert!(
+            trials.contains(&Trial {
+                frames: 128,
+                underruns: 3 * 20
+            }) || trials.iter().any(|t| t.frames == 128 && t.underruns > 0)
+        );
+        assert!(trials.contains(&Trial {
+            frames: 512,
+            underruns: 0
+        }));
         let next_boot = AudioBufferPolicy::from_history_file(Some(&file));
-        assert_eq!(next_boot.choose("tv", Some((128, 4096))).choice, BufferChoice::Fixed(512));
+        assert_eq!(
+            next_boot.choose("tv", Some((128, 4096))).choice,
+            BufferChoice::Fixed(512)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -938,7 +1008,10 @@ mod tests {
         let mut broken = TuningSession::new(
             "bad",
             range,
-            StreamTiming { rate: 48_000, ring_span: Duration::from_millis(500) },
+            StreamTiming {
+                rate: 48_000,
+                ring_span: Duration::from_millis(500),
+            },
             policy.clone(),
             first,
             first,
@@ -947,7 +1020,10 @@ mod tests {
         let notes = run_fake(&mut broken, 1_000_000, 30);
         assert!(broken.is_settled());
         assert_eq!(broken.choice(), first);
-        assert!(notes.iter().any(|n| n.contains("could not be built")), "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("could not be built")),
+            "{notes:?}"
+        );
     }
 
     #[test]
@@ -955,7 +1031,8 @@ mod tests {
         let policy = AudioBufferPolicy::default();
         let reported = Some((2, 4096));
         assert_eq!(policy.choose("tv", reported).choice, BufferChoice::Fixed(2));
-        let error = "Failed to build cpal stream: Buffer size 2 is not in the supported range 128..=256";
+        let error =
+            "Failed to build cpal stream: Buffer size 2 is not in the supported range 128..=256";
         assert_eq!(accepted_range_in(error), Some((128, 256)));
         policy.note_refused("tv", 2, error);
         let plan = policy.plan_for("tv", reported);
@@ -968,10 +1045,18 @@ mod tests {
                 BufferChoice::DeviceDefault
             ]
         );
-        assert_eq!(policy.choose("tv", reported).choice, BufferChoice::Fixed(128));
-        assert_eq!(policy.choose("other", reported).choice, BufferChoice::Fixed(2));
+        assert_eq!(
+            policy.choose("tv", reported).choice,
+            BufferChoice::Fixed(128)
+        );
+        assert_eq!(
+            policy.choose("other", reported).choice,
+            BufferChoice::Fixed(2)
+        );
         let lines = policy.describe_plan("tv", reported);
-        assert!(lines.iter().any(|l| l.contains("rejected Fixed(2)") && l.contains("128..=256")));
+        assert!(lines
+            .iter()
+            .any(|l| l.contains("rejected Fixed(2)") && l.contains("128..=256")));
     }
 
     #[test]
@@ -999,7 +1084,11 @@ mod tests {
     fn a_device_with_no_history_starts_at_the_smallest_size_it_reports_and_says_so() {
         let d = decide("fresh", Some((1, 4096)), &BufferHistory::default());
         assert_eq!(d.choice, BufferChoice::Fixed(1));
-        assert!(d.reason.contains("smallest size it reports"), "{}", d.reason);
+        assert!(
+            d.reason.contains("smallest size it reports"),
+            "{}",
+            d.reason
+        );
         let d = decide("fresh", Some((128, 256)), &BufferHistory::default());
         assert_eq!(d.choice, BufferChoice::Fixed(128));
         let none_clean = history("sink", &[(64, 5), (128, 2)]);
@@ -1057,7 +1146,10 @@ mod tests {
     fn the_history_file_round_trips_device_names_with_spaces_and_commas() {
         let h = history("Focusrite Scarlett 2i2, Pro", &[(128, 0), (256, 1)]);
         assert_eq!(parse_history(&render_history(&h)), h);
-        assert_eq!(parse_history("garbage\n\t\t\nx\t1"), BufferHistory::default());
+        assert_eq!(
+            parse_history("garbage\n\t\t\nx\t1"),
+            BufferHistory::default()
+        );
     }
 
     #[test]
@@ -1068,9 +1160,18 @@ mod tests {
             ..AudioBufferPolicy::default()
         };
         let plain = AudioBufferPolicy::default();
-        assert_eq!(forced.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(384));
-        assert_eq!(measured.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(256));
-        assert_eq!(plain.choose("sink", Some((1, 8192))).choice, BufferChoice::Fixed(1));
+        assert_eq!(
+            forced.choose("sink", Some((1, 8192))).choice,
+            BufferChoice::Fixed(384)
+        );
+        assert_eq!(
+            measured.choose("sink", Some((1, 8192))).choice,
+            BufferChoice::Fixed(256)
+        );
+        assert_eq!(
+            plain.choose("sink", Some((1, 8192))).choice,
+            BufferChoice::Fixed(1)
+        );
     }
 
     #[test]
@@ -1080,7 +1181,10 @@ mod tests {
         let h = history("sink", &[(512, 0)]);
         save_history(&file, &h).unwrap();
         assert_eq!(load_history(Some(&file)), h);
-        assert_eq!(load_history(Some(&dir.join("absent.tsv"))), BufferHistory::default());
+        assert_eq!(
+            load_history(Some(&dir.join("absent.tsv"))),
+            BufferHistory::default()
+        );
         assert_eq!(load_history(None), BufferHistory::default());
         let _ = std::fs::remove_dir_all(dir);
     }
