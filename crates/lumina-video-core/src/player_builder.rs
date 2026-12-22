@@ -120,6 +120,10 @@ impl PresentedLayer {
         self.screen
     }
 
+    pub fn offer(&self) -> RouteOffer {
+        presented_offer(self)
+    }
+
     pub fn sound(&self) -> PlatformOutput {
         match &self.sound {
             Some(read) => read(),
