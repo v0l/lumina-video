@@ -50,6 +50,7 @@ mod tests {
                 sads: vec![[0x15, 0x07, 0x50], [0x57, 0x06, 0x03], [0x3d, 0x1e, 0xc0]],
                 object_audio: Some(true),
             }),
+            route: None,
         }
     }
 
@@ -90,12 +91,14 @@ mod tests {
         let speakers = SoundReading {
             output: Ok(SoundOutput::TvSpeaker),
             arc: Err("not asked".into()),
+            route: None,
         };
         let route = platform_route_to("tv", &c4_pipeline(), &sink_from(&speakers));
         assert!(route.accepted().is_empty());
         let unread = SoundReading {
             output: Err("no luna-send".into()),
             arc: Err("no luna-send".into()),
+            route: None,
         };
         let route = platform_route_to("tv", &c4_pipeline(), &sink_from(&unread));
         assert!(route.accepted().is_empty());
@@ -111,6 +114,7 @@ mod tests {
             let reading = SoundReading {
                 output: Ok(output),
                 arc: Err("not asked".into()),
+                route: None,
             };
             let route = platform_route_to("tv", &c4_pipeline(), &sink_from(&reading));
             assert!(route.accepted().is_empty());

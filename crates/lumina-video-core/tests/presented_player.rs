@@ -366,6 +366,7 @@ fn sound(
             sads: vec![[0x15, 0x07, 0x50], [0x57, 0x06, 0x03]],
             object_audio: Some(true),
         }),
+        route: None,
     };
     let out = hwmedia::webos::device::sink_from(&reading);
     Arc::new(move || out.clone())
