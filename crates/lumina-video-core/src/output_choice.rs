@@ -30,3 +30,23 @@ pub fn choose(choice: &OutputChoice) {
         "audio output choice {choice:?} kept, this build plays audio through the platform pipeline"
     );
 }
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+))]
+pub fn silence(on: bool) {
+    crate::audio_output::set_null_output(on);
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "android",
+    target_os = "windows",
+    all(target_os = "linux", feature = "device-audio")
+)))]
+pub fn silence(on: bool) {
+    tracing::info!("silent audio {on} kept, this build has no device output to silence");
+}
