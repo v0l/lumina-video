@@ -757,6 +757,77 @@ pub fn plan_options(
     )))
 }
 
+pub fn read_rate(source: &str, start_secs: u64, seconds: f64) -> Result<Report, String> {
+    let providers = default_providers().ok_or("this build has no demuxer")?;
+    let url = url_of(source);
+    let opened = Instant::now();
+    let mut demux = providers.demuxer.open(&url).map_err(|e| e.to_string())?;
+    let open_ms = opened.elapsed().as_secs_f64() * 1000.0;
+    let sought = Instant::now();
+    if start_secs > 0 {
+        demux
+            .seek(Duration::from_secs(start_secs))
+            .map_err(|e| e.to_string())?;
+    }
+    let seek_ms = sought.elapsed().as_secs_f64() * 1000.0;
+    let bytes_before = demux.bytes_read().unwrap_or(0);
+    let started = Instant::now();
+    let (mut payload, mut packets) = (0u64, 0u64);
+    let (mut first_pts, mut last_pts) = (None::<Duration>, None::<Duration>);
+    let mut per_second = Vec::new();
+    let (mut mark, mut marked) = (Instant::now(), 0u64);
+    let mut ended = false;
+    while started.elapsed().as_secs_f64() < seconds {
+        match demux.read().map_err(|e| e.to_string())? {
+            Some(p) => {
+                payload += p.bytes().len() as u64;
+                packets += 1;
+                let base = demux.info().streams.get(p.stream).map(|s| s.time_base);
+                if let Some(at) = p
+                    .pts
+                    .zip(base)
+                    .and_then(|(t, tb)| crate::media_backend::ticks_to_duration(t, tb))
+                {
+                    first_pts.get_or_insert(at);
+                    last_pts = Some(last_pts.map_or(at, |l| l.max(at)));
+                }
+            }
+            None => {
+                ended = true;
+                break;
+            }
+        }
+        if mark.elapsed() >= Duration::from_secs(1) {
+            per_second.push(json!(((payload - marked) as f64
+                / 1000.0
+                / mark.elapsed().as_secs_f64())
+            .round()));
+            mark = Instant::now();
+            marked = payload;
+        }
+    }
+    let secs = started.elapsed().as_secs_f64().max(1e-6);
+    let media_secs = first_pts
+        .zip(last_pts)
+        .map(|(a, b)| b.saturating_sub(a).as_secs_f64());
+    let wire = demux.bytes_read().map(|b| b.saturating_sub(bytes_before));
+    Ok(Report {
+        json: json!({
+            "source": redact_credentials(source),
+            "open_ms": open_ms.round(),
+            "seek_ms": seek_ms.round(),
+            "read_seconds": (secs * 10.0).round() / 10.0,
+            "packets": packets,
+            "payload_kb_per_second": (payload as f64 / 1000.0 / secs).round(),
+            "wire_kb_per_second": wire.map(|b| (b as f64 / 1000.0 / secs).round()),
+            "media_seconds_read": media_secs.map(|m| (m * 10.0).round() / 10.0),
+            "times_real_time": media_secs.map(|m| (m / secs * 100.0).round() / 100.0),
+            "reached_the_end": ended,
+            "kb_each_second": per_second,
+        }),
+    })
+}
+
 pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
     let probed = probe_source(source, options)?;
     let result = negotiate(&probed.inputs, &[]);
