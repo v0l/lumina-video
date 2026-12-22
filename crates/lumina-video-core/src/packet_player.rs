@@ -89,7 +89,6 @@ pub struct StallWatch {
     spec_bound: Option<Duration>,
     last_packet: Duration,
     last_pts_us: Option<i64>,
-    longest_gap: Duration,
     packets: u64,
     buffering: bool,
 }
@@ -100,7 +99,6 @@ impl StallWatch {
             spec_bound: None,
             last_packet: now,
             last_pts_us: None,
-            longest_gap: Duration::ZERO,
             packets: 0,
             buffering: false,
         }
@@ -111,11 +109,7 @@ impl StallWatch {
     }
 
     pub fn bound(&self) -> Option<Duration> {
-        let measured = (!self.longest_gap.is_zero()).then_some(self.longest_gap);
-        match (self.spec_bound, measured) {
-            (Some(spec), Some(seen)) => Some(spec.max(seen)),
-            (spec, seen) => spec.or(seen),
-        }
+        self.spec_bound
     }
 
     pub fn hold(&mut self, now: Duration) {
@@ -130,9 +124,6 @@ impl StallWatch {
     }
 
     pub fn packet(&mut self, now: Duration, pts_us: Option<i64>) -> bool {
-        if self.packets > 0 && !self.buffering {
-            self.longest_gap = self.longest_gap.max(now.saturating_sub(self.last_packet));
-        }
         self.last_packet = now;
         self.last_pts_us = pts_us.or(self.last_pts_us);
         self.packets += 1;
@@ -147,7 +138,7 @@ impl StallWatch {
         let bound = self
             .bound()
             .map(|b| format!("{:.1} s", b.as_secs_f64()))
-            .unwrap_or_else(|| "none measured yet".into());
+            .unwrap_or_else(|| "none, the reader's own timeout ends a dead source".into());
         format!(
             "no packet from the container for {} ms ({} read so far, last packet at media time {last}, position {:.1} s, {buffered_ms} ms still buffered, bound {bound})",
             now.saturating_sub(self.last_packet).as_millis(),
@@ -1374,6 +1365,36 @@ mod tests {
     }
 
     #[test]
+    fn packets_read_back_to_back_are_not_a_delivery_gap_so_the_first_wait_only_buffers() {
+        let mut w = StallWatch::new(Duration::ZERO);
+        w.packet(Duration::from_micros(100), Some(0));
+        w.packet(Duration::from_micros(400), Some(40_000));
+        w.packet(Duration::from_micros(700), Some(80_000));
+        assert_eq!(
+            w.bound(),
+            None,
+            "three packets that were already buffered say nothing about the source"
+        );
+        assert!(matches!(
+            w.starved(Duration::from_millis(5), 0.0, 0),
+            StallVerdict::Buffering(_)
+        ));
+        for ms in [25, 400, 9_000] {
+            assert_eq!(
+                w.starved(Duration::from_millis(ms), 0.0, 0),
+                StallVerdict::Waiting,
+                "{ms} ms into the first wait"
+            );
+        }
+        assert!(w.packet(Duration::from_millis(9_100), Some(120_000)));
+        assert_eq!(
+            w.bound(),
+            None,
+            "a wait with nothing buffered is a stall, not a sample"
+        );
+    }
+
+    #[test]
     fn a_restart_after_a_seek_waits_for_the_first_packet_before_judging_a_stall() {
         let mut w = StallWatch::new(Duration::ZERO);
         w.packet(Duration::from_millis(1), Some(0));
@@ -1386,13 +1407,12 @@ mod tests {
             );
         }
         w.packet(Duration::from_millis(600), Some(3_000_000));
-        assert_eq!(w.bound(), None);
         w.packet(Duration::from_millis(640), Some(3_040_000));
-        assert_eq!(w.bound(), Some(Duration::from_millis(40)));
+        assert_eq!(w.bound(), None);
     }
 
     #[test]
-    fn an_unknown_target_duration_uses_the_largest_gap_seen_and_never_times_out_before_one() {
+    fn an_unknown_target_duration_buffers_and_leaves_the_end_to_the_readers_own_timeout() {
         let mut w = StallWatch::new(Duration::ZERO);
         assert_eq!(w.bound(), None);
         assert_eq!(
@@ -1401,15 +1421,19 @@ mod tests {
         );
         w.packet(Duration::from_secs(61), Some(0));
         w.packet(Duration::from_secs(64), Some(3_000_000));
-        assert_eq!(w.bound(), Some(Duration::from_secs(3)));
+        assert_eq!(w.bound(), None);
         assert!(matches!(
             w.starved(Duration::from_secs(65), 3.0, 0),
             StallVerdict::Buffering(m) if m.contains("last packet at media time 3.0 s")
         ));
-        assert!(matches!(
+        assert_eq!(
             w.starved(Duration::from_secs(67), 3.0, 0),
-            StallVerdict::Failed(_)
-        ));
+            StallVerdict::Waiting
+        );
+        assert_eq!(
+            w.starved(Duration::from_secs(6_000), 3.0, 0),
+            StallVerdict::Waiting
+        );
     }
 
     #[test]
@@ -1516,6 +1540,26 @@ mod tests {
         release.send(()).unwrap();
         let (events, err) = poll_for(&mut p, 0.3);
         assert!(err.is_none());
+        assert!(
+            events.contains(&PacketEvent::Buffering(false)),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_short_wait_after_a_burst_of_buffered_packets_buffers_and_plays_on() {
+        let (d, release) = stalling(3);
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log)), None);
+        let (events, err) = poll_for(&mut p, 0.3);
+        assert_eq!(
+            err, None,
+            "three packets read back to back, then a 300 ms wait, ended the stream"
+        );
+        assert!(events.contains(&PacketEvent::Buffering(true)), "{events:?}");
+        release.send(()).unwrap();
+        let (events, err) = poll_for(&mut p, 0.3);
+        assert_eq!(err, None);
         assert!(
             events.contains(&PacketEvent::Buffering(false)),
             "{events:?}"
