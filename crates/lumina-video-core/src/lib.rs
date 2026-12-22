@@ -42,6 +42,8 @@ pub mod audio_policy;
 ))]
 pub(crate) mod audio_pump;
 pub mod audio_tap;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod android_gpu;
 pub mod capabilities;
 pub mod colour;
 pub mod colour_parse;
