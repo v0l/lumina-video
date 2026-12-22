@@ -401,6 +401,7 @@ impl VideoFeed {
         st.meter.fill_sends(r);
         let f = r.feed.get_or_insert_with(Default::default);
         f.held_video = st.waiting.len();
+        f.displayed_pts_us = st.decoder().displayed_pts_us();
     }
 
     pub fn close(&mut self) {
