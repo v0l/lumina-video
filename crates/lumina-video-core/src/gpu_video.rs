@@ -1057,6 +1057,42 @@ impl VideoRenderer {
         let err = |e: crate::zero_copy::ZeroCopyError| GpuVideoError::Import(e.to_string());
         let dummy = || self.dummy.clone();
         let (w, h) = (surface.width, surface.height);
+        if surface.format != PixelFormat::Rgba {
+            // SAFETY: the surface's owner keeps the AHardwareBuffer alive while the
+            // returned texture is in use.
+            match unsafe {
+                zc::import_ahardwarebuffer_yuv_zero_copy(
+                    device,
+                    surface.ahardware_buffer,
+                    w,
+                    h,
+                    None,
+                    -1,
+                )
+            } {
+                Ok(t) => {
+                    let mut texture = self.with_planes(
+                        device,
+                        [t, dummy(), dummy()],
+                        w,
+                        h,
+                        PixelFormat::Rgba,
+                        true,
+                    );
+                    texture.keepalive = Some(surface.owner());
+                    return Ok(texture);
+                }
+                Err(e) => {
+                    static NOTED: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            "android frames: the sampler conversion import failed ({e}), reading the planes through the CPU"
+                        );
+                    }
+                }
+            }
+        }
         let planes: [wgpu::Texture; 3] = match surface.format {
             PixelFormat::Rgba => {
                 // SAFETY: the surface's owner keeps the AHardwareBuffer alive while the
