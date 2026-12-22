@@ -28,13 +28,15 @@ pub const WINDOW_GROWTH: u64 = 4;
 
 const AMORTIZED_FIRST_BYTE_RATIO: u32 = 8;
 
+const CEILING_RETRY_WINDOWS: u32 = 2 * AMORTIZED_FIRST_BYTE_RATIO;
+
 #[derive(Debug, Clone)]
 pub struct WindowPlan {
     next: u64,
     ceiling: Option<u64>,
-    best_latency: Option<Duration>,
-    last: Option<(u64, Duration)>,
-    settled: bool,
+    latency: Option<Duration>,
+    last_whole: Option<(u64, Duration)>,
+    quiet_since_stall: u32,
 }
 
 impl WindowPlan {
@@ -42,9 +44,9 @@ impl WindowPlan {
         Self {
             next: first.max(1),
             ceiling: None,
-            best_latency: None,
-            last: None,
-            settled: false,
+            latency: None,
+            last_whole: None,
+            quiet_since_stall: 0,
         }
     }
 
@@ -60,27 +62,47 @@ impl WindowPlan {
         self.ceiling
     }
 
+    pub fn record_cut_short(&mut self, first_byte: Duration) {
+        self.note_latency(first_byte);
+    }
+
+    fn note_latency(&mut self, first_byte: Duration) -> Duration {
+        let typical = match self.latency {
+            Some(seen) => (seen * 3 + first_byte) / 4,
+            None => first_byte,
+        };
+        self.latency = Some(typical);
+        typical
+    }
+
     pub fn record(&mut self, window: u64, first_byte: Duration, total: Duration) {
-        let best = self.best_latency.map_or(first_byte, |b| b.min(first_byte));
-        self.best_latency = Some(best);
-        let stalled = self.last.is_some_and(|(_, previous_total)| {
-            first_byte > best * 2 && first_byte > previous_total
-        });
-        if stalled {
-            self.settled = true;
-            if self.ceiling.is_none() {
-                self.ceiling = self.last.map(|(w, _)| w);
+        let before = self.latency;
+        let typical = self.note_latency(first_byte);
+        let stalled = match (before, self.last_whole) {
+            (Some(usual), Some((previous, previous_total))) => {
+                window > previous && first_byte > usual * 2 && first_byte > previous_total
             }
+            _ => false,
+        };
+        if stalled {
+            self.latency = before;
+            self.ceiling = self.last_whole.map(|(w, _)| w);
             self.next = self.ceiling.unwrap_or(window);
-        } else {
-            self.last = Some((window, total));
-            self.settled = self.settled || total >= first_byte * AMORTIZED_FIRST_BYTE_RATIO;
-            self.next = if self.settled {
-                window
-            } else {
-                window.saturating_mul(WINDOW_GROWTH)
-            };
+            self.quiet_since_stall = 0;
+            return;
         }
+        self.quiet_since_stall = self.quiet_since_stall.saturating_add(1);
+        if self.ceiling.is_some() && self.quiet_since_stall >= CEILING_RETRY_WINDOWS {
+            self.ceiling = None;
+        }
+        self.last_whole = Some((window, total));
+        let download = total.saturating_sub(first_byte);
+        let amortized = download >= typical * AMORTIZED_FIRST_BYTE_RATIO;
+        self.next = if amortized {
+            window
+        } else {
+            window.saturating_mul(WINDOW_GROWTH)
+        };
     }
 }
 
@@ -356,7 +378,7 @@ impl RangedHttp {
             if self.pos >= window.ends_at {
                 self.plan.record(window.requested, first_byte, total);
             } else if window.first_byte.is_some() {
-                self.plan.record(window.requested, first_byte, first_byte);
+                self.plan.record_cut_short(first_byte);
             }
         }
     }
@@ -500,6 +522,87 @@ mod tests {
         assert_eq!(plan.window(0), FIRST * 4);
         plan.record(FIRST * 4, ms(70), ms(120));
         assert_eq!(plan.window(0), FIRST * 4);
+    }
+
+    #[test]
+    fn a_slow_first_request_on_a_low_latency_link_does_not_pin_the_window_at_its_first_size() {
+        let us = Duration::from_micros;
+        let mut plan = WindowPlan::new(FIRST);
+        let seen_on_the_tv = [
+            (FIRST, us(38_956), us(39_144)),
+            (2_247, us(22_408), us(22_507)),
+            (FIRST, us(54_202), us(60_059)),
+            (FIRST, us(6_765), us(9_800)),
+            (FIRST, us(6_614), us(10_467)),
+            (FIRST, us(6_331), us(12_214)),
+            (5_175, us(6_200), us(6_325)),
+            (FIRST, us(6_573), us(9_533)),
+        ];
+        for (window, first_byte, total) in seen_on_the_tv {
+            plan.record(window, first_byte, total);
+        }
+        let mut window = plan.window(FIRST);
+        for _ in 0..6 {
+            let download = us(3_000 * window / FIRST);
+            plan.record(window, us(7_000), us(7_000) + download);
+            window = plan.window(FIRST);
+        }
+        assert!(
+            window >= FIRST * 16,
+            "after 14 windows on a 7 ms link the window is still {window} bytes: each one pays a round trip"
+        );
+    }
+
+    #[test]
+    fn every_link_shape_reaches_a_window_that_amortizes_its_round_trip_and_stays_there() {
+        let us = Duration::from_micros;
+        let mut stuck = Vec::new();
+        for latency_us in [500u64, 2_000, 7_000, 30_000, 120_000, 400_000] {
+            for mbit in [1u64, 8, 25, 48, 200, 1_000, 10_000] {
+                for slow_open in [false, true] {
+                    let bytes_per_sec = mbit * 125_000;
+                    let mut plan = WindowPlan::new(FIRST);
+                    if slow_open {
+                        plan.record(FIRST, us(latency_us * 6), us(latency_us * 6 + 500));
+                        plan.record_cut_short(us(latency_us * 3));
+                    }
+                    let mut sizes = Vec::new();
+                    for _ in 0..40 {
+                        let window = plan.window(FIRST);
+                        let download = us(window * 1_000_000 / bytes_per_sec);
+                        plan.record(window, us(latency_us), us(latency_us) + download);
+                        sizes.push(window);
+                    }
+                    let last = *sizes.last().unwrap();
+                    let download_us = last * 1_000_000 / bytes_per_sec;
+                    let amortized = download_us >= latency_us * 2;
+                    let settled = sizes[30..].iter().all(|w| *w == last);
+                    if !amortized || !settled {
+                        stuck.push(format!(
+                            "{latency_us} us, {mbit} Mbit/s, slow open {slow_open}: window {last}, download {download_us} us, tail {:?}",
+                            &sizes[34..]
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(stuck.is_empty(), "{stuck:#?}");
+    }
+
+    #[test]
+    fn a_ceiling_from_one_stall_is_tried_again_after_a_run_of_good_windows() {
+        let mut plan = WindowPlan::new(FIRST);
+        plan.record(FIRST, ms(75), ms(100));
+        plan.record(FIRST * 4, ms(72), ms(120));
+        plan.record(FIRST * 16, ms(830), ms(900));
+        assert_eq!(plan.ceiling(), Some(FIRST * 4));
+        for _ in 0..CEILING_RETRY_WINDOWS - 1 {
+            plan.record(FIRST * 4, ms(72), ms(120));
+            assert_eq!(plan.window(0), FIRST * 4);
+        }
+        plan.record(FIRST * 4, ms(72), ms(120));
+        assert_eq!(plan.ceiling(), None);
+        assert_eq!(plan.window(0), FIRST * 16);
     }
 
     #[test]
