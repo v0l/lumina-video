@@ -177,7 +177,11 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
         handler!!.post {
             try {
-                val exoPlayer = (builder ?: ExoPlayer.Builder(context))
+                val exoPlayer = (builder ?: ExoPlayer.Builder(
+                    context,
+                    androidx.media3.exoplayer.DefaultRenderersFactory(context)
+                        .setEnableDecoderFallback(true)
+                ))
                     .setLooper(handlerThread!!.looper)
                     .build()
                     .apply {
