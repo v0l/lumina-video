@@ -172,6 +172,7 @@ pub struct CorePlayer {
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     decode_pin: crate::decode_open::Pin,
     audio_attached_by_caller: bool,
+    deliver_frames: bool,
     stream_colour: Option<crate::colour::ColourInfo>,
     decode_attempts: Arc<Mutex<Option<Arc<crate::decode_open::Attempts>>>>,
     /// Android player ID for multi-player frame isolation
@@ -231,6 +232,7 @@ impl CorePlayer {
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
             audio_attached_by_caller: false,
+            deliver_frames: false,
             stream_colour: None,
             decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
@@ -300,6 +302,7 @@ impl CorePlayer {
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
             audio_attached_by_caller: false,
+            deliver_frames: false,
             stream_colour: None,
             decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
@@ -407,6 +410,8 @@ impl CorePlayer {
         let init_cancel = Arc::clone(&self.init_cancel);
         let decode_pin = self.decode_pin.clone();
         let decode_attempts = Arc::clone(&self.decode_attempts);
+        let deliver_frames = self.deliver_frames;
+        let _ = deliver_frames;
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (&init_cancel, &decode_pin, &decode_attempts);
         let (sender, promise) = Promise::new();
@@ -449,6 +454,13 @@ impl CorePlayer {
                     crate::media_info::redact_credentials(&url)
                 );
                 AndroidVideoDecoder::new(&url)
+                    .map(|d| {
+                        if deliver_frames {
+                            d.delivering_frames()
+                        } else {
+                            d
+                        }
+                    })
                     .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
             };
 
@@ -1111,6 +1123,10 @@ impl CorePlayer {
 
     pub fn attach_audio_after_open(&mut self) {
         self.audio_attached_by_caller = true;
+    }
+
+    pub fn deliver_frames(&mut self) {
+        self.deliver_frames = true;
     }
 
     pub fn decoder_pick(&self) -> Option<crate::decode_open::DecoderPick> {

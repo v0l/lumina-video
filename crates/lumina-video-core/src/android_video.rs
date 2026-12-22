@@ -173,6 +173,7 @@ pub struct AndroidVideoDecoder {
     player_id: u64,
     media: crate::media_info::MediaInfoHandle,
     generation: Arc<std::sync::atomic::AtomicI64>,
+    deliver_frames: bool,
 }
 
 /// Converts an Arc<Mutex<SharedState>> into a raw pointer handle for JNI.
@@ -391,7 +392,31 @@ impl AndroidVideoDecoder {
             player_id,
             media,
             generation,
+            deliver_frames: false,
         })
+    }
+
+    pub fn delivering_frames(mut self) -> Self {
+        self.deliver_frames = true;
+        self
+    }
+
+    fn surface_frame(&self, frame: AndroidVideoFrame) -> VideoFrame {
+        let format = if frame.format == AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM {
+            PixelFormat::Rgba
+        } else {
+            PixelFormat::Nv12
+        };
+        let pts = Duration::from_nanos(frame.timestamp_ns.max(0) as u64);
+        let (buffer, width, height) = (frame.buffer, frame.width, frame.height);
+        let owner: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(FrameOwner(parking_lot::Mutex::new(frame)));
+        // SAFETY: the buffer comes from the bridge's queue and stays valid while `owner`,
+        // which holds the AndroidVideoFrame that releases it on drop, is alive.
+        let surface = unsafe {
+            crate::video::AndroidGpuSurface::new(buffer, width, height, format, None, owner)
+        };
+        VideoFrame::new(pts, DecodedFrame::Android(surface))
     }
 
     /// Creates a minimal placeholder frame with the last known playback position.
@@ -574,7 +599,6 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
             return Ok(Some(self.create_placeholder_frame()));
         }
 
-        // Update position from cached bridge state
         let vm = get_jvm();
         if let Ok(vm) = vm {
             if let Ok(mut env) = vm.attach_current_thread() {
@@ -588,7 +612,11 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
             }
         }
 
-        // Return placeholder — the real frame is delivered via HardwareBuffer queue
+        if self.deliver_frames {
+            if let Some(frame) = try_receive_hardware_buffer_for_player(self.player_id) {
+                return Ok(Some(self.surface_frame(frame)));
+            }
+        }
         Ok(Some(self.create_placeholder_frame()))
     }
 
@@ -1350,6 +1378,12 @@ fn take_released_image_ids(player_id: u64) -> Vec<u64> {
 // - All other fields (width, height, timestamp_ns, format, player_id) are Copy types.
 // - The pointer is not mutated after creation; only Drop reads it.
 unsafe impl Send for AndroidVideoFrame {}
+
+struct FrameOwner(parking_lot::Mutex<AndroidVideoFrame>);
+
+// SAFETY: the frame is only touched through the mutex and its buffer is reference counted
+// by AHardwareBuffer, so sharing the owner between threads cannot alias a mutable access.
+unsafe impl Sync for FrameOwner {}
 unsafe impl Sync for AndroidVideoFrame {}
 
 impl Drop for AndroidVideoFrame {

@@ -1034,11 +1034,77 @@ impl VideoRenderer {
                     None => Err(e),
                 },
             },
+            #[cfg(target_os = "android")]
+            DecodedFrame::Android(surface) => match &surface.cpu_fallback {
+                Some(cpu) => Ok(self.upload_cpu(device, queue, cpu, reuse)),
+                None => self.import_android(device, queue, surface),
+            },
             #[allow(unreachable_patterns)]
             _ => Err(GpuVideoError::Unsupported(
                 "no importer for this surface on this platform".into(),
             )),
         }
+    }
+
+    #[cfg(target_os = "android")]
+    fn import_android(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        surface: &crate::video::AndroidGpuSurface,
+    ) -> Result<VideoTexture, GpuVideoError> {
+        use crate::zero_copy::android as zc;
+        let err = |e: crate::zero_copy::ZeroCopyError| GpuVideoError::Import(e.to_string());
+        let dummy = || self.dummy.clone();
+        let (w, h) = (surface.width, surface.height);
+        let planes: [wgpu::Texture; 3] = match surface.format {
+            PixelFormat::Rgba => {
+                // SAFETY: the surface's owner keeps the AHardwareBuffer alive while the
+                // returned texture is in use.
+                let t = unsafe {
+                    zc::import_ahardwarebuffer(
+                        device,
+                        surface.ahardware_buffer,
+                        w,
+                        h,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    )
+                }
+                .map_err(err)?;
+                [t, dummy(), dummy()]
+            }
+            _ => {
+                // SAFETY: as above, the owner keeps the buffer alive.
+                let mut p = unsafe {
+                    zc::import_ahardwarebuffer_yuv(
+                        device,
+                        queue,
+                        surface.ahardware_buffer,
+                        w,
+                        h,
+                        crate::android_video::AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420,
+                    )
+                }
+                .map_err(err)?
+                .into_iter();
+                let y = p
+                    .next()
+                    .ok_or_else(|| GpuVideoError::Import("no luma plane".into()))?;
+                let uv = p
+                    .next()
+                    .ok_or_else(|| GpuVideoError::Import("no chroma plane".into()))?;
+                let third = p.next().unwrap_or_else(dummy);
+                [y, uv, third]
+            }
+        };
+        let format = if surface.format == PixelFormat::Rgba {
+            PixelFormat::Rgba
+        } else {
+            PixelFormat::Nv12
+        };
+        let mut texture = self.with_planes(device, planes, w, h, format, true);
+        texture.keepalive = Some(surface.owner());
+        Ok(texture)
     }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]

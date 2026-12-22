@@ -381,6 +381,10 @@ impl AndroidGpuSurface {
             _owner: owner,
         }
     }
+
+    pub fn owner(&self) -> Arc<dyn std::any::Any + Send + Sync> {
+        Arc::clone(&self._owner)
+    }
 }
 
 #[cfg(target_os = "android")]
