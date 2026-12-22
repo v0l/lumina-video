@@ -37,6 +37,27 @@ pub struct PresentedLayer {
 }
 
 impl PresentedLayer {
+    #[cfg(all(
+        target_os = "linux",
+        ffmpeg_backend,
+        any(feature = "hwmedia", feature = "tv-pipeline")
+    ))]
+    pub fn platform(screen: (u32, u32)) -> Option<PresentedLayer> {
+        Some(
+            PresentedLayer::new(hwmedia::webos::backend(), screen)
+                .with_sound(crate::presented::sound_output::tv_sound()),
+        )
+    }
+
+    #[cfg(not(all(
+        target_os = "linux",
+        ffmpeg_backend,
+        any(feature = "hwmedia", feature = "tv-pipeline")
+    )))]
+    pub fn platform(_screen: (u32, u32)) -> Option<PresentedLayer> {
+        None
+    }
+
     pub fn new(backend: Arc<dyn hwmedia::Backend>, screen: (u32, u32)) -> PresentedLayer {
         PresentedLayer {
             backend,
