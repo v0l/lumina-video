@@ -74,12 +74,12 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
         init {
             try {
-                System.loadLibrary("lumina_video_android")
+                System.loadLibrary(LuminaVideo.nativeLibrary)
                 nativeLibraryLoaded = true
-                Log.i(TAG, "Loaded liblumina_video_android.so")
+                Log.i(TAG, "Loaded lib${LuminaVideo.nativeLibrary}.so")
             } catch (e: UnsatisfiedLinkError) {
                 nativeLibraryLoaded = false
-                Log.e(TAG, "Failed to load liblumina_video_android.so: ${e.message}")
+                Log.e(TAG, "Failed to load lib${LuminaVideo.nativeLibrary}.so: ${e.message}")
             }
         }
     }

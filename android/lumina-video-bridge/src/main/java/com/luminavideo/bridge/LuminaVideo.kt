@@ -42,6 +42,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 object LuminaVideo {
     private const val TAG = "LuminaVideo"
 
+    @Volatile
+    @JvmStatic
+    var nativeLibrary: String = "lumina_video_android"
+
     private val initialized = AtomicBoolean(false)
     private var appContext: Context? = null
     private var customBuilder: ExoPlayer.Builder? = null
