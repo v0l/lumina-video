@@ -338,4 +338,59 @@ mod tests {
         );
         assert!(p7.reason.contains("enhancement layer dropped"), "{p7:?}");
     }
+
+    #[test]
+    fn a_stream_with_no_container_size_reaches_the_decoder_with_the_size_from_its_parameter_set() {
+        let mut extradata = vec![0, 0, 0, 1];
+        extradata.extend_from_slice(&[
+            0x67, 0x64, 0x00, 0x29, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xff, 0xc2, 0x68,
+            0xc2, 0x68, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x78, 0x3c,
+            0x60, 0xc6, 0x58,
+        ]);
+        let unsized_stream = StreamInfo {
+            index: 0,
+            kind: crate::media_backend::StreamKind::Video,
+            codec: "h264".into(),
+            extradata,
+            native: Default::default(),
+            profile: None,
+            bit_depth: Some(8),
+            language: None,
+            title: None,
+            default: true,
+            forced: false,
+            hearing_impaired: false,
+            bitmap_subtitle: false,
+            width: 0,
+            height: 0,
+            frame_rate: Some(15.0),
+            pixel_aspect_ratio: None,
+            channels: 0,
+            sample_rate: 0,
+            bit_rate: 0,
+            time_base: (1, 90_000),
+            start_time: None,
+        };
+        let read = unsized_stream
+            .clone()
+            .with_picture_size_from_parameter_sets();
+        assert_eq!((read.width, read.height), (1920, 1080));
+        let seam = VideoSeam::new(&read, std::time::Duration::ZERO);
+        assert_eq!((seam.config().width, seam.config().height), (1920, 1080));
+
+        let mut sized = unsized_stream.clone();
+        sized.width = 1280;
+        sized.height = 720;
+        let kept = sized.with_picture_size_from_parameter_sets();
+        assert_eq!(
+            (kept.width, kept.height),
+            (1280, 720),
+            "a size the container gives is kept"
+        );
+
+        let mut bare = unsized_stream;
+        bare.extradata.clear();
+        let none = bare.with_picture_size_from_parameter_sets();
+        assert_eq!((none.width, none.height), (0, 0));
+    }
 }

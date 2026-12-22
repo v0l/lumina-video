@@ -86,6 +86,29 @@ impl StreamInfo {
     pub fn object_audio(&self) -> bool {
         self.profile.as_deref() == Some(OBJECT_AUDIO_PROFILE)
     }
+
+    pub fn with_picture_size_from_parameter_sets(mut self) -> StreamInfo {
+        if self.kind == StreamKind::Video && (self.width == 0 || self.height == 0) {
+            match crate::annexb::picture_size(&self.codec, &self.extradata) {
+                Some((width, height)) => {
+                    tracing::info!(
+                        "video stream {}: the container gave no picture size, {width}x{height} read from the {} parameter set",
+                        self.index,
+                        self.codec
+                    );
+                    self.width = width;
+                    self.height = height;
+                }
+                None => tracing::warn!(
+                    "video stream {}: the container gave no picture size and the {} parameter set ({} bytes) has none",
+                    self.index,
+                    self.codec,
+                    self.extradata.len()
+                ),
+            }
+        }
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

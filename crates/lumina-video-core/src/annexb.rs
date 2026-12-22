@@ -184,6 +184,21 @@ pub fn to_annex_b(data: &[u8], nal_length: usize, kind: NalCodec) -> Option<(Vec
     Some((out, key))
 }
 
+pub fn picture_size(codec: &str, extradata: &[u8]) -> Option<(u32, u32)> {
+    let kind = NalCodec::of(codec)?;
+    let hw = match kind {
+        NalCodec::Avc => hwmedia::Codec::H264,
+        NalCodec::Hevc => hwmedia::Codec::Hevc,
+    };
+    match headers_of(kind, extradata) {
+        Some(headers) => headers
+            .sets
+            .iter()
+            .find_map(|set| hwmedia::picture_size::picture_size_of_set(&hw, set)),
+        None => hwmedia::picture_size::picture_size(&hw, extradata),
+    }
+}
+
 pub fn annex_b_sets(sets: &[Vec<u8>]) -> Vec<u8> {
     sets.iter()
         .flat_map(|set| [&[0u8, 0, 0, 1][..], set.as_slice()].concat())
@@ -350,5 +365,28 @@ mod tests {
         assert_eq!(NalCodec::of("h264"), Some(NalCodec::Avc));
         assert_eq!(NalCodec::of("hevc"), Some(NalCodec::Hevc));
         assert_eq!(NalCodec::of("av1"), None);
+    }
+
+    const LIVE_1080P_SPS: [u8; 31] = [
+        0x67, 0x64, 0x00, 0x29, 0xac, 0xd9, 0x40, 0x78, 0x02, 0x27, 0xe5, 0xff, 0xc2, 0x68, 0xc2,
+        0x68, 0x84, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0x78, 0x3c, 0x60, 0xc6,
+        0x58,
+    ];
+
+    #[test]
+    fn the_picture_size_is_read_from_the_stream_parameter_set_in_either_extradata_form() {
+        let mut annex_b = vec![0, 0, 0, 1];
+        annex_b.extend_from_slice(&LIVE_1080P_SPS);
+        annex_b.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xeb, 0xe3, 0xcb]);
+        assert_eq!(picture_size("h264", &annex_b), Some((1920, 1080)));
+
+        let mut record = vec![1, 100, 0, 41, 0xff, 0xe1, 0, LIVE_1080P_SPS.len() as u8];
+        record.extend_from_slice(&LIVE_1080P_SPS);
+        record.extend_from_slice(&[1, 0, 4, 0x68, 0xeb, 0xe3, 0xcb]);
+        assert_eq!(picture_size("h264", &record), Some((1920, 1080)));
+
+        assert_eq!(picture_size("h264", &[]), None);
+        assert_eq!(picture_size("h264", &[0, 0, 0, 1, 0x68, 0xeb]), None);
+        assert_eq!(picture_size("vp9", &annex_b), None);
     }
 }
