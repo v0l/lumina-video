@@ -171,6 +171,7 @@ pub struct CorePlayer {
     /// Promise for async initialization result
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     decode_pin: crate::decode_open::Pin,
+    audio_attached_by_caller: bool,
     stream_colour: Option<crate::colour::ColourInfo>,
     decode_attempts: Arc<Mutex<Option<Arc<crate::decode_open::Attempts>>>>,
     /// Android player ID for multi-player frame isolation
@@ -229,6 +230,7 @@ impl CorePlayer {
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
+            audio_attached_by_caller: false,
             stream_colour: None,
             decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
@@ -297,6 +299,7 @@ impl CorePlayer {
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
+            audio_attached_by_caller: false,
             stream_colour: None,
             decode_attempts: Arc::default(),
             #[cfg(target_os = "android")]
@@ -614,7 +617,7 @@ impl CorePlayer {
                         target_os = "windows"
                     )
                 ))]
-                if !uses_native_audio {
+                if !uses_native_audio && !self.audio_attached_by_caller {
                     if let Some(audio_thread) = AudioThread::on_timeline(
                         &self.audio_url(),
                         crate::frame_queue::VideoTimeline {
@@ -1104,6 +1107,10 @@ impl CorePlayer {
 
     pub fn pin_decoder(&mut self, pin: crate::decode_open::Pin) {
         self.decode_pin = pin;
+    }
+
+    pub fn attach_audio_after_open(&mut self) {
+        self.audio_attached_by_caller = true;
     }
 
     pub fn decoder_pick(&self) -> Option<crate::decode_open::DecoderPick> {
