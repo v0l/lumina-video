@@ -130,7 +130,13 @@ pub fn gpu_caps_measured(
     caps
 }
 
-#[cfg(not(all(target_os = "linux", feature = "hwmedia")))]
+#[cfg(any(
+    all(target_os = "linux", not(feature = "hwmedia")),
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-native-video"),
+    target_os = "android",
+    target_os = "ios"
+))]
 pub fn gpu_caps_measured(
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
@@ -188,7 +194,12 @@ pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "windows-native-video"),
+    target_os = "android",
+    target_os = "ios"
+))]
 pub fn dmabuf_import(_device: &wgpu::Device) -> Result<(), String> {
     Err("DMABuf import is a Linux route".into())
 }
