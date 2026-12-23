@@ -167,7 +167,10 @@ impl FallbackDecoder {
         let resume = self.last_pts;
         let mut decoder = factory(resume)?;
         if let Some(position) = resume {
-            decoder.seek(position)?;
+            let live = decoder.media_info().is_some_and(|m| m.snapshot().live);
+            if !live {
+                decoder.seek(position)?;
+            }
         }
         self.active = decoder;
         self.discard_until = resume;

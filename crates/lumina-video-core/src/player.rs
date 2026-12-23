@@ -768,6 +768,10 @@ impl CorePlayer {
 
     /// Seeks to a specific position.
     pub fn seek(&mut self, position: Duration) {
+        if self.media_info().live {
+            tracing::info!("seek to {position:?} refused: a live stream cannot seek");
+            return;
+        }
         if position == Duration::ZERO {
             tracing::debug!("Seek to ZERO requested from state={:?}", self.state,);
         }
@@ -1144,6 +1148,13 @@ impl CorePlayer {
         self.media_info
             .as_ref()
             .map(|m| m.snapshot())
+            .unwrap_or_default()
+    }
+
+    pub fn variant_switches(&self) -> crate::media_info::VariantSwitches {
+        self.media_info
+            .as_ref()
+            .map(|m| m.variant_switches())
             .unwrap_or_default()
     }
 

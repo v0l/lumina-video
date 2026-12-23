@@ -98,6 +98,7 @@ struct AudioHandleInner {
     /// Stored as value+1 so that PTS=0 is distinguishable from "unset" (which is 0).
     audio_base_pts_us_plus1: AtomicU64,
     audio_lead_us: AtomicU64,
+    picture_position_us: AtomicU64,
     /// Stream PTS offset in microseconds: (audio_start_time - video_start_time).
     /// Used to normalize audio position when comparing against video PTS.
     /// Positive = audio stream starts after video, negative = audio starts before video.
@@ -201,6 +202,7 @@ impl AudioHandle {
                 channels: AtomicU32::new(0),
                 audio_base_pts_us_plus1: AtomicU64::new(0),
                 audio_lead_us: AtomicU64::new(0),
+                picture_position_us: AtomicU64::new(0),
                 stream_pts_offset_us: AtomicI64::new(0),
                 video_start_time_us_plus1: AtomicU64::new(0),
                 timeline_origin_us_plus1: AtomicU64::new(0),
@@ -766,6 +768,16 @@ impl AudioHandle {
             .audio_base_pts_us_plus1
             .store(us.saturating_add(1), Ordering::Relaxed);
         self.reset_played_order();
+    }
+
+    pub fn set_picture_position(&self, position: Duration) {
+        self.inner
+            .picture_position_us
+            .store(position.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    pub fn picture_position(&self) -> Duration {
+        Duration::from_micros(self.inner.picture_position_us.load(Ordering::Relaxed))
     }
 
     pub fn set_audio_lead(&self, lead: Duration) {

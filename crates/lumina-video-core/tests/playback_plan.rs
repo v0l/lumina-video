@@ -1315,6 +1315,51 @@ fn nvdec_decoder(native: &[&str], bus: Option<&str>) -> DecoderCaps {
 }
 
 #[test]
+fn of_two_equal_decoders_the_one_on_the_renderers_gpu_is_chosen() {
+    let buses = [None, Some(NVDEC_BUS), Some("0000:01:00.0")];
+    let video = sources()
+        .into_iter()
+        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 8)
+        .unwrap();
+    for renderer in buses {
+        for first in buses {
+            for second in buses {
+                let label = format!("renderer={renderer:?} first={first:?} second={second:?}");
+                let mut inputs = base(Some(video.clone()));
+                inputs.video_decoders = vec![
+                    nvdec_decoder(&["CudaDevice"], first),
+                    nvdec_decoder(&["CudaDevice"], second),
+                ];
+                inputs.gpu.pci_bus_id = renderer.map(str::to_string);
+                let planned = plan(&inputs, &[]);
+                let chosen = planned.video.clone().expect(&label).expect(&label).decoder;
+                let here = renderer.filter(|r| [first, second].contains(&Some(*r)));
+                if here.is_some() && first.is_some() && second.is_some() {
+                    assert_eq!(chosen.pci_bus_id.as_deref(), here, "{label}");
+                }
+                let passed_over = planned
+                    .rejected
+                    .iter()
+                    .find(|r| r.stage == "decoder")
+                    .expect(&label);
+                let other = if chosen.pci_bus_id.as_deref() == first {
+                    second
+                } else {
+                    first
+                };
+                let elsewhere = other.zip(renderer).is_some_and(|(o, r)| o != r);
+                assert_eq!(
+                    passed_over.reason.contains("the renderer on"),
+                    elsewhere,
+                    "{label}: {}",
+                    passed_over.reason
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken() {
     let decoder_native: [&[&str]; 4] =
         [&[], &["CudaDevice"], &["DmaBuf"], &["CudaDevice", "DmaBuf"]];

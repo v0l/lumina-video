@@ -112,6 +112,21 @@ fn tone_map_text(tone_map: crate::colour::ToneMap) -> String {
     }
 }
 
+pub fn on_another_gpu(decoder: Option<&str>, renderer: Option<&str>) -> bool {
+    decoder
+        .zip(renderer)
+        .is_some_and(|(d, r)| !d.eq_ignore_ascii_case(r))
+}
+
+pub fn other_gpu_reason(decoder: Option<&str>, renderer: Option<&str>) -> Option<String> {
+    let (decoder, renderer) = decoder
+        .zip(renderer)
+        .filter(|_| on_another_gpu(decoder, renderer))?;
+    Some(format!(
+        "the decoder is on {decoder} and the renderer on {renderer}"
+    ))
+}
+
 fn cuda_bridge_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Option<String> {
     if depth > CUDA_BRIDGE_BIT_DEPTH {
         return Some(format!(
@@ -434,7 +449,7 @@ pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
     out.extend(plan.rejected.iter().map(|r| PlanOption {
         stage: r.stage.into(),
         name: r.option.clone(),
-        state: if r.reason == RANKED_BELOW || r.reason == BETTER_DECODER {
+        state: if r.reason == RANKED_BELOW || r.reason.starts_with(BETTER_DECODER) {
             OptionState::Alternative
         } else {
             OptionState::Refused
@@ -724,8 +739,21 @@ fn pick_decoder(
     removed: &[String],
     rejected: &mut Vec<Rejected>,
 ) -> Result<DecoderCaps, Refusal> {
+    let renderer = inputs.gpu.pci_bus_id.as_deref();
     let mut ranked: Vec<&DecoderCaps> = inputs.video_decoders.iter().collect();
-    ranked.sort_by_key(|d| !d.hardware);
+    ranked.sort_by_key(|d| {
+        (
+            !d.hardware,
+            on_another_gpu(d.pci_bus_id.as_deref(), renderer),
+        )
+    });
+    let option_name = |d: &DecoderCaps| {
+        let twins = inputs.video_decoders.iter().filter(|o| o.name == d.name);
+        match d.pci_bus_id.as_deref().filter(|_| twins.count() > 1) {
+            Some(pci) => format!("{} on {pci}", d.name),
+            None => d.name.clone(),
+        }
+    };
     let mut chosen: Option<DecoderCaps> = None;
     let alternative = |d: &DecoderCaps| {
         inputs.video_decoders.iter().any(|o| {
@@ -741,7 +769,12 @@ fn pick_decoder(
         } else if let Some(why) = d.refusal_for(&v.codec, depth, v.width, v.height) {
             Some(why)
         } else if chosen.is_some() {
-            Some(BETTER_DECODER.to_string())
+            Some(
+                match other_gpu_reason(d.pci_bus_id.as_deref(), renderer).filter(|_| d.hardware) {
+                    Some(why) => format!("{BETTER_DECODER}: {why}"),
+                    None => BETTER_DECODER.to_string(),
+                },
+            )
         } else {
             detile_refusal(d, v.width, v.height, v.frame_rate, &inputs.gpu)
                 .filter(|_| alternative(d))
@@ -749,7 +782,7 @@ fn pick_decoder(
         match reason {
             Some(reason) => rejected.push(Rejected {
                 stage: "decoder",
-                option: d.name.clone(),
+                option: option_name(d),
                 reason,
             }),
             None => chosen = Some(d.clone()),

@@ -88,7 +88,14 @@ impl BitstreamReader {
         }
     }
 
+    pub fn can_seek(&self) -> bool {
+        self.demuxer.can_seek()
+    }
+
     pub fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+        if !self.can_seek() {
+            return Err(crate::read_ahead::live_seek_refused());
+        }
         let target = if self.relative {
             position.saturating_add(self.origin)
         } else {
@@ -346,8 +353,8 @@ impl<S: PassthroughSink> PassthroughPlayer<S> {
     }
 
     pub fn seek(&mut self, position: Duration) -> Result<(), PassthroughError> {
-        self.packer.reset();
         self.reader.seek(position)?;
+        self.packer.reset();
         self.restart_clock();
         self.write_pause(SEEK_PAUSE)
     }
@@ -378,7 +385,7 @@ impl<S: PassthroughSink> PassthroughPlayer<S> {
             self.restart_clock();
             self.write_pause(SEEK_PAUSE)?;
         }
-        if let Some(at) = resume {
+        if let Some(at) = resume.filter(|_| self.reader.can_seek()) {
             self.reader.seek(at)?;
         }
         Ok(plan)

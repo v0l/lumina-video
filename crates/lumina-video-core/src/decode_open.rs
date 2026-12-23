@@ -17,6 +17,7 @@ pub struct Device {
     pub index: usize,
     pub ordinal: usize,
     pub node: String,
+    pub pci_bus_id: Option<String>,
 }
 
 impl Device {
@@ -281,6 +282,7 @@ pub fn nvidia_devices(proc_dir: &std::path::Path) -> Vec<Device> {
             backend: "nvidia",
             index,
             ordinal: index,
+            pci_bus_id: crate::capabilities::pci_bus_id(&node),
             node,
         })
         .collect()
@@ -304,9 +306,17 @@ pub fn vaapi_devices_in(dri: &std::path::Path, sys_drm: &std::path::Path) -> Vec
             backend: "vaapi",
             index,
             ordinal: index,
+            pci_bus_id: pci_of_render_node(sys_drm, &n),
             node: dri.join(n).display().to_string(),
         })
         .collect()
+}
+
+fn pci_of_render_node(sys_drm: &std::path::Path, node: &str) -> Option<String> {
+    let device = std::fs::read_link(sys_drm.join(node).join("device")).ok()?;
+    let name = device.file_name()?.to_str()?;
+    name.contains(':')
+        .then(|| crate::capabilities::pci_bus_id(name))?
 }
 
 fn driven_by_nvidia(sys_drm: &std::path::Path, node: &str) -> bool {
@@ -323,6 +333,7 @@ fn platform_devices() -> Vec<Device> {
         index: 0,
         ordinal: 0,
         node: String::new(),
+        pci_bus_id: None,
     }]
 }
 
@@ -346,7 +357,7 @@ pub fn devices() -> Vec<Device> {
 }
 
 #[cfg(feature = "hwmedia")]
-fn backend_for(device: &Device) -> Arc<dyn hwmedia::Backend> {
+pub(crate) fn backend_for(device: &Device) -> Arc<dyn hwmedia::Backend> {
     type Cache = Mutex<Vec<(String, Arc<dyn hwmedia::Backend>)>>;
     static KNOWN: OnceLock<Cache> = OnceLock::new();
     let key = format!("{}:{}:{}", device.backend, device.ordinal, device.node);
@@ -380,8 +391,39 @@ fn probe_backend(_device: &Device) -> Arc<dyn hwmedia::Backend> {
     hwmedia::default_backend()
 }
 
+pub fn renderers_gpu_first(mut devices: Vec<Device>, renderer: Option<&str>) -> Vec<Device> {
+    devices
+        .sort_by_key(|d| crate::playback_plan::on_another_gpu(d.pci_bus_id.as_deref(), renderer));
+    devices
+}
+
+fn renderer_pci_bus_id() -> Option<String> {
+    crate::capabilities::opened_gpu().and_then(|g| g.pci_bus_id)
+}
+
+fn note_passed_over(devices: &[Device], renderer: Option<&str>, attempts: &Attempts) {
+    let tried = attempts.list();
+    if !tried.iter().any(|a| a.ok) {
+        return;
+    }
+    for d in devices {
+        let label = d.label();
+        if tried.iter().any(|a| a.device == label) {
+            continue;
+        }
+        let why = crate::playback_plan::other_gpu_reason(d.pci_bus_id.as_deref(), renderer)
+            .unwrap_or_else(|| crate::playback_plan::BETTER_DECODER.to_string());
+        attempts.record(DecoderAttempt {
+            decoder: format!("hwmedia {}", d.backend),
+            device: label,
+            result: format!("not used: {why}"),
+            ok: false,
+        });
+    }
+}
+
 pub fn hardware_candidates() -> Vec<Candidate> {
-    devices()
+    renderers_gpu_first(devices(), renderer_pci_bus_id().as_deref())
         .into_iter()
         .map(|device| {
             #[cfg(feature = "hwmedia")]
@@ -593,6 +635,7 @@ fn open_with(
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Opened, String> {
     let attempts = Arc::new(Attempts::default());
+    let offered: Vec<Device> = candidates.iter().map(|c| c.device.clone()).collect();
     let providers = Arc::new(
         providers(candidates, attempts.clone())
             .ok_or("no media backend is built, enable the ffmpeg feature")?,
@@ -616,6 +659,7 @@ fn open_with(
         }
         decoder = decoder.without_software_fallback();
     }
+    note_passed_over(&offered, renderer_pci_bus_id().as_deref(), &attempts);
     tracing::info!(
         "decode path {:?} ({}), attempts: {}",
         info.path,
@@ -754,7 +798,44 @@ mod tests {
             index,
             ordinal: index,
             node: format!("0000:{index:02}:00.0"),
+            pci_bus_id: Some(format!("0000:{index:02}:00.0")),
         }
+    }
+
+    #[test]
+    fn the_decoder_on_the_renderers_gpu_is_tried_first_and_the_other_keeps_its_reason() {
+        let unknown = Device {
+            pci_bus_id: None,
+            ..gpu(7)
+        };
+        let order = |renderer: Option<&str>| -> Vec<usize> {
+            renderers_gpu_first(vec![gpu(0), gpu(1), unknown.clone()], renderer)
+                .iter()
+                .map(|d| d.index)
+                .collect()
+        };
+        assert_eq!(order(Some("0000:01:00.0")), vec![1, 7, 0]);
+        assert_eq!(order(Some("0000:00:00.0")), vec![0, 7, 1]);
+        assert_eq!(order(None), vec![0, 1, 7]);
+
+        let attempts = Attempts::default();
+        attempts.record(DecoderAttempt {
+            decoder: "hwmedia nvidia".into(),
+            device: "GPU 1".into(),
+            result: "playing".into(),
+            ok: true,
+        });
+        note_passed_over(&[gpu(1), gpu(0)], Some("0000:01:00.0"), &attempts);
+        let list = attempts.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].device, "GPU 0");
+        assert!(
+            list[1]
+                .result
+                .contains("on 0000:00:00.0 and the renderer on 0000:01:00.0"),
+            "{}",
+            list[1].result
+        );
     }
 
     fn recording(

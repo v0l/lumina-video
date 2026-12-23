@@ -14,6 +14,8 @@ use lumina_video_core::media_backend::default_providers;
 use lumina_video_core::media_decoder::MediaVideoDecoder;
 use lumina_video_core::video::VideoDecoderBackend;
 
+const FAST_LINK_BYTES_PER_SECOND: usize = 1_000_000;
+
 fn build_long_hls(dir: &std::path::Path) -> bool {
     std::process::Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
@@ -143,7 +145,7 @@ fn bandwidth_changes_switch_the_variant_down_and_up_without_a_gap() {
     let mut cadence = Cadence::default();
     assert_eq!(info.snapshot().active_variant, Some(low));
 
-    f.rate.store(0, Ordering::Relaxed);
+    f.rate.store(FAST_LINK_BYTES_PER_SECOND, Ordering::Relaxed);
     decode_until(&mut d, &mut cadence, "the climb on a fast link", 30, |d| {
         d.active_variant() == Some(top)
     });
@@ -160,7 +162,7 @@ fn bandwidth_changes_switch_the_variant_down_and_up_without_a_gap() {
     assert_eq!(info.snapshot().active_variant, Some(low));
     assert_eq!(d.metadata().height, 180);
 
-    f.rate.store(0, Ordering::Relaxed);
+    f.rate.store(FAST_LINK_BYTES_PER_SECOND, Ordering::Relaxed);
     decode_until(
         &mut d,
         &mut cadence,

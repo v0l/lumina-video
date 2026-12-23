@@ -25,6 +25,8 @@ impl std::fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
     Video,
@@ -297,6 +299,11 @@ pub trait Demuxer: Send {
     fn read(&mut self) -> Result<Option<Packet>, MediaError>;
     fn seek(&mut self, position: Duration) -> Result<(), MediaError>;
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError>;
+
+    fn can_seek(&self) -> bool {
+        true
+    }
+
     fn bytes_read(&self) -> Option<u64> {
         None
     }
@@ -364,6 +371,18 @@ pub trait DemuxerProvider: Send + Sync {
     ) -> Result<Box<dyn Demuxer>, MediaError> {
         let _ = cancel;
         self.open(url)
+    }
+
+    fn open_variant(
+        &self,
+        _url: &str,
+        _variant: &crate::media_info::Variant,
+        _cancel: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Box<dyn Demuxer>, MediaError> {
+        Err(MediaError::Unsupported(format!(
+            "{} cannot open one variant of a stream",
+            self.name()
+        )))
     }
 }
 
