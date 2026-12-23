@@ -92,6 +92,10 @@ impl BitstreamReader {
         self.demuxer.can_seek()
     }
 
+    pub fn is_live(&self) -> bool {
+        self.demuxer.is_live()
+    }
+
     pub fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
         if !self.can_seek() {
             return Err(crate::read_ahead::live_seek_refused());
@@ -385,7 +389,7 @@ impl<S: PassthroughSink> PassthroughPlayer<S> {
             self.restart_clock();
             self.write_pause(SEEK_PAUSE)?;
         }
-        if let Some(at) = resume.filter(|_| self.reader.can_seek()) {
+        if let Some(at) = resume.filter(|_| !self.reader.is_live()) {
             self.reader.seek(at)?;
         }
         Ok(plan)

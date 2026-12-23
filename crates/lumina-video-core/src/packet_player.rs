@@ -765,7 +765,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             .get(stream)
             .map(|s| s.time_base)
             .unwrap_or((1, 1));
-        if !self.demux.can_seek() {
+        if self.demux.is_live() {
             self.clock.clear();
             self.clock_noted = false;
             self.audio_ended = false;

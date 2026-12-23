@@ -67,6 +67,7 @@ pub struct MediaInfo {
     pub active_variant: Option<u32>,
     pub speed: f32,
     pub live: bool,
+    pub seek_refused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

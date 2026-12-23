@@ -26,6 +26,7 @@ struct Fill {
     read: u64,
     closed: bool,
     live: bool,
+    fixed: bool,
 }
 
 type Gauge = Arc<(Mutex<Fill>, Condvar)>;
@@ -115,7 +116,8 @@ fn run(
             let mut fill = lock(&gauge);
             fill.bytes += size_of(&item);
             fill.read += size_of(&item) as u64;
-            fill.live = !demuxer.can_seek();
+            fill.live = demuxer.is_live();
+            fill.fixed = !demuxer.can_seek();
         }
         if out.send((epoch, item, elapsed)).is_err() {
             return;
@@ -153,7 +155,8 @@ impl ReadAhead {
         let (cmd_tx, cmd_rx) = channel();
         let (out_tx, out_rx) = sync_channel(READ_AHEAD_PACKETS);
         let fill = Fill {
-            live: !inner.can_seek(),
+            live: inner.is_live(),
+            fixed: !inner.can_seek(),
             ..Fill::default()
         };
         let gauge: Gauge = Arc::new((Mutex::new(fill), Condvar::new()));
@@ -307,7 +310,11 @@ impl Demuxer for ReadAhead {
     }
 
     fn can_seek(&self) -> bool {
-        !lock(&self.gauge).live
+        !lock(&self.gauge).fixed
+    }
+
+    fn is_live(&self) -> bool {
+        lock(&self.gauge).live
     }
 
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
@@ -319,7 +326,7 @@ impl Demuxer for ReadAhead {
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
         let streams = streams.to_vec();
-        if !self.can_seek() {
+        if self.is_live() {
             return self
                 .cmds
                 .send(Cmd::Active(self.epoch, streams, None))

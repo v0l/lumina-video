@@ -304,6 +304,10 @@ pub trait Demuxer: Send {
         true
     }
 
+    fn is_live(&self) -> bool {
+        !self.can_seek()
+    }
+
     fn bytes_read(&self) -> Option<u64> {
         None
     }

@@ -488,6 +488,7 @@ pub struct MediaVideoDecoder {
     sent: Option<Sent>,
     needs_key: bool,
     live: bool,
+    seek_refused: bool,
 }
 
 const MAX_PENDING_HDR10_PLUS: usize = 64;
@@ -547,9 +548,11 @@ impl MediaVideoDecoder {
             .map(|a| a.map.variants.clone())
             .unwrap_or_default();
         let active = adaptive.as_ref().map(|a| a.active as u32);
-        let live = !demuxer.can_seek();
+        let live = demuxer.is_live();
+        let seek_refused = !demuxer.can_seek();
         media.update(|m| {
             m.live = live;
+            m.seek_refused = seek_refused;
             m.variants = variants;
             m.active_variant = active;
         });
@@ -604,6 +607,7 @@ impl MediaVideoDecoder {
             sent: None,
             needs_key: false,
             live,
+            seek_refused,
         })
     }
 
@@ -719,7 +723,7 @@ impl MediaVideoDecoder {
             return Ok(());
         }
         let started = Instant::now();
-        let switched = if self.joined || !self.demuxer.can_seek() {
+        let switched = if self.joined || self.demuxer.is_live() {
             match self.start_join(wanted.clone()) {
                 Ok(()) => return Ok(()),
                 Err(e) => Err(e),
@@ -810,7 +814,12 @@ impl MediaVideoDecoder {
                         .ok_or_else(|| VideoError::OpenFailed("No video stream found".into()))?;
                     video.frame_rate = frame_rate.or(video.frame_rate);
                     if let Some(position) = position.filter(|_| demuxer.can_seek()) {
-                        demuxer.seek(position).map_err(video_error)?;
+                        match demuxer.seek(position) {
+                            Err(e) if demuxer.is_live() => {
+                                tracing::debug!("joining the variant at its live edge: {e}");
+                            }
+                            sought => sought.map_err(video_error)?,
+                        }
                     }
                     let (decoder, path) =
                         Self::pick_decoder(&providers, &video, hardware_disabled)?;
@@ -1084,10 +1093,15 @@ impl MediaVideoDecoder {
             .demuxer
             .last_read_elapsed()
             .unwrap_or_else(|| started.elapsed());
-        let live = !self.demuxer.can_seek();
-        if live != self.live {
+        let live = self.demuxer.is_live();
+        let seek_refused = !self.demuxer.can_seek();
+        if (live, seek_refused) != (self.live, self.seek_refused) {
             self.live = live;
-            self.media.update(|m| m.live = live);
+            self.seek_refused = seek_refused;
+            self.media.update(|m| {
+                m.live = live;
+                m.seek_refused = seek_refused;
+            });
         }
         if let (Some(p), Some(a)) = (&packet, self.adaptive.as_mut()) {
             if a.pinned.is_none() {
@@ -1156,7 +1170,7 @@ impl MediaVideoDecoder {
             .map_err(video_error)?;
         let resume = self.last_pts;
         let seek_to = resume.or(self.discard_until).unwrap_or(Duration::ZERO);
-        if self.demuxer.can_seek() {
+        if !self.demuxer.is_live() {
             self.demuxer
                 .seek(seek_to.saturating_add(self.origin))
                 .map_err(video_error)?;
@@ -1461,7 +1475,7 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         self.media.clear_cues();
         self.media.update(|m| m.selected_subtitle = index);
         self.apply_active_streams()?;
-        match self.last_pts.filter(|_| self.demuxer.can_seek()) {
+        match self.last_pts.filter(|_| !self.demuxer.is_live()) {
             Some(position) => self.seek_raw(position),
             None => Ok(()),
         }
@@ -1724,7 +1738,7 @@ impl MediaAudioDecoder {
         self.reopened_at = Some(at);
         let mut fresh = self.providers.demuxer.open(&self.url)?;
         fresh.set_active_streams(&[self.stream.index])?;
-        if fresh.can_seek() {
+        if !fresh.is_live() {
             fresh.seek(at.saturating_add(self.origin))?;
         } else {
             self.heard_until = self.last_pts;

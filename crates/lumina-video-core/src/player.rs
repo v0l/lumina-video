@@ -768,7 +768,7 @@ impl CorePlayer {
 
     /// Seeks to a specific position.
     pub fn seek(&mut self, position: Duration) {
-        if self.media_info().live {
+        if self.media_info().seek_refused {
             tracing::info!("seek to {position:?} refused: a live stream cannot seek");
             return;
         }

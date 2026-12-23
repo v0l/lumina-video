@@ -515,6 +515,15 @@ impl Demuxer for FfmpegDemuxer {
         }
     }
 
+    fn is_live(&self) -> bool {
+        // SAFETY: self.input owns an opened AVFormatContext and iformat is set for every opened input.
+        let format = unsafe {
+            std::ffi::CStr::from_ptr((*(*self.input.as_ptr()).iformat).name).to_string_lossy()
+        };
+        let playlist = matches!(format.as_ref(), "hls" | "dash");
+        !self.can_seek() || (playlist && self.info.duration.is_none())
+    }
+
     fn can_seek(&self) -> bool {
         // SAFETY: self.input owns an opened AVFormatContext; iformat is set for every opened input and pb may be null.
         let (flagged, format, io_seeks) = unsafe {
