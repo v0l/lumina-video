@@ -154,6 +154,7 @@ fn displays() -> Vec<DisplayModes> {
                         },
                         formats: vec!["Rgb10a2Unorm".into()],
                         output_now: None,
+                        fullscreen: false,
                     }),
                 ] {
                     out.push(DisplayModes {
@@ -219,7 +220,7 @@ fn output_in(
 }
 
 #[test]
-fn hdr_is_sent_only_when_the_compositor_output_is_in_that_hdr_mode_or_was_not_read() {
+fn hdr_is_held_back_only_in_a_window_on_an_output_that_is_not_in_that_hdr_mode() {
     use lumina_video_core::display_probe::OutputMode;
     let hdr_sources: Vec<VideoSource> = sources()
         .into_iter()
@@ -230,61 +231,80 @@ fn hdr_is_sent_only_when_the_compositor_output_is_in_that_hdr_mode_or_was_not_re
     let decoders = decoder_sets().into_iter().find(|d| d.2).unwrap().1;
     let mut sent_hdr = 0usize;
     let mut held_back = 0usize;
-    for caps in [DisplayCaps::hdr10(600.0), DisplayCaps::hlg(600.0)] {
-        for now in [
-            None,
-            Some(OutputMode::Sdr),
-            Some(OutputMode::Pq),
-            Some(OutputMode::Hlg),
-        ] {
-            for v in &hdr_sources {
-                let mut inputs = base(Some(v.clone()));
-                inputs.video_decoders = decoders.clone();
-                inputs.gpu = gpu.clone();
-                inputs.display = DisplayModes {
-                    caps,
-                    surface: Some(SurfaceOffer {
-                        hdr: SurfaceHdr {
-                            pq: true,
-                            hlg: true,
-                            scrgb: false,
-                        },
-                        formats: vec!["Rgb10a2Unorm".into()],
-                        output_now: now.map(output_in),
-                    }),
-                    refresh_mhz: vec![],
-                    link_bit_depths: vec![8, 10],
-                };
-                let planned = plan(&inputs, &[]);
-                let Some(Ok(video)) = planned.video else {
-                    continue;
-                };
-                let out = video.render.output;
-                let hdr_out = matches!(out, OutputEncoding::Pq | OutputEncoding::Hlg);
-                let matches_mode = match now {
-                    None => true,
-                    Some(OutputMode::Sdr) => false,
-                    Some(OutputMode::Pq) => out == OutputEncoding::Pq,
-                    Some(OutputMode::Hlg) => out == OutputEncoding::Hlg,
-                };
-                assert!(
-                    !hdr_out || matches_mode,
-                    "{out:?} sent to an output in {now:?} mode"
-                );
-                if hdr_out {
-                    sent_hdr += 1;
-                } else if now.is_some() && caps.target != OutputEncoding::Srgb {
-                    held_back += usize::from(planned.rejected.iter().any(|r| {
-                        r.stage == "output"
-                            && r.reason.contains("DP-5")
-                            && r.reason.contains("mode")
-                    }));
+    let mut switched_by_fullscreen = 0usize;
+    for fullscreen in [false, true] {
+        for caps in [DisplayCaps::hdr10(600.0), DisplayCaps::hlg(600.0)] {
+            for now in [
+                None,
+                Some(OutputMode::Sdr),
+                Some(OutputMode::Pq),
+                Some(OutputMode::Hlg),
+            ] {
+                for v in &hdr_sources {
+                    let mut inputs = base(Some(v.clone()));
+                    inputs.video_decoders = decoders.clone();
+                    inputs.gpu = gpu.clone();
+                    inputs.display = DisplayModes {
+                        caps,
+                        surface: Some(SurfaceOffer {
+                            hdr: SurfaceHdr {
+                                pq: true,
+                                hlg: true,
+                                scrgb: false,
+                            },
+                            formats: vec!["Rgb10a2Unorm".into()],
+                            output_now: now.map(output_in),
+                            fullscreen,
+                        }),
+                        refresh_mhz: vec![],
+                        link_bit_depths: vec![8, 10],
+                    };
+                    let planned = plan(&inputs, &[]);
+                    let Some(Ok(video)) = planned.video else {
+                        continue;
+                    };
+                    let out = video.render.output;
+                    let hdr_out = matches!(out, OutputEncoding::Pq | OutputEncoding::Hlg);
+                    let matches_mode = match now {
+                        None => true,
+                        Some(OutputMode::Sdr) => false,
+                        Some(OutputMode::Pq) => out == OutputEncoding::Pq,
+                        Some(OutputMode::Hlg) => out == OutputEncoding::Hlg,
+                    };
+                    assert!(
+                        !hdr_out || matches_mode || fullscreen,
+                        "{out:?} sent from a window to an output in {now:?} mode"
+                    );
+                    if fullscreen && caps.target != OutputEncoding::Srgb {
+                        assert!(
+                            hdr_out,
+                            "fullscreen on an HDR display in {now:?} mode did not send HDR: {:?}",
+                            planned.rejected
+                        );
+                        switched_by_fullscreen += usize::from(now == Some(OutputMode::Sdr));
+                    }
+                    if hdr_out {
+                        sent_hdr += 1;
+                    } else if now.is_some() && caps.target != OutputEncoding::Srgb {
+                        held_back += usize::from(planned.rejected.iter().any(|r| {
+                            r.stage == "output"
+                                && r.reason.contains("DP-5")
+                                && r.reason.contains("window")
+                        }));
+                    }
                 }
             }
         }
     }
     assert!(sent_hdr > 0, "no cell sent HDR at all");
-    assert!(held_back > 0, "no cell named the output mode as the reason");
+    assert!(
+        held_back > 0,
+        "no cell named the window and the output mode as the reason"
+    );
+    assert!(
+        switched_by_fullscreen > 0,
+        "no cell sent HDR in fullscreen to an output still in SDR mode"
+    );
 }
 
 #[test]
@@ -525,6 +545,7 @@ fn a_surface_offering_only_bgra8_srgb_plans_sdr_and_names_what_it_offers() {
             hdr: SurfaceHdr::default(),
             formats: vec!["Bgra8Unorm SRGB".into()],
             output_now: None,
+            fullscreen: false,
         }),
         refresh_mhz: vec![],
         link_bit_depths: vec![10],

@@ -448,14 +448,17 @@ fn an_atmos_dd_plus_track_is_flagged_to_the_tv_and_named_in_the_options_and_info
     assert_eq!(opened[0].codec, Codec::Other("eac3".into()));
     assert!(opened[0].object_audio, "the Atmos flag reaches hwmedia");
     let reading = p.reading();
-    let note = reading
+    let out = reading
         .presented
         .as_ref()
-        .and_then(|r| r.audio_note.clone())
+        .and_then(|r| r.audio_out.clone())
         .unwrap();
+    assert!(out.passthrough && out.atmos, "{out:?}");
+    assert_eq!(out.display(), "Dolby Digital Plus Atmos bitstream, 5.1");
     assert!(
-        note.contains("E-AC-3 Atmos bitstream") || note.contains("Atmos bitstream"),
-        "{note}"
+        out.display().chars().count() <= 48,
+        "the screen shows this in one row: {}",
+        out.display()
     );
     let options = lumina_video_core::player_builder::PlayerBuilder::new("fake://movie")
         .with_presented_layer(

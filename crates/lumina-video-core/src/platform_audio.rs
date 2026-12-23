@@ -206,13 +206,14 @@ impl FrameQueue {
     }
 }
 
-pub fn bitstream_frame_duration(frame: &[u8]) -> Option<Duration> {
-    use crate::audio_passthrough::framing::{parse_dolby, DolbyFrame};
+pub fn bitstream_frame_duration(frame: &[u8], stream_rate: u32) -> Option<Duration> {
+    use crate::audio_passthrough::framing::{parse_dolby, parse_dts, DolbyFrame};
     const AC3_FRAME_SAMPLES: u64 = 1536;
     const EAC3_BLOCK_SAMPLES: u64 = 256;
-    let (samples, rate) = match parse_dolby(frame).ok()? {
-        DolbyFrame::Ac3(f) => (AC3_FRAME_SAMPLES, f.sample_rate),
-        DolbyFrame::Eac3(f) => (EAC3_BLOCK_SAMPLES * u64::from(f.blocks), f.sample_rate),
+    let (samples, rate) = match parse_dolby(frame) {
+        Ok(DolbyFrame::Ac3(f)) => (AC3_FRAME_SAMPLES, f.sample_rate),
+        Ok(DolbyFrame::Eac3(f)) => (EAC3_BLOCK_SAMPLES * u64::from(f.blocks), f.sample_rate),
+        Err(_) => (u64::from(parse_dts(frame).ok()?.samples), stream_rate),
     };
     (rate > 0).then(|| Duration::from_micros(samples * 1_000_000 / u64::from(rate)))
 }
@@ -220,15 +221,17 @@ pub fn bitstream_frame_duration(frame: &[u8]) -> Option<Duration> {
 pub struct BitstreamShadow {
     frames: FrameQueue,
     time_base: (i32, i32),
+    sample_rate: u32,
     ready: std::collections::VecDeque<crate::audio::AudioSamples>,
     owed_frames: f64,
 }
 
 impl BitstreamShadow {
-    pub fn new(frames: FrameQueue, time_base: (i32, i32)) -> Self {
+    pub fn new(frames: FrameQueue, time_base: (i32, i32), sample_rate: u32) -> Self {
         Self {
             frames,
             time_base,
+            sample_rate,
             ready: Default::default(),
             owed_frames: 0.0,
         }
@@ -247,7 +250,7 @@ impl crate::media_backend::AudioDecode for BitstreamShadow {
             .or(packet.dts)
             .and_then(|t| ticks_to_duration(t, self.time_base))
             .ok_or_else(|| MediaError::Decode("a bitstream packet has no timestamp".into()))?;
-        let duration = bitstream_frame_duration(packet.bytes())
+        let duration = bitstream_frame_duration(packet.bytes(), self.sample_rate)
             .or_else(|| ticks_to_duration(packet.duration, self.time_base).filter(|d| !d.is_zero()))
             .ok_or_else(|| {
                 MediaError::Decode("a bitstream packet has no readable frame length".into())
@@ -572,7 +575,7 @@ mod tests {
     fn a_bitstream_packet_goes_out_whole_with_its_own_time_and_drives_the_clock_by_its_length() {
         use crate::media_backend::{AudioDecode, Receive};
         let frames = FrameQueue::default();
-        let mut shadow = BitstreamShadow::new(frames.clone(), (1, 1000));
+        let mut shadow = BitstreamShadow::new(frames.clone(), (1, 1000), 48_000);
         for i in 0..3 {
             shadow.send(&ac3_packet(5000 + i * 32)).unwrap();
         }
@@ -618,7 +621,7 @@ mod tests {
     fn frames_that_end_before_the_start_of_play_are_dropped_and_one_that_straddles_it_is_sent() {
         use crate::media_backend::AudioDecode;
         let frames = FrameQueue::default();
-        let mut shadow = BitstreamShadow::new(frames.clone(), (1, 1000));
+        let mut shadow = BitstreamShadow::new(frames.clone(), (1, 1000), 48_000);
         for pts in [4936, 4968, 5000] {
             shadow.send(&ac3_packet(pts)).unwrap();
         }
@@ -638,10 +641,52 @@ mod tests {
         );
     }
 
+    fn dts_packet(pts_ms: i64, container_duration_ms: i64) -> crate::media_backend::Packet {
+        let (samples, bytes) = (512u32, 1006usize);
+        let nblks = samples / 32 - 1;
+        let fsize = bytes - 1;
+        let mut frame = vec![0u8; bytes];
+        frame[..4].copy_from_slice(&[0x7f, 0xfe, 0x80, 0x01]);
+        frame[4] = 0xfc | ((nblks >> 6) as u8 & 1);
+        frame[5] = ((nblks as u8 & 0x3f) << 2) | ((fsize >> 12) as u8 & 0x03);
+        frame[6] = (fsize >> 4) as u8;
+        frame[7] = ((fsize as u8 & 0x0f) << 4) | 0x0f;
+        crate::media_backend::Packet {
+            stream: 1,
+            pts: Some(pts_ms),
+            dts: None,
+            duration: container_duration_ms,
+            keyframe: true,
+            payload: Box::new(Bytes(frame)),
+        }
+    }
+
+    #[test]
+    fn dts_frames_are_timed_by_their_own_sample_count_not_the_rounded_container_duration() {
+        use crate::media_backend::{AudioDecode, Receive};
+        use crate::packet_audio::{OUTPUT_CHANNELS, OUTPUT_RATE};
+        let frames = 9_375u64;
+        let mut shadow = BitstreamShadow::new(FrameQueue::default(), (1, 1000), 48_000);
+        let mut clock_samples = 0u64;
+        for n in 0..frames {
+            let pts_ms = (n * 512 * 1000 / 48_000) as i64;
+            shadow.send(&dts_packet(pts_ms, 10)).unwrap();
+            while let Ok(Receive::Item(s)) = shadow.receive() {
+                clock_samples += (s.data.len() / usize::from(OUTPUT_CHANNELS)) as u64;
+            }
+        }
+        let media_secs = frames as f64 * 512.0 / 48_000.0;
+        let clock_secs = clock_samples as f64 / f64::from(OUTPUT_RATE);
+        assert!(
+            (clock_secs - media_secs).abs() < 0.02,
+            "{media_secs:.2} s of DTS advanced the audio clock by {clock_secs:.2} s"
+        );
+    }
+
     #[test]
     fn a_packet_that_is_not_a_dolby_frame_and_has_no_duration_is_refused() {
         use crate::media_backend::AudioDecode;
-        let mut shadow = BitstreamShadow::new(FrameQueue::default(), (1, 1000));
+        let mut shadow = BitstreamShadow::new(FrameQueue::default(), (1, 1000), 48_000);
         let mut packet = ac3_packet(0);
         packet.payload = Box::new(Bytes(vec![0u8; 64]));
         assert!(shadow.send(&packet).is_err());

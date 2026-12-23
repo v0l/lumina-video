@@ -254,13 +254,17 @@ pub fn open_gpu(
         }))
         .map_err(|e| format!("no adapter: {e}"))?,
     };
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+    let descriptor = wgpu::DeviceDescriptor {
         label: Some("lumina"),
         required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
         required_features: wanted_features(&adapter) - masked,
         ..Default::default()
-    }))
-    .map_err(|e| format!("no device: {e}"))?;
+    };
+    #[cfg(target_os = "android")]
+    let (device, queue) = crate::android_gpu::open_device(&adapter, &descriptor)?;
+    #[cfg(not(target_os = "android"))]
+    let (device, queue) = pollster::block_on(adapter.request_device(&descriptor))
+        .map_err(|e| format!("no device: {e}"))?;
     note_opened(&adapter, &device, &queue);
     Ok((adapter, device, queue))
 }

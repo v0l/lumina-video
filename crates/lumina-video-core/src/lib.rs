@@ -16,6 +16,8 @@
 // === Universal modules (compile on all targets including wasm32) ===
 
 pub mod abr;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod android_gpu;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod annexb;
@@ -225,7 +227,7 @@ pub mod deinterlace;
     target_os = "ios",
     target_os = "linux",
     target_os = "android",
-    all(target_os = "windows", feature = "windows-native-video")
+    target_os = "windows"
 ))]
 pub mod gpu_video;
 
@@ -233,6 +235,7 @@ pub mod gpu_video;
     target_os = "macos",
     target_os = "ios",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    target_os = "windows"
 ))]
 pub mod hdr_surface;

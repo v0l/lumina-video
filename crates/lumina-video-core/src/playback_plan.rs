@@ -173,11 +173,14 @@ impl DecoderCaps {
     }
 }
 
+pub const WINDOWED_ON_AN_SDR_OUTPUT: &str = "the picture is in a window";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SurfaceOffer {
     pub hdr: SurfaceHdr,
     pub formats: Vec<String>,
     pub output_now: Option<crate::display_probe::OutputNow>,
+    pub fullscreen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -561,12 +564,12 @@ pub fn output_for_surface(
             OutputEncoding::ScrgbLinear => now.mode != OutputMode::Sdr,
             OutputEncoding::Srgb => true,
         };
-        if !in_that_mode {
+        if !in_that_mode && !offer.fullscreen {
             rejected.push(Rejected {
                 stage: "output",
                 option: format!("{} output", output_name(caps.target)),
                 reason: format!(
-                    "{} is in {} mode now, so the picture is tone mapped; switch the output to HDR to get HDR",
+                    "{} is in {} mode and {WINDOWED_ON_AN_SDR_OUTPUT}, so it is tone mapped; fullscreen sends HDR and the compositor switches the output",
                     now.label(),
                     now.transfer
                 ),

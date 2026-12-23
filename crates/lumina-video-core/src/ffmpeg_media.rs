@@ -175,7 +175,10 @@ fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
 }
 
 fn container_info(input: &ffmpeg::format::context::Input) -> ContainerInfo {
-    let streams: Vec<StreamInfo> = input.streams().map(|s| stream_info(&s)).collect();
+    let streams: Vec<StreamInfo> = input
+        .streams()
+        .map(|s| stream_info(&s).with_picture_size_from_parameter_sets())
+        .collect();
     let chapters = input
         .chapters()
         .filter_map(|ch| {

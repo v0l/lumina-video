@@ -228,12 +228,14 @@ impl PacketAudio {
 
     pub fn open_platform_bitstream(
         time_base: (i32, i32),
+        sample_rate: u32,
         handle: AudioHandle,
         sink: Box<dyn crate::platform_audio::PlatformPcmSink>,
     ) -> PacketAudio {
         let frames = crate::platform_audio::FrameQueue::default();
         handle.set_bitstream(true);
-        let shadow = crate::platform_audio::BitstreamShadow::new(frames.clone(), time_base);
+        let shadow =
+            crate::platform_audio::BitstreamShadow::new(frames.clone(), time_base, sample_rate);
         Self::platform(Box::new(shadow), handle, Some(frames), sink)
     }
 

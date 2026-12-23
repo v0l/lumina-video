@@ -68,6 +68,7 @@ pub struct FeedReading {
     pub held_video: usize,
     pub sink_delay_ms: Option<f32>,
     pub last_sent_pts_us: Option<i64>,
+    pub displayed_pts_us: Option<i64>,
     pub resample_adjust: Option<f64>,
     pub read_ahead_kb: Option<u64>,
     pub read_ahead_dry: u64,

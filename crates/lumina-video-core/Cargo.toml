@@ -16,7 +16,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
 base64 = "0.22"
-hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "1ccdc86cf3c6dc92534d54314d522ec83c407d37", default-features = false }
+hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "b8ac750c177c071d5d41ce9a6bffe5a0cd6d7a4c", default-features = false }
 
 # Android native decoder + zero-copy
 [target.'cfg(target_os = "android")'.dependencies]
@@ -111,7 +111,7 @@ windows = { version = "0.62", features = [
 ], optional = true }
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"], optional = true }
 profiling = { version = "1.0", optional = true }
-wgpu = { version = "30", optional = true }
+wgpu = { version = "30" }
 
 # FFmpeg: universal demuxer, audio decoder and software video fallback
 [target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
@@ -135,7 +135,7 @@ ffmpeg = ["dep:ffmpeg-next"]
 device-audio = ["dep:cpal"]
 hwmedia = ["hwmedia/wgpu", "hwmedia/nvidia", "hwmedia/vaapi", "hwmedia/v4l2", "hwmedia/webos"]
 tv-pipeline = ["hwmedia/webos"]
-windows-native-video = ["windows", "rodio", "profiling", "wgpu"]
+windows-native-video = ["windows", "rodio", "profiling"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(feature, values(\"cargo-clippy\", \"zero-copy\"))"] }
