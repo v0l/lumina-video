@@ -224,7 +224,7 @@ pub mod deinterlace;
     target_os = "ios",
     target_os = "linux",
     target_os = "android",
-    all(target_os = "windows", feature = "windows-native-video")
+    target_os = "windows"
 ))]
 pub mod gpu_video;
 
@@ -232,6 +232,7 @@ pub mod gpu_video;
     target_os = "macos",
     target_os = "ios",
     target_os = "linux",
-    target_os = "android"
+    target_os = "android",
+    target_os = "windows"
 ))]
 pub mod hdr_surface;
