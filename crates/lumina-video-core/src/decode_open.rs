@@ -379,7 +379,7 @@ fn probe_backend(device: &Device) -> Arc<dyn hwmedia::Backend> {
     let parts: Vec<Arc<dyn hwmedia::Backend>> = match device.backend {
         "nvidia" => match hwmedia::NvidiaBackend::probe_device(&target) {
             Ok(b) => vec![Arc::new(b)],
-            Err(e) => return Arc::new(hwmedia::EmptyBackend::new(&e.to_string())),
+            Err(e) => return Arc::new(hwmedia::EmptyBackend::new(e.to_string())),
         },
         _ => vec![Arc::new(hwmedia::VaapiBackend::probe_node(&device.node))],
     };
