@@ -2381,6 +2381,9 @@ mod tests {
         fn supports(&self, _: &StreamInfo) -> Result<(), String> {
             Ok(())
         }
+        fn supports_codec(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn open(&self, _: &StreamInfo, _: AudioOutput) -> Result<Box<dyn AudioDecode>, MediaError> {
             Ok(Box::new(SilentAudio(None)))
         }
