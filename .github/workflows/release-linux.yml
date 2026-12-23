@@ -14,7 +14,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-  FFMPEG_VERSION: "7.1.1"
+  FFMPEG_VERSION: "7.1.6"
 
 jobs:
   build-binary:
