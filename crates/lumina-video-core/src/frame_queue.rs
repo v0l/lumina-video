@@ -1115,6 +1115,7 @@ struct AudioCommandContext<'a> {
 trait AudioSource {
     fn seek(&mut self, position: Duration) -> Result<(), String>;
     fn select_track(&mut self, track: u32) -> Result<(), String>;
+    fn describe(&self) -> crate::audio_decoder::AudioMetadata;
     fn set_output_rate(&mut self, sample_rate: u32);
     fn set_output_channels(&mut self, channels: u16);
 }
@@ -1134,6 +1135,10 @@ impl AudioSource for AudioDecoder {
 
     fn select_track(&mut self, track: u32) -> Result<(), String> {
         AudioDecoder::select_track(self, track).map_err(|e| e.to_string())
+    }
+
+    fn describe(&self) -> crate::audio_decoder::AudioMetadata {
+        self.metadata().clone()
     }
 
     fn set_output_rate(&mut self, sample_rate: u32) {
@@ -1409,7 +1414,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             if !publish_accepted_audio_track(selected.is_ok(), media, track) {
                 return CommandResult::Continue(None);
             }
-            publish_audio_source(handle, decoder.metadata());
+            publish_audio_source(handle, decoder.describe());
             decoder.set_output_channels(context.player_channels);
             feed.flush();
             feed.expect_start(Some(resume));
@@ -1436,10 +1441,10 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
 ))]
 fn publish_audio_source(
     handle: &crate::audio::AudioHandle,
-    source: &crate::audio_decoder::AudioMetadata,
+    source: crate::audio_decoder::AudioMetadata,
 ) {
     handle.update_status(|s| {
-        s.codec = Some(source.codec.clone());
+        s.codec = Some(source.codec);
         s.source_rate = source.sample_rate;
         s.source_channels = u32::from(source.channels);
         s.bitrate = source.bit_rate;
@@ -1638,7 +1643,7 @@ fn audio_thread_main(
         crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
     AudioDecoder::set_output_channels(&mut decoder, channels);
 
-    publish_audio_source(&handle, decoder.metadata());
+    publish_audio_source(&handle, decoder.describe());
     let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
     let prefill = ring_config
         .prefill_samples
@@ -1911,6 +1916,17 @@ mod tests {
                 Ok(())
             }
 
+            fn describe(&self) -> crate::audio_decoder::AudioMetadata {
+                crate::audio_decoder::AudioMetadata {
+                    sample_rate: 48_000,
+                    channels: 6,
+                    codec: "ac3".into(),
+                    duration: None,
+                    start_time: None,
+                    bit_rate: None,
+                }
+            }
+
             fn select_track(&mut self, _track: u32) -> Result<(), String> {
                 if let Some(hook) = self.while_selecting.as_mut() {
                     hook();
@@ -2085,6 +2101,9 @@ mod tests {
                 rig.source.seeks,
                 vec![Duration::from_secs(60), Duration::from_secs(60)]
             );
+            let status = rig.handle.status();
+            assert_eq!(status.codec.as_deref(), Some("ac3"));
+            assert_eq!(status.source_channels, 6);
         }
 
         #[test]
