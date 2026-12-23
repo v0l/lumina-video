@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const MAX_STORED_CUES: usize = 512;
+const MAX_STORED_SWITCHES: usize = MAX_STORED_CUES;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AudioTrack {
@@ -65,6 +66,25 @@ pub struct MediaInfo {
     pub selected_variant: Option<u32>,
     pub active_variant: Option<u32>,
     pub speed: f32,
+    pub live: bool,
+    pub seek_refused: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VariantSwitch {
+    pub from: u32,
+    pub to: u32,
+    pub why: String,
+    pub took: Duration,
+    pub at: Option<Duration>,
+    pub refused: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VariantSwitches {
+    pub switched: u64,
+    pub refused: u64,
+    pub recent: Vec<VariantSwitch>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +99,7 @@ pub struct EmbeddedCue {
 struct MediaState {
     info: MediaInfo,
     cues: Vec<EmbeddedCue>,
+    switches: VariantSwitches,
 }
 
 #[derive(Clone)]
@@ -111,6 +132,23 @@ impl MediaInfoHandle {
 
     pub fn update(&self, f: impl FnOnce(&mut MediaInfo)) {
         f(&mut self.state().info);
+    }
+
+    pub fn push_variant_switch(&self, switch: VariantSwitch) {
+        let mut state = self.state();
+        let switches = &mut state.switches;
+        match switch.refused {
+            Some(_) => switches.refused += 1,
+            None => switches.switched += 1,
+        }
+        if switches.recent.len() >= MAX_STORED_SWITCHES {
+            switches.recent.remove(0);
+        }
+        switches.recent.push(switch);
+    }
+
+    pub fn variant_switches(&self) -> VariantSwitches {
+        self.state().switches.clone()
     }
 
     pub fn push_cue(&self, cue: EmbeddedCue) {

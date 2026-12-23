@@ -25,6 +25,8 @@ struct Fill {
     bytes: usize,
     read: u64,
     closed: bool,
+    live: bool,
+    fixed: bool,
 }
 
 type Gauge = Arc<(Mutex<Fill>, Condvar)>;
@@ -114,6 +116,8 @@ fn run(
             let mut fill = lock(&gauge);
             fill.bytes += size_of(&item);
             fill.read += size_of(&item) as u64;
+            fill.live = demuxer.is_live();
+            fill.fixed = !demuxer.can_seek();
         }
         if out.send((epoch, item, elapsed)).is_err() {
             return;
@@ -150,7 +154,12 @@ impl ReadAhead {
         let info = inner.info().clone();
         let (cmd_tx, cmd_rx) = channel();
         let (out_tx, out_rx) = sync_channel(READ_AHEAD_PACKETS);
-        let gauge: Gauge = Arc::new((Mutex::new(Fill::default()), Condvar::new()));
+        let fill = Fill {
+            live: inner.is_live(),
+            fixed: !inner.can_seek(),
+            ..Fill::default()
+        };
+        let gauge: Gauge = Arc::new((Mutex::new(fill), Condvar::new()));
         let shared = gauge.clone();
         let spawned = std::thread::Builder::new()
             .name("demux-read".into())
@@ -273,6 +282,10 @@ impl ReadAhead {
     }
 }
 
+pub(crate) fn live_seek_refused() -> MediaError {
+    MediaError::Seek("a live stream cannot seek".into())
+}
+
 fn stopped() -> MediaError {
     MediaError::Decode("the stream reader stopped".into())
 }
@@ -296,12 +309,29 @@ impl Demuxer for ReadAhead {
         self.take_current(true).unwrap_or(Ok(None))
     }
 
+    fn can_seek(&self) -> bool {
+        !lock(&self.gauge).fixed
+    }
+
+    fn is_live(&self) -> bool {
+        lock(&self.gauge).live
+    }
+
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+        if !self.can_seek() {
+            return Err(live_seek_refused());
+        }
         self.restart(|g, reply| Cmd::Seek(g, position, reply))
     }
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
         let streams = streams.to_vec();
+        if self.is_live() {
+            return self
+                .cmds
+                .send(Cmd::Active(self.epoch, streams, None))
+                .map_err(|_| stopped());
+        }
         self.restart(|g, reply| Cmd::Active(g, streams, reply))
     }
 
@@ -505,6 +535,51 @@ mod tests {
         let mut d = ReadAhead::spawn_checked(Box::new(Counting::endless(16)));
         d.seek(Duration::from_secs(3)).unwrap();
         assert_eq!(d.read().unwrap().unwrap().pts, Some(3_000_000));
+    }
+
+    struct Live(Counting);
+
+    impl Demuxer for Live {
+        fn info(&self) -> &ContainerInfo {
+            self.0.info()
+        }
+        fn read(&mut self) -> Result<Option<Packet>, MediaError> {
+            self.0.at += Duration::from_millis(40);
+            self.0.read()
+        }
+        fn seek(&mut self, _: Duration) -> Result<(), MediaError> {
+            panic!("a live stream was asked to seek")
+        }
+        fn set_active_streams(&mut self, _: &[usize]) -> Result<(), MediaError> {
+            Ok(())
+        }
+        fn can_seek(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_live_stream_keeps_what_it_buffered_through_a_seek_and_a_track_change() {
+        for spawn in [ReadAhead::spawn, ReadAhead::spawn_checked] {
+            let mut d = spawn(Box::new(Live(Counting::endless(16))));
+            wait_until(|| d.fill().read_bytes >= 16 * 20);
+            assert!(!d.can_seek());
+            let mut seen = Vec::new();
+            for step in 0..12 {
+                if step == 4 {
+                    assert!(matches!(
+                        d.seek(Duration::from_secs(1)),
+                        Err(MediaError::Seek(_))
+                    ));
+                }
+                if step == 8 {
+                    d.set_active_streams(&[0, 1]).unwrap();
+                }
+                seen.push(d.read().unwrap().unwrap().pts.unwrap());
+            }
+            let expected: Vec<i64> = (1..=12).map(|n| n * 40_000).collect();
+            assert_eq!(seen, expected);
+        }
     }
 
     #[test]

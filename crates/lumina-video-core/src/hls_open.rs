@@ -1,6 +1,6 @@
 use base64::Engine;
 
-use crate::media_info::{attribute, parse_attributes};
+use crate::media_info::{attribute, parse_attributes, Variant};
 
 const MASTER_MIME: &str = "application/vnd.apple.mpegurl";
 
@@ -63,6 +63,60 @@ pub fn rewrite_master(
     body: &str,
     wanted_height: Option<u32>,
 ) -> Option<(String, usize, usize)> {
+    rewrite_master_keeping(base_url, body, |lines| {
+        let heights: Vec<Option<u32>> = lines.iter().map(|l| variant_height(l)).collect();
+        choose(&heights, wanted_height?)
+    })
+}
+
+fn is_variant(line: &str, variant: &Variant) -> bool {
+    let Some(attrs) = line.trim().strip_prefix("#EXT-X-STREAM-INF:") else {
+        return false;
+    };
+    let bitrate = attribute(&parse_attributes(attrs), "BANDWIDTH").and_then(|b| b.parse().ok());
+    let height = variant_height(line);
+    bitrate == Some(variant.bitrate) && (height.is_none() || height == variant.height)
+}
+
+fn master_body(url: &str) -> Result<(String, String), String> {
+    let Some(encoded) = url
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(";base64,"))
+        .map(|(_, body)| body.split('#').next().unwrap_or(body))
+    else {
+        return crate::network::fetch_text(url).map(|body| (url.to_string(), body));
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|e| format!("the kept master cannot be read: {e}"))?;
+    Ok((
+        "http://localhost/".to_string(),
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
+}
+
+pub fn one_variant(url: &str, variant: &Variant) -> Result<String, String> {
+    let (base, body) = master_body(url)?;
+    let mut found = false;
+    let rewritten = rewrite_master_keeping(&base, &body, |lines| {
+        let at = lines.iter().position(|l| is_variant(l, variant));
+        found = at.is_some();
+        at
+    });
+    match rewritten {
+        Some((body, _, _)) if found => Ok(data_url(&body)),
+        _ => Err(format!(
+            "the master has no variant with {} bit/s and {:?} lines",
+            variant.bitrate, variant.height
+        )),
+    }
+}
+
+fn rewrite_master_keeping(
+    base_url: &str,
+    body: &str,
+    pick: impl FnOnce(&[&str]) -> Option<usize>,
+) -> Option<(String, usize, usize)> {
     let base = url::Url::parse(base_url).ok()?;
     let lines: Vec<&str> = body.lines().collect();
     let streams: Vec<usize> = lines
@@ -74,13 +128,11 @@ pub fn rewrite_master(
     if streams.is_empty() {
         return None;
     }
-    let keep = wanted_height.and_then(|wanted| {
-        let heights: Vec<Option<u32>> = streams
-            .iter()
-            .map(|&i| lines.get(i).and_then(|l| variant_height(l)))
-            .collect();
-        choose(&heights, wanted)
-    });
+    let stream_lines: Vec<&str> = streams
+        .iter()
+        .filter_map(|&i| lines.get(i).copied())
+        .collect();
+    let keep = pick(&stream_lines);
     let kept_line = keep.and_then(|k| streams.get(k).copied());
     let kept_groups: Vec<(String, String)> = kept_line
         .and_then(|i| lines.get(i))
@@ -231,6 +283,23 @@ mod tests {
         let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2\nb.m3u8\n";
         let (_, total, kept) = rewrite_master("http://h/m.m3u8", body, Some(480)).unwrap();
         assert_eq!((total, kept), (2, 2));
+    }
+
+    #[test]
+    fn one_variant_of_a_kept_master_keeps_only_that_address() {
+        let body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=2x1080\nhttp://h/a.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=5,RESOLUTION=2x720\nhttp://h/b.m3u8\n";
+        let wanted = |bitrate, height| Variant {
+            index: 0,
+            bitrate,
+            width: None,
+            height: Some(height),
+            codecs: None,
+            uri: None,
+        };
+        let one = one_variant(&data_url(body), &wanted(5, 720)).unwrap();
+        let (_, kept) = master_body(&one).unwrap();
+        assert!(kept.contains("http://h/b.m3u8") && !kept.contains("a.m3u8"));
+        assert!(one_variant(&data_url(body), &wanted(7, 720)).is_err());
     }
 
     #[test]

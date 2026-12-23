@@ -150,7 +150,10 @@ impl RingFeed {
             let lead = self
                 .expected_start
                 .take()
-                .and_then(|start| samples.pts.checked_sub(start))
+                .and_then(|start| {
+                    let silent_from = start.max(self.handle.picture_position());
+                    samples.pts.checked_sub(silent_from)
+                })
                 .filter(|lead| !lead.is_zero());
             match lead {
                 Some(lead) => {

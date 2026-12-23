@@ -377,7 +377,18 @@ pub fn hwmedia_backend_report() -> (hwmedia::Capabilities, Vec<hwmedia::Error>) 
     #[cfg(target_os = "linux")]
     {
         let backend = hwmedia::LinuxBackend::probe();
-        let caps = hwmedia::Backend::capabilities(&backend);
+        let mut caps = hwmedia::Backend::capabilities(&backend);
+        for device in crate::decode_open::devices() {
+            let known = device.pci_bus_id.is_none()
+                || caps.entries.iter().any(|e| {
+                    let on = e.device.as_ref().and_then(|d| d.pci_bus_id.as_deref());
+                    on.and_then(pci_bus_id) == device.pci_bus_id
+                });
+            if !known {
+                let more = crate::decode_open::backend_for(&device).capabilities();
+                caps.entries.extend(more.entries);
+            }
+        }
         (caps, backend.absent().to_vec())
     }
     #[cfg(not(target_os = "linux"))]

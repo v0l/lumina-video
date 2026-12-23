@@ -145,6 +145,7 @@ impl FrameScheduler {
             audio.clear_native_position();
             audio.reset_samples_played();
             audio.clear_audio_base_pts();
+            audio.set_picture_position(Duration::ZERO);
             if self.playback_requested && audio.is_available() && self.current_frame.is_some() {
                 audio.start_playback_epoch();
             }
@@ -214,6 +215,11 @@ impl FrameScheduler {
         let Some(now) = self.clock.now(wall, self.device()) else {
             return self.current_frame.clone();
         };
+        if let Some(audio) = self.audio_handle.as_ref() {
+            if audio.device_reading().is_none() {
+                audio.set_picture_position(now);
+            }
+        }
         if queue.is_empty() {
             self.enter_stall();
             return self.current_frame.clone();
@@ -587,6 +593,41 @@ mod tests {
             assert!(wall_gap.abs_diff(STEP) <= tick, "{pair:?}");
         }
         assert!(rig.clock() >= first, "{:?}", rig.clock());
+    }
+
+    #[test]
+    fn padded_audio_that_opens_after_the_picture_does_not_pull_the_clock_back() {
+        let mut rig = Rig::new(Duration::ZERO, None);
+        rig.decode(300);
+        rig.present();
+        for _ in 0..150 {
+            rig.advance(ms(20), false);
+            rig.present();
+        }
+        let before = rig.clock();
+        assert_eq!(before, ms(3_000));
+        let (producer, _consumer) = crate::audio_ring_buffer::audio_ring_buffer(
+            crate::audio_ring_buffer::RingBufferConfig {
+                capacity_samples: 1 << 12,
+                prefill_samples: 0,
+            },
+        );
+        let mut feed = crate::ring_feed::RingFeed::new(producer, rig.audio.clone(), RATE as u32);
+        feed.expect_start(Some(Duration::ZERO));
+        feed.write(&crate::audio::AudioSamples {
+            data: vec![0.5; 960 * 2],
+            sample_rate: RATE as u32,
+            channels: 2,
+            pts: ms(4_000),
+        });
+        rig.advance(ms(20), true);
+        rig.present();
+        assert!(
+            rig.clock().abs_diff(before + ms(20)) <= STEP,
+            "the clock went from {before:?} to {:?}",
+            rig.clock()
+        );
+        assert_eq!(rig.audio.audio_lead(), ms(1_000));
     }
 
     #[test]

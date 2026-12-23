@@ -768,6 +768,10 @@ impl CorePlayer {
 
     /// Seeks to a specific position.
     pub fn seek(&mut self, position: Duration) {
+        if self.media_info().seek_refused {
+            tracing::info!("seek to {position:?} refused: a live stream cannot seek");
+            return;
+        }
         if position == Duration::ZERO {
             tracing::debug!("Seek to ZERO requested from state={:?}", self.state,);
         }
@@ -1147,6 +1151,13 @@ impl CorePlayer {
             .unwrap_or_default()
     }
 
+    pub fn variant_switches(&self) -> crate::media_info::VariantSwitches {
+        self.media_info
+            .as_ref()
+            .map(|m| m.variant_switches())
+            .unwrap_or_default()
+    }
+
     pub fn embedded_subtitle_at(&self, position: Duration) -> Option<String> {
         self.media_info.as_ref().and_then(|m| m.cue_at(position))
     }
@@ -1325,6 +1336,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn a_seek_the_stream_refuses_leaves_the_clock_alone() {
+        for (seek_refused, expected) in [(true, 0), (false, 9)] {
+            let info = MediaInfoHandle::new();
+            info.update(|m| m.seek_refused = seek_refused);
+            let mut player =
+                CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(Some(info), None)));
+            player.seek(Duration::from_secs(9));
+            assert_eq!(
+                player.position(),
+                Duration::from_secs(expected),
+                "seek refused: {seek_refused}"
+            );
+        }
     }
 
     #[test]

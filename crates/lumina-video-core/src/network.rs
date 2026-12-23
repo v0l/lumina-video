@@ -358,7 +358,7 @@ pub fn fetch_variants_within(
 }
 
 const MAX_HLS_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-const HLS_REQUEST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+use crate::media_backend::REQUEST_DEADLINE as HLS_REQUEST_DEADLINE;
 
 fn hls_fetch(
     runtime: &tokio::runtime::Runtime,

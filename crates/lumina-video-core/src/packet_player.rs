@@ -720,6 +720,13 @@ impl<S: PacketSink> PacketPlayer<S> {
     }
 
     pub fn seek(&mut self, secs: f64) -> Result<(), String> {
+        if !self.demux.can_seek() {
+            self.events.push_back(PacketEvent::Note(format!(
+                "seek to {secs:.1} s refused: {}",
+                crate::read_ahead::live_seek_refused()
+            )));
+            return Ok(());
+        }
         let secs = match self.duration_secs() {
             d if d > 0.0 => secs.clamp(0.0, d),
             _ => secs.max(0.0),
@@ -766,6 +773,12 @@ impl<S: PacketSink> PacketPlayer<S> {
             .get(stream)
             .map(|s| s.time_base)
             .unwrap_or((1, 1));
+        if self.demux.is_live() {
+            self.clock.clear();
+            self.clock_noted = false;
+            self.audio_ended = false;
+            return Ok(());
+        }
         let at = self.position_secs();
         self.seek(at)
     }
@@ -844,6 +857,7 @@ mod tests {
         count: usize,
         seeks: Arc<Mutex<Vec<Duration>>>,
         refuse_seek: bool,
+        live: bool,
     }
 
     fn script(start: i64, count: usize) -> VecDeque<(usize, i64, bool)> {
@@ -856,6 +870,9 @@ mod tests {
     }
 
     impl Demuxer for Source {
+        fn can_seek(&self) -> bool {
+            !self.live
+        }
         fn info(&self) -> &ContainerInfo {
             &self.info
         }
@@ -876,6 +893,10 @@ mod tests {
     }
 
     fn source(count: usize) -> (Box<dyn Demuxer>, Arc<Mutex<Vec<Duration>>>) {
+        source_of(count, false)
+    }
+
+    fn source_of(count: usize, live: bool) -> (Box<dyn Demuxer>, Arc<Mutex<Vec<Duration>>>) {
         let seeks = Arc::new(Mutex::new(Vec::new()));
         let info = ContainerInfo {
             duration: Some(Duration::from_secs(600)),
@@ -889,6 +910,7 @@ mod tests {
                 count,
                 seeks: seeks.clone(),
                 refuse_seek: false,
+                live,
             }),
             seeks,
         )
@@ -1220,6 +1242,7 @@ mod tests {
             count: 2,
             seeks,
             refuse_seek: true,
+            live: false,
         });
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let mut p = PacketPlayer::new(d, 30, Some(FakeSink(log)), None);
@@ -1229,6 +1252,48 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, PacketEvent::Note(n) if n.contains("start at 30 s refused"))),
+            "{events:?}"
+        );
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
+    #[test]
+    fn a_live_stream_keeps_its_pictures_through_an_audio_track_change() {
+        let (d, seeks) = source_of(3, true);
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log.clone())), Some((1, audio())));
+        p.switch_audio(1, audio()).unwrap();
+        let started = std::time::Instant::now();
+        while log.lock().unwrap().offered.len() < 3 && started.elapsed() < Duration::from_secs(5) {
+            p.poll().unwrap();
+        }
+        assert_eq!(log.lock().unwrap().offered, vec![0, 40_000, 80_000]);
+        assert_eq!(log.lock().unwrap().resets, 0);
+        assert!(seeks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_live_stream_plays_on_when_it_is_asked_to_seek() {
+        let (d, seeks) = source_of(3, true);
+        let log = Arc::new(Mutex::new(SinkLog::default()));
+        let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log.clone())), None);
+        p.seek(50.0).unwrap();
+        let started = std::time::Instant::now();
+        let mut events = Vec::new();
+        while log.lock().unwrap().offered.len() < 3 && started.elapsed() < Duration::from_secs(5) {
+            events.extend(p.poll().unwrap());
+        }
+        assert_eq!(log.lock().unwrap().offered.len(), 3);
+        assert!(seeks.lock().unwrap().is_empty());
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, PacketEvent::Note(n) if n.contains("refused"))),
             "{events:?}"
         );
     }
@@ -1517,6 +1582,7 @@ mod tests {
             count: 10_000,
             seeks: Arc::new(Mutex::new(Vec::new())),
             refuse_seek: false,
+            live: false,
         };
         (
             Box::new(Stalling {

@@ -471,6 +471,16 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         let info = container_info(&input);
         Ok(Box::new(FfmpegDemuxer { input, info }))
     }
+
+    fn open_variant(
+        &self,
+        url: &str,
+        variant: &crate::media_info::Variant,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn Demuxer>, MediaError> {
+        let only = crate::hls_open::one_variant(url, variant).map_err(MediaError::Open)?;
+        self.open_cancellable(&only, cancel)
+    }
 }
 
 struct FfmpegDemuxer {
@@ -505,7 +515,40 @@ impl Demuxer for FfmpegDemuxer {
         }
     }
 
+    fn is_live(&self) -> bool {
+        // SAFETY: self.input owns an opened AVFormatContext and iformat is set for every opened input.
+        let format = unsafe {
+            std::ffi::CStr::from_ptr((*(*self.input.as_ptr()).iformat).name).to_string_lossy()
+        };
+        let playlist = matches!(format.as_ref(), "hls" | "dash");
+        !self.can_seek() || (playlist && self.info.duration.is_none())
+    }
+
+    fn can_seek(&self) -> bool {
+        // SAFETY: self.input owns an opened AVFormatContext; iformat is set for every opened input and pb may be null.
+        let (flagged, format, io_seeks) = unsafe {
+            let ctx = self.input.as_ptr();
+            let name = std::ffi::CStr::from_ptr((*(*ctx).iformat).name).to_string_lossy();
+            let pb = (*ctx).pb;
+            (
+                (*ctx).ctx_flags & ffi::AVFMTCTX_UNSEEKABLE != 0,
+                name,
+                !pb.is_null() && (*pb).seekable != 0,
+            )
+        };
+        let timed = self.info.duration.is_some();
+        !flagged
+            && match format.as_ref() {
+                "hls" => true,
+                "dash" => timed,
+                _ => timed || io_seeks,
+            }
+    }
+
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+        if !self.can_seek() {
+            return Err(crate::read_ahead::live_seek_refused());
+        }
         let ts = position.as_micros() as i64;
         let kept = self.enable_every_stream();
         let result = self

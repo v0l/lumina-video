@@ -1462,6 +1462,13 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "hls_variants_in_master": hls.as_ref().map(|h| h.variants_in_master),
             "hls_variants_opened": hls.as_ref().map(|h| h.variants_kept),
             "variant_height_requested": options.probe.variant_height,
+            "variant_switches": variant_switches_json(&player),
+            "decoder_attempts": player.decoder_pick().map(|p| {
+                p.attempts
+                    .iter()
+                    .map(|a| json!({ "decoder": a.decoder, "device": a.device, "ok": a.ok, "result": a.result }))
+                    .collect::<Vec<_>>()
+            }),
             "time_to_first_sound_ms": first.as_ref().map(|f| f.time_to_first_sound_ms),
             "bytes_read_before_first_sound": first.as_ref().and_then(|f| f.bytes_read_before_first_sound),
             "open_ms": first.as_ref().map(|f| f.open_ms),
@@ -1617,6 +1624,37 @@ fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia")))]
 fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
     Value::Null
+}
+
+fn variant_switches_json(player: &crate::player::CorePlayer) -> Value {
+    let info = player.media_info();
+    let switches = player.variant_switches();
+    let recent: Vec<Value> = switches
+        .recent
+        .iter()
+        .map(|s| {
+            json!({
+                "from": s.from,
+                "to": s.to,
+                "why": s.why,
+                "took_ms": s.took.as_secs_f64() * 1000.0,
+                "at_s": s.at.map(|at| at.as_secs_f64()),
+                "refused": s.refused,
+            })
+        })
+        .collect();
+    json!({
+        "live": info.live,
+        "active": info.active_variant,
+        "variants": info
+            .variants
+            .iter()
+            .map(|v| json!({ "index": v.index, "height": v.height, "bitrate": v.bitrate }))
+            .collect::<Vec<_>>(),
+        "switched": switches.switched,
+        "refused": switches.refused,
+        "recent": recent,
+    })
 }
 
 fn percentiles(samples: &[f64]) -> Value {
