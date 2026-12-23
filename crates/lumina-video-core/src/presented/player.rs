@@ -429,21 +429,21 @@ impl PresentedPlayer {
     fn show_audio(&mut self, audio: Option<(&StreamInfo, AudioRoute)>, plan: AudioPlanReading) {
         self.route = audio.map(|(_, route)| route);
         let passthrough = self.route == Some(AudioRoute::PlatformBitstream);
+        self.reading.audio_out = audio.map(|(a, _)| crate::player_api::AudioOut {
+            passthrough,
+            codec: crate::audio_policy::AudioCodec::classify(&a.codec)
+                .display()
+                .to_string(),
+            channels: if passthrough {
+                a.channels
+            } else {
+                u32::from(OUTPUT_CHANNELS)
+            },
+            atmos: a.object_audio(),
+        });
         if let Some(r) = self.reading.presented.as_mut() {
             r.audio_codec = audio.map(|(a, _)| a.codec.clone());
             r.audio_plan = plan;
-            r.audio_out = audio.map(|(a, _)| crate::player_api::AudioOut {
-                passthrough,
-                codec: crate::audio_policy::AudioCodec::classify(&a.codec)
-                    .display()
-                    .to_string(),
-                channels: if passthrough {
-                    a.channels
-                } else {
-                    u32::from(OUTPUT_CHANNELS)
-                },
-                atmos: a.object_audio(),
-            });
         }
         let Some((a, route)) = audio else {
             return;

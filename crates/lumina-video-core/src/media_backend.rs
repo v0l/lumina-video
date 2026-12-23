@@ -151,6 +151,21 @@ impl ContainerInfo {
             .collect()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn audio_facts(&self) -> Vec<crate::audio_outlook::TrackFacts> {
+        self.streams_of(StreamKind::Audio)
+            .map(|s| crate::audio_outlook::TrackFacts {
+                codec: s.codec.clone(),
+                profile: s.profile.clone(),
+                channels: s.channels,
+                sample_rate: (s.sample_rate > 0).then_some(s.sample_rate),
+                language: s.language.clone(),
+                default: s.default,
+                object_audio: s.object_audio(),
+            })
+            .collect()
+    }
+
     pub fn origin(&self) -> Duration {
         self.streams
             .iter()
@@ -411,6 +426,7 @@ pub trait VideoDecoderProvider: Send + Sync {
 pub trait AudioDecoderProvider: Send + Sync {
     fn name(&self) -> &str;
     fn supports(&self, stream: &StreamInfo) -> Result<(), String>;
+    fn supports_codec(&self, codec: &str) -> Result<(), String>;
     fn open(
         &self,
         stream: &StreamInfo,

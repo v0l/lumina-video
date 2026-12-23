@@ -501,6 +501,20 @@ impl AudioHandle {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn pcm_out(&self) -> Option<crate::player_api::AudioOut> {
+        self.output_report()?;
+        let codec = self.status().codec?;
+        Some(crate::player_api::AudioOut {
+            passthrough: false,
+            codec: crate::audio_policy::AudioCodec::classify(&codec)
+                .display()
+                .to_string(),
+            channels: self.channels(),
+            atmos: false,
+        })
+    }
+
     pub fn status(&self) -> AudioStatus {
         self.inner
             .status

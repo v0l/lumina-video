@@ -1409,6 +1409,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             if !publish_accepted_audio_track(selected.is_ok(), media, track) {
                 return CommandResult::Continue(None);
             }
+            publish_audio_source(handle, decoder.metadata());
             decoder.set_output_channels(context.player_channels);
             feed.flush();
             feed.expect_start(Some(resume));
@@ -1423,6 +1424,26 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Continue(None)
         }
     }
+}
+
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+fn publish_audio_source(
+    handle: &crate::audio::AudioHandle,
+    source: &crate::audio_decoder::AudioMetadata,
+) {
+    handle.update_status(|s| {
+        s.codec = Some(source.codec.clone());
+        s.source_rate = source.sample_rate;
+        s.source_channels = u32::from(source.channels);
+        s.bitrate = source.bit_rate;
+    });
 }
 
 #[cfg(all(
@@ -1617,13 +1638,7 @@ fn audio_thread_main(
         crate::audio_passthrough::pcm_output_channels(&decoder.source(), &caps, device_channels);
     AudioDecoder::set_output_channels(&mut decoder, channels);
 
-    handle.update_status(|s| {
-        let m = decoder.metadata();
-        s.codec = Some(m.codec.clone());
-        s.source_rate = m.sample_rate;
-        s.source_channels = u32::from(m.channels);
-        s.bitrate = m.bit_rate;
-    });
+    publish_audio_source(&handle, decoder.metadata());
     let ring_config = RingBufferConfig::for_vod(device_sample_rate, channels);
     let prefill = ring_config
         .prefill_samples

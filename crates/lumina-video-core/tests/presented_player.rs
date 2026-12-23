@@ -242,7 +242,10 @@ impl AudioDecoderProvider for FakeDecoders {
         "fake"
     }
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-        match stream.codec.as_str() {
+        self.supports_codec(&stream.codec)
+    }
+    fn supports_codec(&self, codec: &str) -> Result<(), String> {
+        match codec {
             "dts" | "truehd" => Err("no decoder".into()),
             _ => Ok(()),
         }
@@ -465,11 +468,7 @@ fn an_atmos_dd_plus_track_is_flagged_to_the_tv_and_named_in_the_options_and_info
     assert_eq!(opened[0].codec, Codec::Other("eac3".into()));
     assert!(opened[0].object_audio, "the Atmos flag reaches hwmedia");
     let reading = p.reading();
-    let out = reading
-        .presented
-        .as_ref()
-        .and_then(|r| r.audio_out.clone())
-        .unwrap();
+    let out = reading.audio_out.clone().unwrap();
     assert!(out.passthrough && out.atmos, "{out:?}");
     assert_eq!(out.display(), "Dolby Digital Plus Atmos bitstream, 5.1");
     assert!(

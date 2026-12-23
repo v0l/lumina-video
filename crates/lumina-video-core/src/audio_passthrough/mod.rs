@@ -188,7 +188,12 @@ impl AudioOutputCaps {
         }
     }
 
-    fn accepts(&self, codec: BitstreamCodec) -> bool {
+    pub fn max_pcm_channels(&self) -> u32 {
+        let widest = self.pcm_layouts.iter().max();
+        u32::from(widest.unwrap_or(&ChannelLayout::Stereo).channels())
+    }
+
+    pub fn accepts(&self, codec: BitstreamCodec) -> bool {
         self.passthrough.contains(&codec)
     }
 }

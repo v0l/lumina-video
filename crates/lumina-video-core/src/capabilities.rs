@@ -590,6 +590,7 @@ mod tests {
             decoders_not_offered: decoders_not_offered(caps, absent),
             deinterlacer: Default::default(),
             passthrough_routes: vec![],
+            player_output: None,
         }
     }
 

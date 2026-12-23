@@ -27,6 +27,8 @@ pub mod audio_buffer;
 pub mod audio_desc;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio_only;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod audio_outlook;
 #[cfg(any(
     target_os = "macos",
     target_os = "android",

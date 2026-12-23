@@ -198,6 +198,7 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
             adaptive_ms_per_megapixel: None,
         },
         passthrough_routes: vec![],
+        player_output: None,
     }
 }
 
