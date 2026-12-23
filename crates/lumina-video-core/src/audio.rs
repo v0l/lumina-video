@@ -327,6 +327,7 @@ impl AudioHandle {
             .store(i64::from(ms) * 1000, Ordering::Relaxed);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn device_reading(&self) -> Option<crate::media_clock::DeviceReading> {
         if !self.is_available() {
             return None;
@@ -334,6 +335,7 @@ impl AudioHandle {
         self.consumed_reading()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn consumed_reading(&self) -> Option<crate::media_clock::DeviceReading> {
         self.playback_epoch()?;
         let consumed = self.is_using_native_position() || self.samples_played() > 0;

@@ -671,25 +671,19 @@ impl PlayerConfig {
             layer.window.clone(),
             layer.screen,
         );
-        match layer.audio_output.clone() {
-            Some(output) => {
-                player = player.with_audio_output(Box::new(move |d, h| output(d, h)));
-            }
-            None => {
-                #[cfg(device_audio_backend)]
-                {
-                    let history = b.audio_history.clone();
-                    player = player.with_audio_output(Box::new(move |decoder, handle| {
-                        crate::packet_audio::PacketAudio::open_device(
-                            decoder,
-                            handle,
-                            &crate::audio_buffer::AudioBufferPolicy::from_history_file(
-                                history.as_deref(),
-                            ),
-                        )
-                    }));
-                }
-            }
+        if let Some(output) = layer.audio_output.clone() {
+            player = player.with_audio_output(Box::new(move |d, h| output(d, h)));
+        }
+        #[cfg(device_audio_backend)]
+        if layer.audio_output.is_none() {
+            let history = b.audio_history.clone();
+            player = player.with_audio_output(Box::new(move |decoder, handle| {
+                crate::packet_audio::PacketAudio::open_device(
+                    decoder,
+                    handle,
+                    &crate::audio_buffer::AudioBufferPolicy::from_history_file(history.as_deref()),
+                )
+            }));
         }
         if let Some(clock) = layer.clock.clone() {
             player = player.with_clock(clock);

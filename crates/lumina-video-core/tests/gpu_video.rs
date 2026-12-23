@@ -158,7 +158,8 @@ fn device_without_sixteen_bit_textures() -> Option<(wgpu::Device, wgpu::Queue)> 
 }
 
 #[test]
-fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_path_without_validation_errors() {
+fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_path_without_validation_errors(
+) {
     let Some((narrow_device, narrow_queue)) = device_without_sixteen_bit_textures() else {
         eprintln!("no lavapipe adapter, skipping");
         return;
@@ -548,7 +549,8 @@ fn pq_tone_map_on_a_device_without_16_bit_textures_matches_the_cpu_reference() {
                 want[i]
             );
         }
-        mid_grey_checked |= want[0] > 40.0 && want[0] < 215.0 && want[0] == want[1] && want[1] == want[2];
+        mid_grey_checked |=
+            want[0] > 40.0 && want[0] < 215.0 && want[0] == want[1] && want[1] == want[2];
     }
     assert!(mid_grey_checked, "no mid grey patch in the sample set");
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use lumina_video_core::media_backend::{AudioOutput, default_providers};
+use lumina_video_core::media_backend::{default_providers, AudioOutput};
 use lumina_video_core::media_decoder::MediaAudioDecoder;
 
 const THROTTLE_TICK: Duration = Duration::from_millis(20);

@@ -368,7 +368,7 @@ fn probe_backend(device: &Device) -> Arc<dyn hwmedia::Backend> {
     let parts: Vec<Arc<dyn hwmedia::Backend>> = match device.backend {
         "nvidia" => match hwmedia::NvidiaBackend::probe_device(&target) {
             Ok(b) => vec![Arc::new(b)],
-            Err(e) => return Arc::new(hwmedia::EmptyBackend::new(&e.to_string())),
+            Err(e) => return Arc::new(hwmedia::EmptyBackend::new(e.to_string())),
         },
         _ => vec![Arc::new(hwmedia::VaapiBackend::probe_node(&device.node))],
     };
@@ -436,6 +436,7 @@ pub fn set_semi_planar_software(on: bool) {
     SEMI_PLANAR.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(ffmpeg_backend)]
 fn semi_planar_software() -> bool {
     SEMI_PLANAR.load(std::sync::atomic::Ordering::SeqCst)
 }

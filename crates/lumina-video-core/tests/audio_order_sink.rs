@@ -85,7 +85,21 @@ fn wait_for(order: &PlayedOrder, what: &str, mut done: impl FnMut(&PlayedOrderRe
         }
         std::thread::sleep(NULL_OUTPUT_PERIOD);
     }
-    panic!("timed out waiting for {what}: {:?} raw {:?} {}", order.reading(), order.raw(), DIAG.with(|d| d.borrow().as_ref().map(|h| format!("{:?} meter {:?} avail {}", h.status(), h.meter(), h.is_available())).unwrap_or_default()));
+    panic!(
+        "timed out waiting for {what}: {:?} raw {:?} {}",
+        order.reading(),
+        order.raw(),
+        DIAG.with(|d| d
+            .borrow()
+            .as_ref()
+            .map(|h| format!(
+                "{:?} meter {:?} avail {}",
+                h.status(),
+                h.meter(),
+                h.is_available()
+            ))
+            .unwrap_or_default())
+    );
 }
 
 thread_local! {

@@ -7,11 +7,11 @@ mod common;
 
 use std::path::Path;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lumina_video_core::media_backend::{AudioOutput, default_providers};
+use lumina_video_core::media_backend::{default_providers, AudioOutput};
 use lumina_video_core::media_decoder::{MediaAudioDecoder, MediaVideoDecoder};
 use lumina_video_core::video::VideoDecoderBackend;
 
@@ -227,6 +227,7 @@ fn the_segment_count_of_every_shape_matches_its_playlist() {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), feature = "device-audio"))]
 fn player_end_position(url: &str) -> (Duration, Duration) {
     use lumina_video_core::player::CorePlayer;
     lumina_video_core::audio_output::set_null_output(true);
@@ -254,6 +255,7 @@ fn player_end_position(url: &str) -> (Duration, Duration) {
     (ended_at, played)
 }
 
+#[cfg(any(not(target_os = "linux"), feature = "device-audio"))]
 #[test]
 fn recorded_youtube_split_master_player_end_flag_waits_for_the_playlist_end() {
     let (url, stop) = recorded_url().unwrap();

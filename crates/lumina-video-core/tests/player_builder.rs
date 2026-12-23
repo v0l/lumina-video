@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", feature = "hwmedia"))]
+#![cfg(all(target_os = "linux", feature = "hwmedia", feature = "device-audio"))]
 
 use std::sync::Arc;
 

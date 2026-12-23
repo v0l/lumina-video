@@ -112,9 +112,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                     _ => return Err("--audio-preference needs auto, pcm or passthrough".into()),
                 }
             }
-            "--asound-dir" => {
-                p.asound_dir = it.next().ok_or("--asound-dir needs a folder")?.into()
-            }
+            "--asound-dir" => p.asound_dir = it.next().ok_or("--asound-dir needs a folder")?.into(),
             "--url-env" => {
                 let name = it.next().ok_or("--url-env needs a variable name")?;
                 let value = std::env::var(name)

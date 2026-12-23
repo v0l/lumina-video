@@ -1,3 +1,9 @@
+#![cfg(all(
+    target_os = "linux",
+    feature = "ffmpeg",
+    any(feature = "hwmedia", feature = "tv-pipeline")
+))]
+
 use std::sync::Arc;
 
 use lumina_video_core::ffmpeg_media::FfmpegDemuxerProvider;

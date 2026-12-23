@@ -13,7 +13,10 @@ mod common;
 fn wait_for_init(player: &mut CorePlayer) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while !player.check_init_complete() {
-        assert!(Instant::now() < deadline, "the decoder never finished opening");
+        assert!(
+            Instant::now() < deadline,
+            "the decoder never finished opening"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(!matches!(player.state(), VideoState::Error(_)));
@@ -58,7 +61,10 @@ fn a_plain_play_never_offers_audio_media_time_backwards() {
     player.play();
     drain(&mut player, 3.0);
     let (backwards, worst) = played_order(&mut player);
-    assert_eq!(backwards, 0, "a plain play offered media backwards {worst} us");
+    assert_eq!(
+        backwards, 0,
+        "a plain play offered media backwards {worst} us"
+    );
     assert_eq!(worst, 0);
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -231,7 +237,9 @@ fn the_same_exercise_repeated_never_offers_media_backwards() {
         std::thread::sleep(Duration::from_millis(200));
         let (backwards, worst) = played_order(&mut player);
         if backwards != 0 {
-            failures.push(format!("round {round}: {backwards} backwards, worst {worst} us"));
+            failures.push(format!(
+                "round {round}: {backwards} backwards, worst {worst} us"
+            ));
             if failures.len() >= 3 {
                 break;
             }

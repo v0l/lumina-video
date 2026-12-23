@@ -77,8 +77,18 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
 fn opus_webm(dir: &std::path::Path) -> std::path::PathBuf {
     let out = dir.join("audio.webm");
     let ok = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency=440:sample_rate=48000:duration={SECONDS}"))
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg(format!(
+            "sine=frequency=440:sample_rate=48000:duration={SECONDS}"
+        ))
         .args(["-c:a", "libopus", "-b:a", "64k"])
         .arg(&out)
         .status()
@@ -207,7 +217,10 @@ fn serve_live_chunked(body: Vec<u8>) -> u16 {
 }
 
 fn start_thread(url: &str, video_start_time: Option<Duration>) -> (AudioThread, Instant) {
-    error_lines().lock().unwrap_or_else(|e| e.into_inner()).clear();
+    error_lines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     let started = Instant::now();
     let thread = AudioThread::on_timeline(
         url,
@@ -238,7 +251,10 @@ fn wait_for_error(
             return error;
         }
         if Instant::now() >= deadline {
-            let logged = error_lines().lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let logged = error_lines()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             panic!(
                 "the connection reset was not reported within {bound:?} of starting, and the log holds {} error lines: {:?}",
                 logged.len(),
@@ -251,9 +267,7 @@ fn wait_for_error(
 
 fn assert_reported_once(thread: &AudioThread, error: &str, period: Duration) {
     assert!(
-        error.contains("reset")
-            || error.contains("104")
-            || error.contains("Input/output error"),
+        error.contains("reset") || error.contains("104") || error.contains("Input/output error"),
         "the reported error does not name the connection reset: {error}"
     );
     let lines = error_lines()
@@ -261,9 +275,7 @@ fn assert_reported_once(thread: &AudioThread, error: &str, period: Duration) {
         .unwrap_or_else(|e| e.into_inner())
         .iter()
         .filter(|line| {
-            line.contains("reset")
-                || line.contains("104")
-                || line.contains("Input/output error")
+            line.contains("reset") || line.contains("104") || line.contains("Input/output error")
         })
         .count();
     assert_eq!(

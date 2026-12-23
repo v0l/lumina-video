@@ -25,12 +25,31 @@ fn broadcast_ts_with(dir: &Path, audio_codec: &str) -> Option<PathBuf> {
     let out = dir.join(format!("broadcast-{audio_codec}.ts"));
     Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "lavfi", "-i", &format!("testsrc=s=320x180:r=25:d={SECONDS}")])
-        .args(["-f", "lavfi", "-i", &format!("sine=frequency=440:sample_rate=48000:duration={SECONDS}")])
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-b:v", "300k"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc=s=320x180:r=25:d={SECONDS}"),
+        ])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:sample_rate=48000:duration={SECONDS}"),
+        ])
+        .args([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-b:v", "300k",
+        ])
         .args(["-minrate", "300k", "-maxrate", "300k", "-bufsize", "300k"])
         .args(["-c:a", audio_codec, "-b:a", "96k"])
-        .args(["-muxrate", "600k", "-output_ts_offset", "36000", "-f", "mpegts"])
+        .args([
+            "-muxrate",
+            "600k",
+            "-output_ts_offset",
+            "36000",
+            "-f",
+            "mpegts",
+        ])
         .arg(&out)
         .status()
         .ok()
@@ -57,7 +76,8 @@ fn serve_joining_later(body: Vec<u8>, stop: Arc<AtomicBool>) -> u16 {
                 let _ = stream.read(&mut buf);
                 let join = joins.fetch_add(1, Ordering::Relaxed);
                 let per_second = body.len() / SECONDS as usize;
-                let start = (join * JOIN_STEP_SECONDS as usize * per_second / 188 * 188).min(body.len());
+                let start =
+                    (join * JOIN_STEP_SECONDS as usize * per_second / 188 * 188).min(body.len());
                 let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\n\r\n");
                 let _ = stream.write_all(&body[start..]);
             });
@@ -108,7 +128,10 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
     stop.store(true, Ordering::Relaxed);
     std::fs::remove_dir_all(dir).ok();
     let first_video = first_video.expect("a video frame");
-    let audio_base = player.audio_handle().audio_base_pts().expect("audio started");
+    let audio_base = player
+        .audio_handle()
+        .audio_base_pts()
+        .expect("audio started");
     let lead = player.audio_handle().audio_lead();
     let first_real_sample = audio_base + lead;
     let joined_later_by = first_real_sample.saturating_sub(first_video);
@@ -130,7 +153,11 @@ fn audio_joined_later_on_a_live_stream_shares_the_video_timeline() {
     let read_interval = POLL_INTERVAL;
     let worst_step = clock
         .windows(2)
-        .map(|w| w[1].1.saturating_sub(w[0].1).saturating_sub(w[1].0.saturating_sub(w[0].0)))
+        .map(|w| {
+            w[1].1
+                .saturating_sub(w[0].1)
+                .saturating_sub(w[1].0.saturating_sub(w[0].0))
+        })
         .max()
         .unwrap_or_default();
     assert!(
@@ -158,10 +185,16 @@ fn a_passthrough_reader_joined_later_adopts_the_video_origin() {
     let url = format!("http://127.0.0.1:{port}/?src=1&freq=10847");
     let providers = Arc::new(default_providers().expect("providers"));
     let video = MediaVideoDecoder::open_with(&url, providers.clone(), true).expect("video open");
-    let origin = video.timeline_origin().expect("the video decoder names its origin");
+    let origin = video
+        .timeline_origin()
+        .expect("the video decoder names its origin");
     let mut reader = BitstreamReader::open(&url, &providers, true).expect("bitstream open");
     reader.adopt_origin(origin);
-    let first = reader.read().expect("read").and_then(|f| f.pts).expect("a timed frame");
+    let first = reader
+        .read()
+        .expect("read")
+        .and_then(|f| f.pts)
+        .expect("a timed frame");
     stop.store(true, Ordering::Relaxed);
     std::fs::remove_dir_all(dir).ok();
     let step = Duration::from_secs(u64::from(JOIN_STEP_SECONDS));

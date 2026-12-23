@@ -98,6 +98,7 @@ pub use lumina_video_core::zero_copy;
 pub mod video_controls;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod video_player;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod video_texture;
 
 // MoQ modules (stay in lumina-video, import from core via re-exports)

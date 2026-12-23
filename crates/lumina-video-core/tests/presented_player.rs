@@ -1,3 +1,10 @@
+#![cfg(all(
+    target_os = "linux",
+    feature = "ffmpeg",
+    feature = "device-audio",
+    any(feature = "hwmedia", feature = "tv-pipeline")
+))]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

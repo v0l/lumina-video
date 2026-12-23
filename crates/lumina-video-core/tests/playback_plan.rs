@@ -5,19 +5,19 @@ use lumina_video_core::audio_passthrough::{
 };
 #[path = "sink_support/mod.rs"]
 mod sink_support;
-use sink_support::platform_audio;
-use lumina_video_core::playback_plan::AUDIO_PASSTHROUGH_STAGE;
 use lumina_video_core::audio_policy::{AudioCodec, OutputPreference, Route, SinkCaps, TrackDesc};
 use lumina_video_core::colour::{
     ColourInfo, DisplayCaps, DisplayKind, OutputEncoding, Primaries, ToneMap, Transfer,
 };
 use lumina_video_core::display_probe::SurfaceHdr;
 use lumina_video_core::playback_plan::SurfaceOffer;
+use lumina_video_core::playback_plan::AUDIO_PASSTHROUGH_STAGE;
 use lumina_video_core::playback_plan::{
     plan, AudioSource, ColourPath, DecoderCaps, Deinterlace, DeinterlaceCaps, DeinterlaceMethod,
     DisplayModes, FieldOrder, FrameRoute, GpuCaps, PlaneFormat, PlaybackInputs, SinkRange,
     VideoSource, FIELD_TEXTURES,
 };
+use sink_support::platform_audio;
 
 const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
 const DEPTHS: [u8; 3] = [8, 10, 12];
@@ -105,7 +105,11 @@ fn decoder_sets() -> Vec<(&'static str, Vec<DecoderCaps>, bool)> {
         ("software only", software_all(), true),
         ("hw hevc and software", hw_hevc10, true),
         ("hw h264 8 bit and software", hw_h264, true),
-        ("hw hevc only", vec![decoder("hw hevc", true, "hevc", &[8, 10], 4096)], false),
+        (
+            "hw hevc only",
+            vec![decoder("hw hevc", true, "hevc", &[8, 10], 4096)],
+            false,
+        ),
         ("none", vec![], false),
     ]
 }
@@ -196,7 +200,9 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
     }
 }
 
-fn output_in(mode: lumina_video_core::display_probe::OutputMode) -> lumina_video_core::display_probe::OutputNow {
+fn output_in(
+    mode: lumina_video_core::display_probe::OutputMode,
+) -> lumina_video_core::display_probe::OutputNow {
     use lumina_video_core::display_probe::OutputMode;
     lumina_video_core::display_probe::OutputNow {
         name: Some("DP-5".into()),
@@ -238,7 +244,11 @@ fn hdr_is_sent_only_when_the_compositor_output_is_in_that_hdr_mode_or_was_not_re
                 inputs.display = DisplayModes {
                     caps,
                     surface: Some(SurfaceOffer {
-                        hdr: SurfaceHdr { pq: true, hlg: true, scrgb: false },
+                        hdr: SurfaceHdr {
+                            pq: true,
+                            hlg: true,
+                            scrgb: false,
+                        },
                         formats: vec!["Rgb10a2Unorm".into()],
                         output_now: now.map(output_in),
                     }),
@@ -265,7 +275,9 @@ fn hdr_is_sent_only_when_the_compositor_output_is_in_that_hdr_mode_or_was_not_re
                     sent_hdr += 1;
                 } else if now.is_some() && caps.target != OutputEncoding::Srgb {
                     held_back += usize::from(planned.rejected.iter().any(|r| {
-                        r.stage == "output" && r.reason.contains("DP-5") && r.reason.contains("mode")
+                        r.stage == "output"
+                            && r.reason.contains("DP-5")
+                            && r.reason.contains("mode")
                     }));
                 }
             }
@@ -351,13 +363,7 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                                 assert!(v.width > gpu.max_texture_dimension);
                                 continue;
                             }
-                            assert!(
-                                !dec.2 || false,
-                                "{} refused {:?}: {}",
-                                dec.0,
-                                v,
-                                r.reason
-                            );
+                            assert!(!dec.2 || false, "{} refused {:?}: {}", dec.0, v, r.reason);
                             assert!(!inputs.video_decoders.iter().any(|d| {
                                 d.codec == v.codec
                                     && d.bit_depths.contains(&depth)
@@ -382,15 +388,24 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                                 assert_eq!(p.planes, [PlaneFormat::R8, PlaneFormat::Rg8]);
                             } else if gpu.texture_format_16bit_norm {
                                 assert_eq!(p.colour_path, ColourPath::PassThrough);
-                                assert_eq!(p.planes, [PlaneFormat::R16Unorm, PlaneFormat::Rg16Unorm]);
+                                assert_eq!(
+                                    p.planes,
+                                    [PlaneFormat::R16Unorm, PlaneFormat::Rg16Unorm]
+                                );
                             } else {
                                 assert_eq!(p.colour_path, ColourPath::TenBitInHalfFloat);
-                                assert_eq!(p.planes, [PlaneFormat::R16Float, PlaneFormat::Rg16Float]);
+                                assert_eq!(
+                                    p.planes,
+                                    [PlaneFormat::R16Float, PlaneFormat::Rg16Float]
+                                );
                                 assert!(full.rejected.iter().any(|r| r.stage == "texture"));
                             }
                             if matches!(p.render.output, OutputEncoding::Pq | OutputEncoding::Hlg) {
                                 assert!(gpu.rgb10a2_surface);
-                                assert!(display.surface.as_ref().is_some_and(|s| s.hdr.pq || s.hdr.hlg));
+                                assert!(display
+                                    .surface
+                                    .as_ref()
+                                    .is_some_and(|s| s.hdr.pq || s.hdr.hlg));
                                 assert!(display.link_bit_depths.iter().any(|d| *d >= 10));
                                 assert_ne!(display.caps.kind, DisplayKind::Sdr);
                             }
@@ -425,8 +440,15 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
 
 #[test]
 fn a_decoder_that_failed_at_open_is_removed_and_the_next_is_chosen() {
-    let v = sources().into_iter().find(|v| v.codec == "hevc" && v.colour.bit_depth == 10).unwrap();
-    let mut inputs = base(Some(VideoSource { width: 1920, height: 1080, ..v }));
+    let v = sources()
+        .into_iter()
+        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10)
+        .unwrap();
+    let mut inputs = base(Some(VideoSource {
+        width: 1920,
+        height: 1080,
+        ..v
+    }));
     inputs.video_decoders = decoder_sets().remove(1).1;
     let first = plan(&inputs, &[]).video.unwrap().unwrap().decoder;
     assert_eq!(first.name, "hw hevc");
@@ -448,7 +470,13 @@ fn a_decoder_that_failed_at_open_is_removed_and_the_next_is_chosen() {
 fn hdr10_on_an_sdr_display_without_16_bit_textures_is_tone_mapped_on_half_float_planes() {
     let v = sources()
         .into_iter()
-        .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10 && v.colour.transfer == Transfer::Pq && v.field_order == FieldOrder::Progressive && v.width == 3840)
+        .find(|v| {
+            v.codec == "hevc"
+                && v.colour.bit_depth == 10
+                && v.colour.transfer == Transfer::Pq
+                && v.field_order == FieldOrder::Progressive
+                && v.width == 3840
+        })
         .unwrap();
     let mut inputs = base(Some(v));
     inputs.video_decoders = software_all();
@@ -473,7 +501,10 @@ fn an_unread_sink_is_named_in_the_plan_and_keeps_the_source_format() {
     });
     let full = plan(&inputs, &[]);
     let a = full.audio.unwrap().unwrap();
-    assert_eq!((a.rate, a.channels, a.buffer), (44100, 6, BufferChoice::DeviceDefault));
+    assert_eq!(
+        (a.rate, a.channels, a.buffer),
+        (44100, 6, BufferChoice::DeviceDefault)
+    );
     assert!(full
         .rejected
         .iter()
@@ -499,7 +530,10 @@ fn a_surface_offering_only_bgra8_srgb_plans_sdr_and_names_what_it_offers() {
         link_bit_depths: vec![10],
     };
     let full = plan(&inputs, &[]);
-    assert_eq!(full.video.unwrap().unwrap().render.output, OutputEncoding::Srgb);
+    assert_eq!(
+        full.video.unwrap().unwrap().render.output,
+        OutputEncoding::Srgb
+    );
     let row = full
         .rejected
         .iter()
@@ -523,7 +557,10 @@ fn an_unread_surface_never_promises_hdr_output() {
         link_bit_depths: vec![10],
     };
     let full = plan(&inputs, &[]);
-    assert_eq!(full.video.unwrap().unwrap().render.output, OutputEncoding::Srgb);
+    assert_eq!(
+        full.video.unwrap().unwrap().render.output,
+        OutputEncoding::Srgb
+    );
     assert!(full
         .rejected
         .iter()
@@ -576,7 +613,13 @@ fn sinks() -> Vec<SinkRange> {
                 for passthrough in [
                     vec![],
                     vec![AudioCodec::Ac3, AudioCodec::Eac3],
-                    vec![AudioCodec::Ac3, AudioCodec::Eac3, AudioCodec::Dts, AudioCodec::TrueHd, AudioCodec::DtsHd],
+                    vec![
+                        AudioCodec::Ac3,
+                        AudioCodec::Eac3,
+                        AudioCodec::Dts,
+                        AudioCodec::TrueHd,
+                        AudioCodec::DtsHd,
+                    ],
                 ] {
                     out.push(SinkRange {
                         name: "matrix sink".into(),
@@ -645,9 +688,10 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
                         sample_rate: rate,
                     });
                     let full = plan(&inputs, &[]);
-                    let a = full.audio.unwrap().unwrap_or_else(|r| {
-                        panic!("{:?} {:?}: {}", sink, t, r.reason)
-                    });
+                    let a = full
+                        .audio
+                        .unwrap()
+                        .unwrap_or_else(|r| panic!("{:?} {:?}: {}", sink, t, r.reason));
                     if a.choice.route == Route::Passthrough {
                         assert!(sink.caps.passthrough.contains(&t.codec));
                         assert_eq!(a.rate, rate, "a bitstream is never resampled");
@@ -668,7 +712,9 @@ fn every_audio_cell_has_a_route_and_stays_inside_the_sink_ranges() {
                                 .get("matrix sink")
                                 .map(|m| {
                                     m.iter()
-                                        .filter(|t| t.underruns == 0 && t.frames >= lo && t.frames <= hi)
+                                        .filter(|t| {
+                                            t.underruns == 0 && t.frames >= lo && t.frames <= hi
+                                        })
                                         .map(|t| t.frames)
                                         .collect()
                                 })
@@ -728,7 +774,9 @@ fn the_option_list_names_the_chosen_route_its_alternatives_and_every_refusal() {
     let list = options(&plan(&inputs, &[]));
     let of = |state| -> Vec<String> {
         list.iter()
-            .filter(|o| o.state == state && o.stage.starts_with("audio") && o.stage != "audio buffer")
+            .filter(|o| {
+                o.state == state && o.stage.starts_with("audio") && o.stage != "audio buffer"
+            })
             .map(|o| format!("{}: {}", o.name, o.reason))
             .collect()
     };
@@ -827,17 +875,16 @@ fn tv_pipeline(lists: &[&str], unverified: bool) -> Vec<hwmedia::CodecCaps> {
 
 fn tv_outputs() -> Vec<(&'static str, hwmedia::sink::SinkReading)> {
     vec![
-        ("unread", hwmedia::sink::Reading::Unread("no luna-send".into())),
+        (
+            "unread",
+            hwmedia::sink::Reading::Unread("no luna-send".into()),
+        ),
         ("speakers", sink_support::speakers("tv_speaker")),
         ("bluetooth", sink_support::no_bitstream("bt_soundbar")),
         ("optical", sink_support::spdif("external_optical")),
         (
             "earc marantz",
-            sink_support::hdmi(
-                "external_arc",
-                &eld_of(&MARANTZ_AVR_SADS, 0x4f),
-                Some(true),
-            ),
+            sink_support::hdmi("external_arc", &eld_of(&MARANTZ_AVR_SADS, 0x4f), Some(true)),
         ),
         (
             "arc dd soundbar",
@@ -861,7 +908,11 @@ fn tv_route_sets() -> Vec<(String, Vec<PassthroughRoute>)> {
             for (output_name, output) in tv_outputs() {
                 out.push((
                     format!("tv {lists_name} unverified {unverified} to {output_name}"),
-                    vec![platform_route_to("tv", &tv_pipeline(lists, unverified), &output)],
+                    vec![platform_route_to(
+                        "tv",
+                        &tv_pipeline(lists, unverified),
+                        &output,
+                    )],
                 ));
             }
         }
@@ -872,11 +923,26 @@ fn tv_route_sets() -> Vec<(String, Vec<PassthroughRoute>)> {
 fn route_sets() -> Vec<(&'static str, Vec<PassthroughRoute>)> {
     vec![
         ("none", vec![]),
-        ("stereo monitor", vec![hdmi("hdmi", &STEREO_MONITOR_SADS, DescriptorDetail::Read)]),
-        ("dd soundbar", vec![hdmi("hdmi", &DD_ONLY_SOUNDBAR_SADS, DescriptorDetail::Read)]),
-        ("lg tv", vec![hdmi("hdmi", &LG_TV_SADS, DescriptorDetail::Read)]),
-        ("marantz", vec![hdmi("hdmi", &MARANTZ_AVR_SADS, DescriptorDetail::Read)]),
-        ("marantz by eld text", vec![hdmi("hdmi", &MARANTZ_AVR_SADS, DescriptorDetail::Dropped)]),
+        (
+            "stereo monitor",
+            vec![hdmi("hdmi", &STEREO_MONITOR_SADS, DescriptorDetail::Read)],
+        ),
+        (
+            "dd soundbar",
+            vec![hdmi("hdmi", &DD_ONLY_SOUNDBAR_SADS, DescriptorDetail::Read)],
+        ),
+        (
+            "lg tv",
+            vec![hdmi("hdmi", &LG_TV_SADS, DescriptorDetail::Read)],
+        ),
+        (
+            "marantz",
+            vec![hdmi("hdmi", &MARANTZ_AVR_SADS, DescriptorDetail::Read)],
+        ),
+        (
+            "marantz by eld text",
+            vec![hdmi("hdmi", &MARANTZ_AVR_SADS, DescriptorDetail::Dropped)],
+        ),
         ("spdif", vec![spdif_route("spdif")]),
         (
             "monitor and spdif",
@@ -909,7 +975,12 @@ const MATRIX_DECODERS: [AudioCodec; 9] = [
     AudioCodec::Pcm,
 ];
 
-fn route_takes(route: &PassthroughRoute, t: &TrackDesc, rate: u32, preference: OutputPreference) -> bool {
+fn route_takes(
+    route: &PassthroughRoute,
+    t: &TrackDesc,
+    rate: u32,
+    preference: OutputPreference,
+) -> bool {
     let Some(v) = t.codec.bitstream().and_then(|b| route.core_verdict(b)) else {
         return false;
     };
@@ -932,7 +1003,15 @@ struct Cell<'a> {
 }
 
 fn check_cell(c: Cell<'_>) -> bool {
-    let Cell { set, routes, t, rate, preference, pcm_channels, decoders } = c;
+    let Cell {
+        set,
+        routes,
+        t,
+        rate,
+        preference,
+        pcm_channels,
+        decoders,
+    } = c;
     let mut inputs = base(None);
     inputs.sink.caps = SinkCaps::pcm(pcm_channels);
     inputs.sink.rates = Some((44_100, 48_000));
@@ -943,7 +1022,10 @@ fn check_cell(c: Cell<'_>) -> bool {
         tracks: vec![t.clone()],
         sample_rate: rate,
     });
-    let cell = format!("{set} {t:?} {rate} {preference:?} pcm {pcm_channels} decoders {}", decoders.len());
+    let cell = format!(
+        "{set} {t:?} {rate} {preference:?} pcm {pcm_channels} decoders {}",
+        decoders.len()
+    );
     let full = plan(&inputs, &[]);
     let taker = routes.iter().find(|r| route_takes(r, t, rate, preference));
     for r in &full.rejected {
@@ -952,14 +1034,21 @@ fn check_cell(c: Cell<'_>) -> bool {
     let audio = match full.audio.unwrap() {
         Ok(a) => a,
         Err(refusal) => {
-            assert!(decoders.is_empty() && taker.is_none(), "{cell}: {}", refusal.reason);
+            assert!(
+                decoders.is_empty() && taker.is_none(),
+                "{cell}: {}",
+                refusal.reason
+            );
             assert!(!refusal.reason.is_empty());
             return false;
         }
     };
     let passed = audio.choice.route == Route::Passthrough;
     if passed {
-        let via = audio.via.clone().unwrap_or_else(|| panic!("{cell}: no route named"));
+        let via = audio
+            .via
+            .clone()
+            .unwrap_or_else(|| panic!("{cell}: no route named"));
         let route = routes.iter().find(|r| r.name == via).unwrap();
         assert!(route_takes(route, t, rate, preference), "{cell} via {via}");
         assert_eq!(Some(&route.name), taker.map(|r| &r.name), "{cell}");
@@ -977,7 +1066,9 @@ fn check_cell(c: Cell<'_>) -> bool {
         assert_ne!(audio.choice.route, Route::Passthrough, "{cell}");
         if t.codec.is_bitstream() {
             assert!(
-                full.rejected.iter().any(|r| r.stage == AUDIO_PASSTHROUGH_STAGE),
+                full.rejected
+                    .iter()
+                    .any(|r| r.stage == AUDIO_PASSTHROUGH_STAGE),
                 "{cell}: no reason given for not passing through"
             );
         }
@@ -1039,7 +1130,10 @@ fn every_tv_pipeline_and_sound_output_cell_plays_and_passes_only_what_both_take(
                         assert!(!passed, "{set} {t:?}");
                     }
                     if set.contains("unverified true") || set.ends_with("unread") {
-                        assert!(!passed || preference == OutputPreference::PreferPassthrough, "{set} {t:?} {preference:?}");
+                        assert!(
+                            !passed || preference == OutputPreference::PreferPassthrough,
+                            "{set} {t:?} {preference:?}"
+                        );
                     }
                     if set.ends_with("arc dd soundbar") && passed {
                         assert_eq!(t.codec, AudioCodec::Ac3, "{set}");
@@ -1053,7 +1147,8 @@ fn every_tv_pipeline_and_sound_output_cell_plays_and_passes_only_what_both_take(
 }
 
 #[test]
-fn a_passthrough_route_that_failed_at_open_is_removed_and_the_next_route_or_the_decoder_is_chosen() {
+fn a_passthrough_route_that_failed_at_open_is_removed_and_the_next_route_or_the_decoder_is_chosen()
+{
     let mut inputs = base(None);
     inputs.sink.caps = SinkCaps::pcm(2);
     inputs.audio_decoders = vec![AudioCodec::Ac3];
@@ -1092,17 +1187,24 @@ fn a_sink_takes_a_bitstream_wider_than_it_lists_and_the_plan_says_it_maps_it_dow
         sample_rate: 48_000,
     });
     let a = plan(&inputs, &[]).audio.unwrap().unwrap();
-    assert_eq!((a.choice.route, a.channels, a.via.as_deref()), (Route::Passthrough, 8, Some("hdmi")));
+    assert_eq!(
+        (a.choice.route, a.channels, a.via.as_deref()),
+        (Route::Passthrough, 8, Some("hdmi"))
+    );
     inputs.audio = Some(AudioSource {
         tracks: vec![track_of(AudioCodec::Ac3, 8)],
         sample_rate: 48_000,
     });
     let full = plan(&inputs, &[]);
     let a = full.audio.clone().unwrap().unwrap();
-    assert_eq!((a.choice.route, a.channels, a.via.as_deref()), (Route::Passthrough, 8, Some("hdmi")));
+    assert_eq!(
+        (a.choice.route, a.channels, a.via.as_deref()),
+        (Route::Passthrough, 8, Some("hdmi"))
+    );
     assert!(
         full.rejected.iter().any(|r| r.stage == "audio channels"
-            && r.reason == "the sink lists 6 channels for Dolby Digital, it maps the rest down itself"),
+            && r.reason
+                == "the sink lists 6 channels for Dolby Digital, it maps the rest down itself"),
         "{:?}",
         full.rejected
     );
@@ -1118,13 +1220,22 @@ fn spdif_is_tried_only_when_the_user_prefers_passthrough_and_the_plan_says_so() 
         sample_rate: 48_000,
     });
     let auto = plan(&inputs, &[]);
-    assert_eq!(auto.audio.unwrap().unwrap().choice.route, Route::DecodeDownmix);
-    assert!(auto.rejected.iter().any(|r| r.stage == AUDIO_PASSTHROUGH_STAGE
-        && r.reason.contains("cannot be read")
-        && r.reason.contains("Prefer passthrough")));
+    assert_eq!(
+        auto.audio.unwrap().unwrap().choice.route,
+        Route::DecodeDownmix
+    );
+    assert!(auto
+        .rejected
+        .iter()
+        .any(|r| r.stage == AUDIO_PASSTHROUGH_STAGE
+            && r.reason.contains("cannot be read")
+            && r.reason.contains("Prefer passthrough")));
     inputs.preference = OutputPreference::PreferPassthrough;
     let a = plan(&inputs, &[]).audio.unwrap().unwrap();
-    assert_eq!((a.choice.route, a.via.as_deref()), (Route::Passthrough, Some("spdif")));
+    assert_eq!(
+        (a.choice.route, a.via.as_deref()),
+        (Route::Passthrough, Some("spdif"))
+    );
 }
 
 fn dmabuf_decoder() -> DecoderCaps {
@@ -1138,7 +1249,11 @@ fn hevc10_inputs(import: Result<(), String>) -> PlaybackInputs {
         .into_iter()
         .find(|v| v.codec == "hevc" && v.colour.bit_depth == 10)
         .unwrap();
-    let mut inputs = base(Some(VideoSource { width: 1920, height: 1080, ..v }));
+    let mut inputs = base(Some(VideoSource {
+        width: 1920,
+        height: 1080,
+        ..v
+    }));
     inputs.video_decoders = vec![dmabuf_decoder()];
     inputs.gpu.dmabuf_import = import;
     inputs
@@ -1146,7 +1261,9 @@ fn hevc10_inputs(import: Result<(), String>) -> PlaybackInputs {
 
 #[test]
 fn a_gpu_whose_probe_import_failed_plans_cpu_copy_with_the_vulkan_error() {
-    let inputs = hevc10_inputs(Err("vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE".into()));
+    let inputs = hevc10_inputs(Err(
+        "vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE".into(),
+    ));
     let planned = plan(&inputs, &[]);
     let rejected = planned
         .rejected
@@ -1249,7 +1366,9 @@ fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> Playbac
     inputs.video.as_mut().unwrap().width = width;
     inputs.video.as_mut().unwrap().height = height;
     inputs.video.as_mut().unwrap().frame_rate = 24.0;
-    inputs.video_decoders.push(decoder("software hevc", false, "hevc", &[8, 10, 12], 8192));
+    inputs
+        .video_decoders
+        .push(decoder("software hevc", false, "hevc", &[8, 10, 12], 8192));
     inputs
 }
 
