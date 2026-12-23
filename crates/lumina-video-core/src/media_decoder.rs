@@ -2334,9 +2334,6 @@ mod tests {
                 continue;
             };
             let code = text.split("\nmod tests {").next().unwrap_or("");
-            if !code.contains("Demuxer") && !code.contains(".demuxer") {
-                continue;
-            }
             let file = path.strip_prefix(&src).unwrap().with_extension("");
             let file = file.to_string_lossy().replace('\\', "/");
             let mut function = String::new();
@@ -2467,7 +2464,23 @@ mod tests {
         "packet_player::seek",
         "packet_player::switch_audio",
     ];
-    const FORWARDS_TO_A_PLAYER: [&str; 2] = ["player_builder::seek", "presented/player::restart"];
+    const COVERED_BY_TESTS_IN_THEIR_OWN_FILE: [&str; 2] =
+        ["decode_path::hand_over", "player::seek"];
+    const FORWARDS_TO_A_SEEK_LISTED_HERE: [&str; 7] = [
+        "player_builder::seek",
+        "presented/player::restart",
+        "decode_path::seek",
+        "video::seek",
+        "video_decoder::seek",
+        "audio_decoder::seek",
+        "audio_passthrough/thread::pump_loop",
+    ];
+    const REACHED_ONLY_THROUGH_THE_PLAYER_OR_LOGS_THE_REFUSAL: [&str; 2] = [
+        "frame_queue::process_decode_command",
+        "frame_queue::process_audio_command",
+    ];
+    const MOVES_A_CLOCK_NOT_A_STREAM: [&str; 1] = ["frame_scheduler::seek_at"];
+    const SEEKS_THE_PLATFORMS_OWN_PLAYER: [&str; 1] = ["macos_video::select_subtitle_track"];
     const ASKED_FOR_BY_THE_CLI: [&str; 2] = ["probe::read_rate", "probe::check"];
     const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 1] = ["ffmpeg_media::seek"];
 
@@ -2479,7 +2492,11 @@ mod tests {
             let exempt = COVERED_BY_THE_PACKET_PLAYER_TESTS
                 .iter()
                 .chain(&ASKED_FOR_BY_THE_CLI)
-                .chain(&FORWARDS_TO_A_PLAYER)
+                .chain(&COVERED_BY_TESTS_IN_THEIR_OWN_FILE)
+                .chain(&FORWARDS_TO_A_SEEK_LISTED_HERE)
+                .chain(&REACHED_ONLY_THROUGH_THE_PLAYER_OR_LOGS_THE_REFUSAL)
+                .chain(&MOVES_A_CLOCK_NOT_A_STREAM)
+                .chain(&SEEKS_THE_PLATFORMS_OWN_PLAYER)
                 .chain(&REFUSES_ON_A_LIVE_STREAM_ITSELF)
                 .any(|e| *e == site);
             if exempt {

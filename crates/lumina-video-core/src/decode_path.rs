@@ -323,9 +323,14 @@ mod tests {
         produced: u32,
         label: &'static str,
         seeks: Arc<AtomicU32>,
+        media: Option<crate::media_info::MediaInfoHandle>,
     }
 
     impl VideoDecoderBackend for Fake {
+        fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+            self.media.clone()
+        }
+
         fn open(_url: &str) -> Result<Self, VideoError> {
             Err(VideoError::Generic("unused".into()))
         }
@@ -364,6 +369,7 @@ mod tests {
             produced: 0,
             label,
             seeks: Arc::clone(seeks),
+            media: None,
         }
     }
 
@@ -393,6 +399,35 @@ mod tests {
     fn hw_factory(fail_after: Option<u32>, seeks: &Arc<AtomicU32>) -> DecoderFactory {
         let seeks = Arc::clone(seeks);
         Box::new(move |_| Ok(Box::new(fake("hardware", fail_after, &seeks))))
+    }
+
+    #[test]
+    fn software_takes_over_a_live_stream_without_a_seek() {
+        let seeks = Arc::new(AtomicU32::new(0));
+        let software = {
+            let seeks = Arc::clone(&seeks);
+            move |_| -> Result<Box<dyn VideoDecoderBackend + Send>, VideoError> {
+                let media = crate::media_info::MediaInfoHandle::new();
+                media.update(|m| m.live = true);
+                let mut decoder = fake("software", None, &seeks);
+                decoder.media = Some(media);
+                Ok(Box::new(decoder))
+            }
+        };
+        let mut d = FallbackDecoder::open(
+            &params(),
+            &Probe(Ok("hw".into())),
+            false,
+            Some(hw_factory(Some(3), &seeks)),
+            Box::new(software),
+        )
+        .unwrap();
+        let pts: Vec<_> = (0..6)
+            .map(|_| d.decode_next().unwrap().unwrap().pts)
+            .collect();
+        assert!(d.decode_path().is_software());
+        assert_eq!(seeks.load(Ordering::SeqCst), 0);
+        assert!(pts.windows(2).all(|w| w[1] > w[0]), "{pts:?}");
     }
 
     #[test]

@@ -1339,6 +1339,22 @@ mod tests {
     }
 
     #[test]
+    fn a_seek_the_stream_refuses_leaves_the_clock_alone() {
+        for (seek_refused, expected) in [(true, 0), (false, 9)] {
+            let info = MediaInfoHandle::new();
+            info.update(|m| m.seek_refused = seek_refused);
+            let mut player =
+                CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(Some(info), None)));
+            player.seek(Duration::from_secs(9));
+            assert_eq!(
+                player.position(),
+                Duration::from_secs(expected),
+                "seek refused: {seek_refused}"
+            );
+        }
+    }
+
+    #[test]
     fn with_decoder_keeps_media_info() {
         let info = MediaInfoHandle::new();
         info.update(|m| m.selected_audio = Some(3));
