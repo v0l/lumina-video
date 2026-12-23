@@ -90,7 +90,10 @@ pub struct StallWatch {
     last_packet: Duration,
     last_pts_us: Option<i64>,
     packets: u64,
+    frame: Duration,
     buffering: bool,
+    changed: Option<Duration>,
+    resumed: bool,
 }
 
 impl StallWatch {
@@ -100,12 +103,24 @@ impl StallWatch {
             last_packet: now,
             last_pts_us: None,
             packets: 0,
+            frame: Duration::ZERO,
             buffering: false,
+            changed: None,
+            resumed: false,
         }
     }
 
     pub fn set_target_duration(&mut self, target_duration_secs: Option<f64>) {
         self.spec_bound = stall_bound(target_duration_secs);
+    }
+
+    pub fn set_frame_interval(&mut self, frame: Duration) {
+        self.frame = frame;
+    }
+
+    fn settled(&self, now: Duration) -> bool {
+        self.changed
+            .is_none_or(|at| now.saturating_sub(at) >= self.frame)
     }
 
     pub fn bound(&self) -> Option<Duration> {
@@ -119,6 +134,9 @@ impl StallWatch {
     pub fn restart(&mut self, now: Duration) {
         *self = StallWatch {
             spec_bound: self.spec_bound,
+            frame: self.frame,
+            buffering: self.buffering,
+            changed: self.changed,
             ..StallWatch::new(now)
         };
     }
@@ -127,7 +145,21 @@ impl StallWatch {
         self.last_packet = now;
         self.last_pts_us = pts_us.or(self.last_pts_us);
         self.packets += 1;
-        std::mem::take(&mut self.buffering)
+        self.resumed = self.buffering;
+        self.recovered(now)
+    }
+
+    pub fn recovered(&mut self, now: Duration) -> bool {
+        if now.saturating_sub(self.last_packet) > self.frame {
+            self.resumed = false;
+        }
+        if !self.resumed || !self.settled(now) {
+            return false;
+        }
+        self.resumed = false;
+        self.buffering = false;
+        self.changed = Some(now);
+        true
     }
 
     fn describe(&self, now: Duration, position_secs: f64, buffered_ms: u64) -> String {
@@ -161,8 +193,9 @@ impl StallWatch {
         if self.buffering {
             return StallVerdict::Waiting;
         }
-        if buffered_ms == 0 {
+        if buffered_ms == 0 && idle > self.frame && self.settled(now) {
             self.buffering = true;
+            self.changed = Some(now);
             return StallVerdict::Buffering(self.describe(now, position_secs, buffered_ms));
         }
         StallVerdict::Flowing
@@ -289,6 +322,14 @@ impl<S: PacketSink> PacketPlayer<S> {
             info.best(crate::media_backend::StreamKind::Video)
                 .and_then(|v| v.frame_rate),
         );
+        let mut stall = StallWatch::new(Duration::ZERO);
+        if let Some(fps) = info
+            .best(crate::media_backend::StreamKind::Video)
+            .and_then(|v| v.frame_rate)
+            .filter(|f| f.is_finite() && *f > 0.0)
+        {
+            stall.set_frame_interval(Duration::from_secs_f32(1.0 / fps));
+        }
         PacketPlayer {
             demux: ReadAhead::spawn(inner),
             info,
@@ -306,7 +347,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             backlog_limit,
             clock_noted: false,
             silence: SilenceWatch::default(),
-            stall: StallWatch::new(Duration::ZERO),
+            stall,
             audio_packets: 0,
             started_at: std::time::Instant::now(),
             demux_done: false,
@@ -523,6 +564,9 @@ impl<S: PacketSink> PacketPlayer<S> {
             self.stall.hold(self.started_at.elapsed());
             return Ok(());
         }
+        if self.stall.recovered(self.started_at.elapsed()) {
+            self.note_flowing();
+        }
         self.share_clock();
         self.flush_video_queue()?;
         if let Some(a) = self.audio.as_mut() {
@@ -563,11 +607,23 @@ impl<S: PacketSink> PacketPlayer<S> {
 
     fn stall_packet(&mut self, packet: &Packet) {
         let at = packet_us(packet, self.packet_time_base(packet.stream), self.origin);
-        if self.stall.packet(self.started_at.elapsed(), at) {
-            self.events.push_back(PacketEvent::Buffering(false));
-            self.events
-                .push_back(PacketEvent::Note("stream data is flowing again".into()));
+        if self.stall.frame.is_zero() {
+            let us = crate::media_backend::ticks_to_us(
+                packet.duration,
+                self.packet_time_base(packet.stream),
+            );
+            self.stall
+                .set_frame_interval(Duration::from_micros(us.unwrap_or(0).max(0) as u64));
         }
+        if self.stall.packet(self.started_at.elapsed(), at) {
+            self.note_flowing();
+        }
+    }
+
+    fn note_flowing(&mut self) {
+        self.events.push_back(PacketEvent::Buffering(false));
+        self.events
+            .push_back(PacketEvent::Note("stream data is flowing again".into()));
     }
 
     fn buffered_ms(&self) -> u64 {
@@ -756,7 +812,31 @@ impl<S: PacketSink> PacketPlayer<S> {
         Ok(())
     }
 
-    pub fn switch_audio(&mut self, stream: usize, audio: PacketAudio) -> Result<(), String> {
+    pub fn audio_stream(&self) -> Option<usize> {
+        self.audio_stream
+    }
+
+    pub fn release_outputs(&mut self, with_sink: bool) {
+        self.audio = None;
+        if with_sink {
+            if let Some(mut s) = self.sink.take() {
+                s.close();
+            }
+        }
+    }
+
+    pub fn switch_audio(
+        &mut self,
+        stream: usize,
+        mut audio: PacketAudio,
+        sink: Option<S>,
+    ) -> Result<(), String> {
+        audio.set_origin(self.origin);
+        if let Some(mut s) = sink {
+            s.set_paused(self.paused);
+            self.sink = Some(s);
+            self.video_ended = false;
+        }
         let active: Vec<usize> = self
             .sink
             .iter()
@@ -777,6 +857,9 @@ impl<S: PacketSink> PacketPlayer<S> {
             self.clock.clear();
             self.clock_noted = false;
             self.audio_ended = false;
+            if self.demux_done {
+                self.end_of_stream()?;
+            }
             return Ok(());
         }
         let at = self.position_secs();
@@ -1267,7 +1350,7 @@ mod tests {
         let (d, seeks) = source_of(3, true);
         let log = Arc::new(Mutex::new(SinkLog::default()));
         let mut p = PacketPlayer::new(d, 0, Some(FakeSink(log.clone())), Some((1, audio())));
-        p.switch_audio(1, audio()).unwrap();
+        p.switch_audio(1, audio(), None).unwrap();
         let started = std::time::Instant::now();
         while log.lock().unwrap().offered.len() < 3 && started.elapsed() < Duration::from_secs(5) {
             p.poll().unwrap();
@@ -1471,6 +1554,68 @@ mod tests {
             None,
             "a wait with nothing buffered is a stall, not a sample"
         );
+    }
+
+    #[test]
+    fn an_empty_audio_ring_with_packets_still_arriving_never_flips_buffering() {
+        let mut w = StallWatch::new(Duration::ZERO);
+        w.set_frame_interval(Duration::from_millis(40));
+        let mut changes = 0;
+        for ms in 0..2_000u64 {
+            let now = Duration::from_millis(ms);
+            if ms % 20 == 0 && w.packet(now, Some(ms as i64 * 1_000)) {
+                changes += 1;
+            }
+            if matches!(w.starved(now, 0.0, 0), StallVerdict::Buffering(_)) {
+                changes += 1;
+            }
+        }
+        assert_eq!(changes, 0, "a packet came every 20 ms");
+    }
+
+    #[test]
+    fn buffering_never_reverses_within_one_frame_whatever_the_packet_gaps_are() {
+        const FRAME: u64 = 40;
+        for gap in 1..=130u64 {
+            for poll in [1, 7, 16, 40] {
+                let mut w = StallWatch::new(Duration::ZERO);
+                w.set_frame_interval(Duration::from_millis(FRAME));
+                let mut changes = Vec::new();
+                let mut read = 0;
+                for ms in (0..3_000u64).step_by(poll) {
+                    let now = Duration::from_millis(ms);
+                    if w.recovered(now) {
+                        changes.push(ms);
+                    }
+                    while read * gap <= ms {
+                        read += 1;
+                        if w.packet(now, None) {
+                            changes.push(ms);
+                        }
+                    }
+                    if matches!(w.starved(now, 0.0, 0), StallVerdict::Buffering(_)) {
+                        changes.push(ms);
+                    }
+                }
+                assert!(
+                    changes.windows(2).all(|c| c[1] - c[0] >= FRAME),
+                    "a packet every {gap} ms, polled every {poll} ms: {changes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_while_buffering_still_ends_the_buffering_on_the_next_packet() {
+        let mut w = StallWatch::new(Duration::ZERO);
+        let at = Duration::from_millis;
+        w.packet(at(0), Some(0));
+        assert!(matches!(
+            w.starved(at(50), 0.0, 0),
+            StallVerdict::Buffering(_)
+        ));
+        w.restart(at(60));
+        assert!(w.packet(at(120), Some(9_000_000)));
     }
 
     #[test]

@@ -496,6 +496,9 @@ mod absent {
         pub fn audio_reading(&self) -> Option<AudioReading> {
             match *self {}
         }
+        pub fn audio_output_changed(&mut self) {
+            match *self {}
+        }
         pub fn set_audio_preference(&mut self, _preference: OutputPreference) {
             match *self {}
         }
@@ -544,6 +547,9 @@ impl PresentedSession {
     }
     pub fn audio_reading(&self) -> Option<crate::player_api::AudioReading> {
         self.0.audio_reading()
+    }
+    pub fn audio_output_changed(&mut self) {
+        self.0.audio_output_changed()
     }
     pub fn set_audio_preference(&mut self, preference: OutputPreference) {
         self.0.set_audio_preference(preference)
@@ -700,13 +706,11 @@ impl PlayerConfig {
         }
         #[cfg(device_audio_backend)]
         if layer.audio_output.is_none() {
-            let history = b.audio_history.clone();
+            let policy = crate::audio_buffer::AudioBufferPolicy::from_history_file(
+                b.audio_history.as_deref(),
+            );
             player = player.with_audio_output(Box::new(move |decoder, handle| {
-                crate::packet_audio::PacketAudio::open_device(
-                    decoder,
-                    handle,
-                    &crate::audio_buffer::AudioBufferPolicy::from_history_file(history.as_deref()),
-                )
+                crate::packet_audio::PacketAudio::open_device(decoder, handle, &policy)
             }));
         }
         if let Some(clock) = layer.clock.clone() {

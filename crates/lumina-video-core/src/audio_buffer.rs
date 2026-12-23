@@ -83,6 +83,7 @@ pub struct Trial {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BufferHistory {
     pub devices: BTreeMap<String, Vec<Trial>>,
+    pub accepted: BTreeMap<String, (u32, u32)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -100,6 +101,7 @@ pub struct AudioBufferPolicy {
     pub callback_frames: Arc<AtomicUsize>,
     pub refusals: Arc<Mutex<BTreeMap<String, Refusals>>>,
     pub server_floor: Option<u32>,
+    pub ring_frames: Option<u32>,
     pub learned: Arc<Mutex<BufferHistory>>,
 }
 
@@ -359,7 +361,10 @@ pub fn plan_hosted(
         )));
         return out;
     };
-    let (min, max) = match refusals.accepted_range {
+    let accepted = refusals
+        .accepted_range
+        .or_else(|| history.accepted.get(device).copied());
+    let (min, max) = match accepted {
         Some((lo, hi)) => (reported_min.max(lo), reported_max.min(hi)),
         None => (reported_min, reported_max),
     };
@@ -425,6 +430,13 @@ impl AudioBufferPolicy {
         }
     }
 
+    pub fn with_ring_frames(&self, frames: u32) -> Self {
+        Self {
+            ring_frames: Some(frames),
+            ..self.clone()
+        }
+    }
+
     pub fn merged_history(&self) -> BufferHistory {
         let mut all = self.history.clone();
         let learned = self.learned.lock().unwrap_or_else(|e| e.into_inner());
@@ -434,6 +446,12 @@ impl AudioBufferPolicy {
                 .or_default()
                 .extend(trials.iter().copied());
         }
+        all.accepted.extend(
+            learned
+                .accepted
+                .iter()
+                .map(|(device, range)| (device.clone(), *range)),
+        );
         all
     }
 
@@ -449,6 +467,10 @@ impl AudioBufferPolicy {
             .entry(device.to_string())
             .or_default()
             .push(Trial { frames, underruns });
+        self.save();
+    }
+
+    fn save(&self) {
         if let Some(path) = &self.history_path {
             if let Err(e) = save_history(path, &self.merged_history()) {
                 tracing::warn!("audio buffer history not saved: {e}");
@@ -497,9 +519,13 @@ impl AudioBufferPolicy {
     }
 
     pub fn plan_for(&self, device: &str, range: Option<(u32, u32)>) -> Vec<BufferDecision> {
+        let fillable = |(min, max): (u32, u32)| match self.ring_frames {
+            Some(ring) => (min, max.min(ring.max(min))),
+            None => (min, max),
+        };
         plan_hosted(
             device,
-            range,
+            range.map(fillable),
             &self.merged_history(),
             &self.refusals_of(device),
             self.server_floor,
@@ -508,11 +534,19 @@ impl AudioBufferPolicy {
 
     pub fn describe_plan(&self, device: &str, range: Option<(u32, u32)>) -> Vec<String> {
         let refusals = self.refusals_of(device);
-        let mut lines: Vec<String> = self
-            .plan_for(device, range)
-            .iter()
+        let plan = self.plan_for(device, range);
+        let mut lines: Vec<String> = plan
+            .first()
             .map(|d| format!("{:?}: {}", d.choice, d.reason))
+            .into_iter()
             .collect();
+        if let [_, next, ..] = plan.as_slice() {
+            let rest: Vec<String> = plan[1..]
+                .iter()
+                .map(|d| format!("{:?}", d.choice))
+                .collect();
+            lines.push(format!("then {}: {}", rest.join(", "), next.reason));
+        }
         for (frames, why) in &refusals.sizes {
             lines.push(format!("rejected Fixed({frames}): {why}"));
         }
@@ -530,6 +564,13 @@ impl AudioBufferPolicy {
         }
         if let Some(range) = accepted_range_in(error) {
             entry.accepted_range = Some(range);
+            drop(all);
+            self.learned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .accepted
+                .insert(device.to_string(), range);
+            self.save();
         }
     }
 
@@ -596,6 +637,8 @@ pub fn decide(device: &str, range: Option<(u32, u32)>, history: &BufferHistory) 
     }
 }
 
+const ACCEPTED_RANGE: &str = "accepted";
+
 pub fn parse_history(text: &str) -> BufferHistory {
     let mut history = BufferHistory::default();
     for line in text.lines() {
@@ -604,6 +647,12 @@ pub fn parse_history(text: &str) -> BufferHistory {
         else {
             continue;
         };
+        if frames == ACCEPTED_RANGE {
+            if let Some(range) = accepted_range_in(&format!("supported range {under}")) {
+                history.accepted.insert(device.to_string(), range);
+            }
+            continue;
+        }
         let (Ok(frames), Ok(underruns)) = (frames.parse(), under.parse()) else {
             continue;
         };
@@ -622,6 +671,9 @@ pub fn render_history(history: &BufferHistory) -> String {
         for t in trials {
             out.push_str(&format!("{device}\t{}\t{}\n", t.frames, t.underruns));
         }
+    }
+    for (device, (min, max)) in &history.accepted {
+        out.push_str(&format!("{device}\t{ACCEPTED_RANGE}\t{min}..={max}\n"));
     }
     out
 }
@@ -1057,6 +1109,37 @@ mod tests {
         assert!(lines
             .iter()
             .any(|l| l.contains("rejected Fixed(2)") && l.contains("128..=256")));
+    }
+
+    #[test]
+    fn the_c4_device_plan_never_lists_a_buffer_the_ring_cannot_fill() {
+        let ring_frames = 24_000;
+        let policy = AudioBufferPolicy::default().with_ring_frames(ring_frames);
+        let reported = Some((2, 137_438_954));
+        for d in policy.plan_for("tv", reported) {
+            if let BufferChoice::Fixed(frames) = d.choice {
+                assert!(frames <= ring_frames, "{d:?}");
+            }
+        }
+        let lines = policy.describe_plan("tv", reported);
+        assert!(lines.len() <= 3, "{lines:?}");
+    }
+
+    #[test]
+    fn a_second_open_starts_inside_the_range_the_device_gave_the_first_time() {
+        let file = std::env::temp_dir().join(format!("lumina-accepted-{}", std::process::id()));
+        let policy = AudioBufferPolicy::from_history_file(Some(&file));
+        policy.note_refused(
+            "tv reopened",
+            2,
+            "Buffer size 2 is not in the supported range 128..=256",
+        );
+        let next = AudioBufferPolicy::from_history_file(Some(&file));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(
+            next.choose("tv reopened", Some((2, 137_438_954))).choice,
+            BufferChoice::Fixed(128)
+        );
     }
 
     #[test]

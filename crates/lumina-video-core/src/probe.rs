@@ -511,7 +511,7 @@ pub struct Probed {
     pub notes: Vec<String>,
 }
 
-fn url_of(source: &str) -> String {
+pub(crate) fn url_of(source: &str) -> String {
     if source.contains("://") {
         source.to_string()
     } else {
@@ -853,6 +853,80 @@ pub struct CheckOptions {
     pub software: bool,
     pub pause_for: Option<f64>,
     pub prepared: bool,
+    pub switch_audio: Option<AudioSwitch>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AudioSwitch {
+    pub after_secs: f64,
+    pub track: Option<i64>,
+}
+
+pub fn next_audio_track(ids: &[i64], playing: Option<usize>) -> Option<i64> {
+    let next = playing.map_or(0, |at| (at + 1) % ids.len().max(1));
+    ids.get(next).copied().filter(|_| Some(next) != playing)
+}
+
+struct SwitchWalk {
+    asked: Option<AudioSwitch>,
+    before: Value,
+    to: Option<i64>,
+}
+
+impl SwitchWalk {
+    fn new(asked: Option<AudioSwitch>) -> Self {
+        Self {
+            asked,
+            before: Value::Null,
+            to: None,
+        }
+    }
+
+    fn reading(player: &crate::player::CorePlayer) -> Value {
+        let handle = player.audio_handle();
+        json!({
+            "track": player.media_info().selected_audio,
+            "route": if handle.volume_applies() { "DevicePcm" } else { "DeviceBitstream" },
+            "codec": handle.status().codec,
+            "position_s": handle.position().as_secs_f64(),
+            "underruns": player.sync_metrics_snapshot().underrun_count,
+        })
+    }
+
+    fn step(&mut self, player: &mut crate::player::CorePlayer, played: Duration) {
+        let Some(asked) = self.asked.take_if(|a| played.as_secs_f64() >= a.after_secs) else {
+            return;
+        };
+        self.before = Self::reading(player);
+        let info = player.media_info();
+        let ids: Vec<i64> = info
+            .audio_tracks
+            .iter()
+            .map(|t| i64::from(t.index))
+            .collect();
+        let playing = info
+            .audio_tracks
+            .iter()
+            .position(|t| Some(t.index) == info.selected_audio);
+        self.to = asked
+            .track
+            .or_else(|| next_audio_track(&ids, playing))
+            .filter(|t| ids.contains(t));
+        if let Some(to) = self.to.and_then(|t| u32::try_from(t).ok()) {
+            player.select_audio_track(to);
+        }
+    }
+
+    fn json(&self, player: &crate::player::CorePlayer) -> Value {
+        if self.before.is_null() {
+            return Value::Null;
+        }
+        json!({
+            "asked_for_track": self.to,
+            "before": self.before,
+            "after": Self::reading(player),
+        })
+    }
 }
 
 enum PausePhase {
@@ -1284,8 +1358,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut tap_window = Vec::new();
     let mut tap_info = crate::audio_tap::TapInfo::default();
     let mut pause_state = PauseWalk::new(options.pause_for);
+    let mut switch_state = SwitchWalk::new(options.switch_audio.clone());
     while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
         pause_state.step(&mut player, play_start.elapsed());
+        switch_state.step(&mut player, play_start.elapsed());
         if pause_state.holding() {
             std::thread::sleep(Duration::from_millis(2));
             continue;
@@ -1510,6 +1586,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                     "dropped": tap_info.dropped,
                 },
             },
+            "audio_switch": switch_state.json(&player),
             "ten_bit_in_half_float_planes": renderer.ten_bit_in_half_float_planes(),
             "frames_imported_zero_copy": zero_copy_frames,
             "frames_copied_through_cpu": copied_frames,

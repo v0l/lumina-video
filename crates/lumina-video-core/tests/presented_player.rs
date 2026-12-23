@@ -117,7 +117,7 @@ fn packets_from(start: Duration, count: usize) -> Vec<(usize, i64, bool)> {
     let mut out = Vec::new();
     for i in 0..count {
         let pts = base + i as i64 * 40_000;
-        out.push((0, pts, i == 0));
+        out.push((0, pts, i % 5 == 0));
         out.push((1, pts, true));
     }
     out
@@ -125,6 +125,8 @@ fn packets_from(start: Duration, count: usize) -> Vec<(usize, i64, bool)> {
 
 struct FakeDemux {
     info: ContainerInfo,
+    opened: std::time::Instant,
+    audio: usize,
     packets: Vec<(usize, i64, bool)>,
     at: usize,
     seeks: Arc<Mutex<Vec<Duration>>>,
@@ -149,10 +151,14 @@ impl Demuxer for FakeDemux {
                 Duration::from_micros(self.packets.last().map_or(0, |p| p.1 as u64 + 40_000));
             self.packets.extend(packets_from(next, self.count));
         }
+        if let (false, Some((_, pts, _))) = (self.can_seek(), self.packets.get(self.at)) {
+            let sent = Duration::from_micros(*pts as u64).saturating_sub(self.info.origin());
+            std::thread::sleep(sent.saturating_sub(self.opened.elapsed()));
+        }
         let p = self
             .packets
             .get(self.at)
-            .map(|(s, pts, key)| packet(*s, *pts, *key));
+            .map(|(s, pts, key)| packet(if *s == 0 { 0 } else { self.audio }, *pts, *key));
         self.at += 1;
         Ok(p)
     }
@@ -162,8 +168,17 @@ impl Demuxer for FakeDemux {
         self.at = 0;
         Ok(())
     }
-    fn set_active_streams(&mut self, _streams: &[usize]) -> Result<(), MediaError> {
+    fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
+        self.audio = self
+            .info
+            .streams_of(StreamKind::Audio)
+            .map(|s| s.index)
+            .find(|i| streams.contains(i))
+            .unwrap_or(self.audio);
         Ok(())
+    }
+    fn can_seek(&self) -> bool {
+        self.info.duration.is_some()
     }
 }
 
@@ -181,7 +196,9 @@ impl DemuxerProvider for FakeOpener {
     fn open(&self, _url: &str) -> Result<Box<dyn Demuxer>, MediaError> {
         Ok(Box::new(FakeDemux {
             info: self.info.clone(),
-            packets: packets_from(Duration::ZERO, self.count),
+            opened: std::time::Instant::now(),
+            audio: 1,
+            packets: packets_from(self.info.origin(), self.count),
             at: 0,
             seeks: self.seeks.clone(),
             count: self.count,
@@ -1313,4 +1330,423 @@ fn a_source_that_never_returns_ends_with_the_stall_reason() {
         events.iter().rev().take(4).collect::<Vec<_>>(),
         p.log()
     );
+}
+
+#[derive(Default)]
+struct PipelineLog {
+    loaded: bool,
+    joined: bool,
+    audio_codecs: Vec<String>,
+    fed: Vec<(String, i64)>,
+}
+
+struct OnePipeline {
+    inner: Arc<dyn hwmedia::Backend>,
+    log: Arc<Mutex<PipelineLog>>,
+    refuse: Vec<&'static str>,
+}
+
+struct Joined {
+    inner: Box<dyn hwmedia::PresentedInstance>,
+    log: Arc<Mutex<PipelineLog>>,
+    audio: Option<String>,
+}
+
+impl hwmedia::Instance for Joined {
+    type Input = hwmedia::Chunk;
+    type Output = hwmedia::PresentEvent;
+
+    fn submit(
+        &mut self,
+        input: hwmedia::Chunk,
+    ) -> Result<(), hwmedia::SubmitError<hwmedia::Chunk>> {
+        let pts = input.pts_us;
+        self.inner.submit(input)?;
+        let mut log = self.log.lock().unwrap();
+        match &self.audio {
+            Some(codec) => log.fed.push((codec.clone(), pts)),
+            None => log.loaded = true,
+        }
+        Ok(())
+    }
+    fn poll(&mut self) -> Option<hwmedia::Event<hwmedia::PresentEvent>> {
+        self.inner.poll()
+    }
+    fn flush(&mut self) -> hwmedia::Result<hwmedia::FlushId> {
+        self.inner.flush()
+    }
+    fn reset(&mut self) -> hwmedia::Result<()> {
+        self.inner.reset()
+    }
+    fn close(&mut self) {
+        self.inner.close()
+    }
+}
+
+impl hwmedia::PresentedInstance for Joined {
+    fn target(&self) -> &PresentTarget {
+        self.inner.target()
+    }
+    fn set_target(&mut self, target: PresentTarget) -> hwmedia::Result<()> {
+        self.inner.set_target(target)
+    }
+}
+
+impl hwmedia::Backend for OnePipeline {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+    fn open_presented_video_decoder(
+        &self,
+        config: hwmedia::PresentedVideoDecoderConfig,
+    ) -> hwmedia::Result<Box<hwmedia::PresentedVideoDecoder>> {
+        let inner = self.inner.open_presented_video_decoder(config)?;
+        let mut log = self.log.lock().unwrap();
+        log.loaded = false;
+        log.joined = false;
+        Ok(Box::new(Joined {
+            inner,
+            log: self.log.clone(),
+            audio: None,
+        }))
+    }
+    fn open_presented_audio_decoder(
+        &self,
+        config: hwmedia::PresentedAudioDecoderConfig,
+    ) -> hwmedia::Result<Box<hwmedia::PresentedAudioDecoder>> {
+        let codec = config.decoder.codec.name().to_string();
+        let mut log = self.log.lock().unwrap();
+        if log.loaded || log.joined {
+            return Err(hwmedia::Error::invalid_state(
+                "open the audio decoder before the first video chunk",
+            ));
+        }
+        if self.refuse.contains(&codec.as_str()) {
+            return Err(hwmedia::Error::invalid_state("the TV refused it"));
+        }
+        let inner = self.inner.open_presented_audio_decoder(config)?;
+        log.joined = true;
+        log.audio_codecs.push(codec.clone());
+        Ok(Box::new(Joined {
+            inner,
+            log: self.log.clone(),
+            audio: Some(codec),
+        }))
+    }
+}
+
+struct RouteRig {
+    player: PresentedPlayer,
+    pipeline: Arc<Mutex<PipelineLog>>,
+    device_opens: Arc<std::sync::atomic::AtomicU32>,
+    sound: Arc<Mutex<hwmedia::webos::device::SoundOutput>>,
+}
+
+const SATIP_ORIGIN: Duration = Duration::from_secs(40_000);
+
+fn satip_channel(live: bool) -> ContainerInfo {
+    let mut info = media("hevc", "mp2");
+    info.streams.push(stream(2, StreamKind::Audio, "ac3"));
+    info.streams.push(stream(3, StreamKind::Audio, "dts"));
+    info.streams[2].default = false;
+    info.streams[2].language = Some("fra".into());
+    info.streams[3].default = false;
+    info.streams[3].language = Some("deu".into());
+    if live {
+        info.duration = None;
+        for s in &mut info.streams {
+            s.start_time = Some(SATIP_ORIGIN);
+        }
+    }
+    info
+}
+
+fn route_rig(entries: Vec<CodecCaps>, live: bool, refuse: Vec<&'static str>) -> RouteRig {
+    let mut caps = tv_caps(true);
+    caps.entries.extend(entries);
+    let pipeline = Arc::new(Mutex::new(PipelineLog::default()));
+    let device_opens = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let counted = device_opens.clone();
+    let output = Arc::new(Mutex::new(hwmedia::webos::device::SoundOutput::Arc));
+    let read = output.clone();
+    let player = PresentedPlayer::new(
+        Arc::new(OnePipeline {
+            inner: FakeBackend::shared(Script::new(caps)),
+            log: pipeline.clone(),
+            refuse,
+        }),
+        Arc::new(FakeOpener {
+            info: satip_channel(live),
+            seeks: Arc::new(Mutex::new(Vec::new())),
+            count: 2_000,
+            slow: None,
+        }),
+        Arc::new(FakeDecoders),
+        Some("window-1".into()),
+        (1920, 1080),
+    )
+    .with_audio_output(Box::new(move |decoder, handle: AudioHandle| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(PacketAudio::open_null(decoder, handle, 1.0))
+    }))
+    .with_sound(Arc::new(move || {
+        let now = read.lock().unwrap().clone();
+        sound(now)()
+    }));
+    RouteRig {
+        player,
+        pipeline,
+        device_opens,
+        sound: output,
+    }
+}
+
+impl RouteRig {
+    fn device_opens(&self) -> u32 {
+        self.device_opens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn play_on(&mut self, secs: f64) -> Vec<PlayerEvent> {
+        let from = std::cell::Cell::new(None);
+        run_until(&mut self.player, |e| match e {
+            PlayerEvent::Position(s) => {
+                let first = from.get().unwrap_or(*s);
+                from.set(Some(first));
+                *s >= first + secs
+            }
+            PlayerEvent::Failed(_) => true,
+            _ => false,
+        })
+    }
+
+    fn last_fed(&self) -> Option<(String, i64)> {
+        self.pipeline.lock().unwrap().fed.last().cloned()
+    }
+}
+
+fn buffering_changes(events: &[PlayerEvent]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, PlayerEvent::Buffering(_)))
+        .count()
+}
+
+fn selected_track(events: &[PlayerEvent]) -> Option<i64> {
+    events.iter().rev().find_map(|e| match e {
+        PlayerEvent::Tracks(t) => t.iter().find(|t| t.selected).map(|t| t.id),
+        _ => None,
+    })
+}
+
+#[test]
+fn switching_the_audio_track_of_a_live_channel_stays_on_the_tv_pipeline() {
+    let mut rig = route_rig(vec![pcm_entry()], true, vec![]);
+    rig.player.start("satip://channel", 0).unwrap();
+    rig.play_on(0.3);
+    rig.player.set_audio(2);
+    let fed_before = rig.pipeline.lock().unwrap().fed.len();
+    let events = rig.play_on(0.6);
+    assert_eq!(
+        rig.device_opens(),
+        0,
+        "the switch opened the audio device: {:?}",
+        rig.player.log()
+    );
+    assert_eq!(selected_track(&events), Some(2), "{events:?}");
+    let route = rig.player.sync_route().expect("still playing");
+    assert_eq!(route.clocks(), 1, "{route:?}");
+    let first = rig.pipeline.lock().unwrap().fed[fed_before].1;
+    assert!(
+        (0..60_000_000).contains(&first),
+        "the new track is stamped from the channel's origin, not {first} us"
+    );
+    assert!(
+        rig.player.reading().feed.unwrap().position_secs > 0.6,
+        "the audio clock advances"
+    );
+    assert!(buffering_changes(&events) <= 1, "{events:?}");
+}
+
+#[test]
+fn a_track_the_plan_passes_through_becomes_a_bitstream_and_goes_back_to_pcm() {
+    let mut rig = route_rig(vec![pcm_entry(), bitstream_entry("ac3", 6)], true, vec![]);
+    rig.player.start("satip://channel", 0).unwrap();
+    rig.play_on(0.2);
+    for (track, codec) in [(2, "ac3"), (1, "pcm_s16le"), (2, "ac3")] {
+        rig.player.set_audio(track);
+        let events = rig.play_on(0.3);
+        assert_eq!(rig.last_fed().unwrap().0, codec, "{:?}", rig.player.log());
+        assert_eq!(selected_track(&events), Some(track));
+        assert_eq!(rig.player.passes_audio_through(), codec == "ac3");
+        assert_eq!(rig.device_opens(), 0);
+    }
+}
+
+#[test]
+fn a_track_that_cannot_be_played_leaves_the_playing_track_alone_and_says_why() {
+    let mut rig = route_rig(vec![pcm_entry()], true, vec![]);
+    rig.player.start("satip://channel", 0).unwrap();
+    rig.play_on(0.2);
+    let opened = rig.pipeline.lock().unwrap().audio_codecs.len();
+    rig.player.set_audio(3);
+    let events = rig.play_on(0.2);
+    assert!(
+        !events.iter().any(|e| matches!(e, PlayerEvent::Failed(_))),
+        "{events:?}"
+    );
+    assert_eq!(selected_track(&events), Some(1));
+    assert_eq!(rig.pipeline.lock().unwrap().audio_codecs.len(), opened);
+    assert!(
+        rig.player.log().iter().any(|l| l.contains("DTS")),
+        "{:?}",
+        rig.player.log()
+    );
+}
+
+#[test]
+fn a_bitstream_the_tv_refuses_is_replanned_to_pcm_with_the_reason() {
+    let mut rig = route_rig(
+        vec![pcm_entry(), bitstream_entry("ac3", 6)],
+        true,
+        vec!["ac3"],
+    );
+    rig.player.start("satip://channel", 0).unwrap();
+    rig.player.set_audio(2);
+    rig.play_on(0.2);
+    assert_eq!(rig.last_fed().unwrap().0, "pcm_s16le");
+    assert_eq!(rig.device_opens(), 0);
+    let tried = rig.player.reading().presented.unwrap().audio_plan.tried;
+    assert!(
+        tried.iter().any(|t| t.contains("the TV refused it")),
+        "{tried:?}"
+    );
+}
+
+#[test]
+fn the_headless_check_switches_the_track_and_prints_the_route_before_and_after() {
+    use lumina_video_core::player_builder::PresentedLayer;
+    use lumina_video_core::presented::check_presented;
+    use lumina_video_core::probe::{AudioSwitch, ProbeOptions};
+    let mut caps = tv_caps(true);
+    caps.entries
+        .extend([pcm_entry(), bitstream_entry("ac3", 6)]);
+    let layer = PresentedLayer::new(FakeBackend::shared(Script::new(caps)), (1920, 1080))
+        .with_window("window-1")
+        .with_media(
+            Arc::new(FakeOpener {
+                info: satip_channel(true),
+                seeks: Arc::new(Mutex::new(Vec::new())),
+                count: 2_000,
+                slow: None,
+            }),
+            Arc::new(FakeDecoders),
+        )
+        .with_sound(c4_earc());
+    let check = |track| {
+        check_presented(
+            "satip://channel",
+            &ProbeOptions::default(),
+            0.8,
+            Some(&AudioSwitch {
+                after_secs: 0.3,
+                track,
+            }),
+            layer.clone(),
+        )
+    };
+    let j = check(None).unwrap().json;
+    assert_eq!(j["played"]["track"], 1, "{j:#}");
+    assert_eq!(j["played"]["route"], "PlatformPcm", "{j:#}");
+    assert_eq!(j["played_after_switch"]["track"], 2, "{j:#}");
+    assert_eq!(j["played_after_switch"]["route"], "PlatformBitstream");
+    assert_eq!(j["played_after_switch"]["buffering_changes"], 0);
+    assert!(j["failure"].is_null(), "{j:#}");
+    let refused = check(Some(9)).err().unwrap();
+    assert!(refused.contains("no audio track to switch to"), "{refused}");
+}
+
+#[test]
+fn every_way_to_reopen_the_audio_keeps_the_planned_route() {
+    use lumina_video_core::audio_policy::OutputPreference;
+    use lumina_video_core::presented::AudioRoute;
+    type Trigger = (&'static str, bool, fn(&mut RouteRig));
+    let triggers: Vec<Trigger> = vec![
+        ("open", true, |_| {}),
+        ("track switch and back", true, |r| {
+            r.player.set_audio(1);
+            r.play_on(0.05);
+            r.player.set_audio(2);
+        }),
+        ("preference change and back", true, |r| {
+            r.player.set_audio_preference(OutputPreference::PreferPcm);
+            r.play_on(0.05);
+            r.player.set_audio_preference(OutputPreference::Auto);
+        }),
+        ("output change and back", true, |r| {
+            let was = std::mem::replace(
+                &mut *r.sound.lock().unwrap(),
+                hwmedia::webos::device::SoundOutput::TvSpeaker,
+            );
+            r.player.audio_output_changed();
+            assert!(!r.player.passes_audio_through());
+            *r.sound.lock().unwrap() = was;
+            r.player.audio_output_changed();
+        }),
+        ("pause and resume", true, |r| {
+            r.player.toggle_pause();
+            r.player.poll();
+            r.player.toggle_pause();
+        }),
+        ("track switch while paused", true, |r| {
+            r.player.toggle_pause();
+            r.player.set_audio(1);
+            r.player.set_audio(2);
+            r.player.toggle_pause();
+        }),
+        ("seek", false, |r| r.player.seek_to(20.0)),
+        ("live reconnect or variant switch", true, |r| {
+            r.player.start("satip://channel", 0).unwrap();
+            r.player.set_audio(2);
+        }),
+    ];
+    let routes = [
+        (AudioRoute::PlatformPcm, vec![pcm_entry()]),
+        (
+            AudioRoute::PlatformBitstream,
+            vec![pcm_entry(), bitstream_entry("ac3", 6)],
+        ),
+        (AudioRoute::DevicePcm, vec![]),
+    ];
+    for (route, entries) in routes {
+        for (name, live, trigger) in &triggers {
+            let what = format!("{name} on {route:?}");
+            let mut rig = route_rig(entries.clone(), *live, vec![]);
+            rig.player.start("satip://channel", 0).unwrap();
+            rig.player.set_audio(2);
+            rig.play_on(0.05);
+            assert_eq!(rig.player.audio_route(), Some(route), "before {what}");
+            trigger(&mut rig);
+            let events = rig.play_on(0.1);
+            assert!(
+                !events.iter().any(|e| matches!(e, PlayerEvent::Failed(_))),
+                "{what}: {events:?}"
+            );
+            assert_eq!(rig.player.audio_route(), Some(route), "after {what}");
+            assert_eq!(
+                rig.device_opens() > 0,
+                route == AudioRoute::DevicePcm,
+                "{what}: {:?}",
+                rig.player.log()
+            );
+            let fed = rig.last_fed().map(|f| f.0);
+            match route {
+                AudioRoute::PlatformPcm => assert_eq!(fed.as_deref(), Some("pcm_s16le")),
+                AudioRoute::PlatformBitstream => assert_eq!(fed.as_deref(), Some("ac3")),
+                AudioRoute::DevicePcm => assert_eq!(fed, None),
+            }
+        }
+    }
 }

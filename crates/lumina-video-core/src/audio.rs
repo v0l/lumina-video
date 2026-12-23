@@ -1296,6 +1296,8 @@ mod cpal_impl {
                     device_channels,
                 )
             }));
+            let ring_frames = ring_config.capacity_samples / usize::from(device_channels.max(1));
+            let policy = &policy.with_ring_frames(u32::try_from(ring_frames).unwrap_or(u32::MAX));
             let handle = external_handle.unwrap_or_default();
             handle.set_available(true);
             handle.set_output_name(Some(device_name.clone()));

@@ -16,7 +16,8 @@ use crate::read_ahead::READ_AHEAD_BYTES;
 use hwmedia::{Backend, ClockOwner, Codec, Media, PresentTarget, PresentedVideoDecoderConfig};
 
 use super::ndl_sink::{FeedMode, NdlSink};
-use super::platform_pcm::PlatformPcm;
+use super::options::AudioPlanning;
+use super::platform_pcm::{offered_audio, PlatformPcm, PLATFORM_PCM_CODEC};
 use super::seam::VideoSeam;
 use super::{PresentedReading, VideoPlane, VideoRect};
 use crate::player_api::{Aspect, AudioReading, PipelineReading, PlayerEvent, Track};
@@ -43,6 +44,28 @@ impl SyncRoute {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioRoute {
+    PlatformPcm,
+    PlatformBitstream,
+    DevicePcm,
+}
+
+type OpenVideo = (VideoSeam, Box<hwmedia::PresentedVideoDecoder>);
+
+struct OpenedAudio {
+    stream: StreamInfo,
+    audio: PacketAudio,
+    route: AudioRoute,
+    instead_of: Option<String>,
+}
+
+struct OpenedRoute {
+    sink: Option<NdlSink>,
+    audio: Option<OpenedAudio>,
+    plan: AudioPlanReading,
+}
+
 const SLOW_POLL: std::time::Duration = std::time::Duration::from_millis(30);
 const SLOW_POLL_LOG_LIMIT: u32 = 120;
 
@@ -66,7 +89,6 @@ pub struct PresentedPlayer {
     demuxer: Arc<dyn DemuxerProvider>,
     decoders: Arc<dyn AudioDecoderProvider>,
     preference: OutputPreference,
-    current_url: Option<String>,
     output: Option<AudioOutputFactory>,
     window: Option<String>,
     rect: VideoRect,
@@ -79,8 +101,8 @@ pub struct PresentedPlayer {
     watch: Arc<std::sync::Mutex<VideoRect>>,
     plane: Option<Box<dyn VideoPlane>>,
     clock: Clock,
-    platform_audio: std::cell::Cell<bool>,
-    passthrough: std::cell::Cell<bool>,
+    route: Option<AudioRoute>,
+    wanted_audio: Option<usize>,
     slow_polls: u32,
     sound: super::sound_output::SoundSource,
 }
@@ -98,7 +120,6 @@ impl PresentedPlayer {
             demuxer,
             decoders,
             preference: OutputPreference::default(),
-            current_url: None,
             output: None,
             window,
             rect: VideoRect::full(screen),
@@ -111,8 +132,8 @@ impl PresentedPlayer {
             watch: Arc::new(std::sync::Mutex::new(VideoRect::full(screen))),
             plane: None,
             clock: monotonic(),
-            platform_audio: std::cell::Cell::new(false),
-            passthrough: std::cell::Cell::new(false),
+            route: None,
+            wanted_audio: None,
             slow_polls: 0,
             sound: Arc::new(|| {
                 crate::audio_passthrough::PlatformOutput::Unread(
@@ -146,7 +167,10 @@ impl PresentedPlayer {
         Some(SyncRoute {
             audio: p.audio().is_some(),
             video: p.sink().is_some(),
-            platform_owns_the_clock: self.platform_audio.get(),
+            platform_owns_the_clock: matches!(
+                self.route,
+                Some(AudioRoute::PlatformPcm | AudioRoute::PlatformBitstream)
+            ),
             feed: p.sink().map(|s| s.mode()),
         })
     }
@@ -157,7 +181,16 @@ impl PresentedPlayer {
     }
 
     pub fn passes_audio_through(&self) -> bool {
-        self.open.is_some() && self.passthrough.get()
+        self.audio_route() == Some(AudioRoute::PlatformBitstream)
+    }
+
+    pub fn audio_route(&self) -> Option<AudioRoute> {
+        self.open.as_ref()?.audio()?;
+        self.route
+    }
+
+    pub fn audio_output_changed(&mut self) {
+        self.replan_audio("the sound output changed", true);
     }
 
     pub fn video_target(&self) -> Option<PresentTarget> {
@@ -186,19 +219,83 @@ impl PresentedPlayer {
         super::options::video_codec_or_refusal(&self.backend, video, has_audio)
     }
 
-    fn open_planned_audio(
-        &self,
-        info: &ContainerInfo,
-    ) -> Result<(Option<StreamInfo>, Option<PacketAudio>, AudioPlanReading), String> {
-        let Some(planning) = super::options::plan_tracks(
+    fn plan_audio(&self, info: &ContainerInfo, wanted: Option<usize>) -> Option<AudioPlanning> {
+        let mut planning = super::options::plan_tracks(
             &self.backend,
             self.decoders.as_ref(),
             info,
             self.preference,
             &(self.sound)(),
-        ) else {
-            return Ok((None, None, AudioPlanReading::default()));
+        )?;
+        if let Some(wanted) = wanted {
+            planning
+                .candidates
+                .sort_by_key(|c| c.track as usize != wanted);
+        }
+        Some(planning)
+    }
+
+    fn open_video(&self, info: &ContainerInfo) -> Result<Option<OpenVideo>, String> {
+        let Some(v) = info.best(StreamKind::Video) else {
+            return Ok(None);
         };
+        let seam = VideoSeam::new(v, info.origin());
+        let decoder = self
+            .backend
+            .open_presented_video_decoder(PresentedVideoDecoderConfig {
+                decoder: seam.config().clone(),
+                target: layer(&self.window, self.rect),
+                clock: ClockOwner::Platform,
+            })
+            .map_err(|e| e.to_string())?;
+        if let Some(why) = hwmedia::webos::last_starfish_refusal() {
+            tracing::warn!(
+                "presented: the Starfish video pipeline was refused, using NDL direct: {why}"
+            );
+        }
+        Ok(Some((seam, decoder)))
+    }
+
+    fn open_route(
+        &self,
+        info: &ContainerInfo,
+        planning: Option<&AudioPlanning>,
+        with_video: bool,
+    ) -> Result<OpenedRoute, String> {
+        let video = if with_video {
+            self.open_video(info)?
+        } else {
+            None
+        };
+        let (audio, plan) = match planning {
+            Some(planning) => {
+                let (audio, plan) = self.open_planned_audio(info, planning)?;
+                (Some(audio), plan)
+            }
+            None => (None, AudioPlanReading::default()),
+        };
+        let mode = match audio.as_ref().map(|a| a.route) {
+            None => FeedMode::Inline,
+            Some(AudioRoute::DevicePcm) => FeedMode::AppPaced,
+            Some(AudioRoute::PlatformPcm | AudioRoute::PlatformBitstream) => {
+                FeedMode::PlatformPaced
+            }
+        };
+        let frame_us = info
+            .best(StreamKind::Video)
+            .and_then(|v| v.frame_rate)
+            .filter(|r| *r > 0.0)
+            .map(|r| (1_000_000.0 / r as f64) as i64);
+        let sink = video
+            .map(|(seam, decoder)| NdlSink::new(seam, decoder, mode, frame_us, self.clock.clone()));
+        Ok(OpenedRoute { sink, audio, plan })
+    }
+
+    fn open_planned_audio(
+        &self,
+        info: &ContainerInfo,
+        planning: &AudioPlanning,
+    ) -> Result<(OpenedAudio, AudioPlanReading), String> {
         for v in planning
             .route
             .formats
@@ -222,19 +319,20 @@ impl PresentedPlayer {
                 .find(|s| s.index as u32 == c.track)
                 .ok_or_else(|| "the track is gone".to_string())?;
             self.open_audio(stream, c.route)
-                .map(|a| (stream.clone(), a))
         });
         let mut tried = outcome.tried;
-        tried.extend(planning.undecodable.into_iter().map(|(_, row)| row));
+        tried.extend(planning.undecodable.iter().map(|(_, row)| row.clone()));
         match outcome.opened {
-            Some((candidate, (stream, audio))) => Ok((
-                Some(stream),
-                Some(audio),
-                AudioPlanReading {
-                    playing: Some(audio_route_playing(&candidate)),
-                    tried,
-                },
-            )),
+            Some((candidate, audio)) => {
+                tried.extend(audio.instead_of.clone());
+                Ok((
+                    audio,
+                    AudioPlanReading {
+                        playing: Some(audio_route_playing(&candidate)),
+                        tried,
+                    },
+                ))
+            }
             None => Err(failure_text(&tried)),
         }
     }
@@ -251,8 +349,6 @@ impl PresentedPlayer {
             stream.object_audio(),
         )
         .map_err(|why| format!("the TV pipeline refused the {name} bitstream ({why})"))?;
-        self.platform_audio.set(true);
-        self.passthrough.set(true);
         tracing::info!(
             "presented: audio goes to the platform pipeline as a {name}{} bitstream, {} channels at {} Hz, the platform keeps A/V sync",
             if stream.object_audio() { " Atmos" } else { "" },
@@ -267,9 +363,19 @@ impl PresentedPlayer {
         ))
     }
 
-    fn open_audio(&self, stream: &StreamInfo, route: Route) -> Result<PacketAudio, String> {
+    fn open_audio(&self, stream: &StreamInfo, route: Route) -> Result<OpenedAudio, String> {
+        let opened = |audio, route, instead_of| OpenedAudio {
+            stream: stream.clone(),
+            audio,
+            route,
+            instead_of,
+        };
         if route == Route::Passthrough {
-            return self.open_passthrough(stream);
+            return Ok(opened(
+                self.open_passthrough(stream)?,
+                AudioRoute::PlatformBitstream,
+                None,
+            ));
         }
         let name = crate::media_names::audio_codec_name(&stream.codec);
         if self.decoders.supports(stream).is_err() {
@@ -277,40 +383,151 @@ impl PresentedPlayer {
                 "No decoder for {name} audio on this TV, pick another audio track"
             ));
         }
-        let open_decoder = || {
-            self.decoders
-                .open(
-                    stream,
-                    AudioOutput {
-                        sample_rate: OUTPUT_RATE,
-                        channels: OUTPUT_CHANNELS,
-                    },
-                )
-                .map_err(|e| format!("No decoder for {name} audio on this TV ({e})"))
-        };
-        match PlatformPcm::open(&self.backend, OUTPUT_RATE, OUTPUT_CHANNELS) {
+        let decoder = self
+            .decoders
+            .open(
+                stream,
+                AudioOutput {
+                    sample_rate: OUTPUT_RATE,
+                    channels: OUTPUT_CHANNELS,
+                },
+            )
+            .map_err(|e| format!("No decoder for {name} audio on this TV ({e})"))?;
+        let why = match PlatformPcm::open(&self.backend, OUTPUT_RATE, OUTPUT_CHANNELS) {
             Ok(sink) => {
-                self.platform_audio.set(true);
                 tracing::info!(
                     "presented: audio goes to the platform pipeline as PCM, the platform keeps A/V sync"
                 );
-                return Ok(PacketAudio::open_platform(
-                    open_decoder()?,
-                    AudioHandle::new(),
-                    Box::new(sink),
+                return Ok(opened(
+                    PacketAudio::open_platform(decoder, AudioHandle::new(), Box::new(sink)),
+                    AudioRoute::PlatformPcm,
+                    None,
                 ));
             }
-            Err(why) => {
-                self.platform_audio.set(false);
-                tracing::warn!(
-                    "presented: TWO CLOCKS: the platform refused PCM audio ({why}), audio plays on the audio device and can drift from the picture"
-                );
-            }
-        }
+            Err(why) => why,
+        };
+        tracing::warn!(
+            "presented: TWO CLOCKS: the platform refused PCM audio ({why}), audio plays on the audio device and can drift from the picture"
+        );
         let output = self.output.as_ref().ok_or_else(|| {
             format!("This TV cannot play {name} audio itself and the app has no audio output here")
         })?;
-        output(open_decoder()?, AudioHandle::new())
+        let offered = self.platform_takes_pcm();
+        Ok(opened(
+            output(decoder, AudioHandle::new())?,
+            AudioRoute::DevicePcm,
+            offered.then(|| format!("{name} on the TV pipeline as PCM: {why}")),
+        ))
+    }
+
+    fn platform_takes_pcm(&self) -> bool {
+        offered_audio(&self.backend)
+            .iter()
+            .any(|e| e.codec.name() == PLATFORM_PCM_CODEC)
+    }
+
+    fn show_audio(&mut self, audio: Option<(&StreamInfo, AudioRoute)>, plan: AudioPlanReading) {
+        self.route = audio.map(|(_, route)| route);
+        let passthrough = self.route == Some(AudioRoute::PlatformBitstream);
+        if let Some(r) = self.reading.presented.as_mut() {
+            r.audio_codec = audio.map(|(a, _)| a.codec.clone());
+            r.audio_plan = plan;
+            r.audio_out = audio.map(|(a, _)| crate::player_api::AudioOut {
+                passthrough,
+                codec: crate::audio_policy::AudioCodec::classify(&a.codec)
+                    .display()
+                    .to_string(),
+                channels: if passthrough {
+                    a.channels
+                } else {
+                    u32::from(OUTPUT_CHANNELS)
+                },
+                atmos: a.object_audio(),
+            });
+        }
+        let Some((a, route)) = audio else {
+            return;
+        };
+        let codec = crate::media_names::audio_codec_name(&a.codec);
+        let atmos = if a.object_audio() { " Atmos" } else { "" };
+        self.note(match route {
+            AudioRoute::PlatformBitstream => format!(
+                "audio: passed through as a {codec}{atmos} bitstream to the TV pipeline in sync with the picture, {} channels at {} Hz",
+                a.channels, a.sample_rate
+            ),
+            AudioRoute::PlatformPcm => format!(
+                "audio: decoded by the app ({codec}), played by the TV pipeline in sync with the picture, {OUTPUT_RATE} Hz stereo"
+            ),
+            AudioRoute::DevicePcm => {
+                format!("audio: decoded by the app ({codec}), output {OUTPUT_RATE} Hz stereo")
+            }
+        });
+    }
+
+    fn reopen_audio(&mut self, planning: AudioPlanning, why: &str) {
+        let Some(mut p) = self.open.take() else {
+            return;
+        };
+        let before = self.route;
+        let info = p.info().clone();
+        let with_video = p.sink().is_some() && !offered_audio(&self.backend).is_empty();
+        p.release_outputs(with_video);
+        if let (true, Some(plane), Some(size)) =
+            (with_video, self.plane.as_mut(), self.reading.decoded_size)
+        {
+            plane.place(size, self.rect);
+        }
+        let switched = self
+            .open_route(&info, Some(&planning), with_video)
+            .and_then(|r| {
+                let audio = r.audio.ok_or("no audio track was opened")?;
+                p.switch_audio(audio.stream.index, audio.audio, r.sink)?;
+                Ok((audio.stream, audio.route, r.plan))
+            });
+        self.open = Some(p);
+        match switched {
+            Ok((stream, route, plan)) => {
+                let unused = if plan.tried.is_empty() {
+                    String::new()
+                } else {
+                    format!(", not used: {}", plan.tried.join(". "))
+                };
+                self.note(format!(
+                    "audio reopened, {why}: track {}, {before:?} to {route:?}{unused}",
+                    stream.index
+                ));
+                self.show_audio(Some((&stream, route)), plan);
+                self.events
+                    .push_back(PlayerEvent::Tracks(Self::tracks(&info, Some(stream.index))));
+            }
+            Err(e) => self.fail(e),
+        }
+    }
+
+    fn replan_audio(&mut self, why: &str, device_changed: bool) {
+        let Some(p) = self.open.as_ref() else {
+            return;
+        };
+        let playing = p.audio_stream();
+        let info = p.info().clone();
+        let Some(planning) = self.plan_audio(&info, self.wanted_audio) else {
+            return;
+        };
+        let unchanged = planning.candidates.first().is_some_and(|c| {
+            let wanted = match c.route {
+                Route::Passthrough => AudioRoute::PlatformBitstream,
+                _ if self.platform_takes_pcm() => AudioRoute::PlatformPcm,
+                _ => AudioRoute::DevicePcm,
+            };
+            Some(c.track as usize) == playing
+                && Some(wanted) == self.route
+                && !(device_changed && wanted == AudioRoute::DevicePcm)
+        });
+        if unchanged {
+            self.note(format!("{why}, the audio route stays as it is"));
+        } else {
+            self.reopen_audio(planning, why);
+        }
     }
 
     fn tracks(info: &ContainerInfo, selected: Option<usize>) -> Vec<Track> {
@@ -341,8 +558,8 @@ impl PresentedPlayer {
     }
 
     fn begin(&mut self, url: &str, start_secs: u32) -> Result<(), String> {
-        self.platform_audio.set(false);
-        self.passthrough.set(false);
+        self.route = None;
+        self.wanted_audio = None;
         let inner = self
             .demuxer
             .open(url)
@@ -357,40 +574,8 @@ impl PresentedPlayer {
         if let (Some(plane), Some(v)) = (self.plane.as_mut(), video_info.as_ref()) {
             plane.place((v.width, v.height), self.rect);
         }
-        let opened = match (&vc, &video_info) {
-            (Some(_), Some(v)) => {
-                let seam = VideoSeam::new(v, info.origin());
-                let decoder = self
-                    .backend
-                    .open_presented_video_decoder(PresentedVideoDecoderConfig {
-                        decoder: seam.config().clone(),
-                        target: layer(&self.window, self.rect),
-                        clock: ClockOwner::Platform,
-                    })
-                    .map_err(|e| e.to_string())?;
-                if let Some(why) = hwmedia::webos::last_starfish_refusal() {
-                    tracing::warn!(
-                        "presented: the Starfish video pipeline was refused, using NDL direct: {why}"
-                    );
-                }
-                Some((seam, decoder))
-            }
-            _ => None,
-        };
-        let (audio_info, audio, audio_plan) = self.open_planned_audio(&info)?;
-        let frame_us = video_info
-            .as_ref()
-            .and_then(|v| v.frame_rate)
-            .filter(|r| *r > 0.0)
-            .map(|r| (1_000_000.0 / r as f64) as i64);
-        let platform_clock = self.platform_audio.get();
-        let mode = match (audio.is_some(), platform_clock) {
-            (false, _) => FeedMode::Inline,
-            (true, false) => FeedMode::AppPaced,
-            (true, true) => FeedMode::PlatformPaced,
-        };
-        let sink = opened
-            .map(|(seam, decoder)| NdlSink::new(seam, decoder, mode, frame_us, self.clock.clone()));
+        let planning = self.plan_audio(&info, None);
+        let route = self.open_route(&info, planning.as_ref(), true)?;
         let size = video_info.as_ref().map(|v| (v.width, v.height));
         let dolby_vision = video_info.as_ref().and_then(|v| {
             super::seam::dolby_vision_option(&self.backend, v).map(|o| {
@@ -412,35 +597,6 @@ impl PresentedPlayer {
                 }
             })
         });
-        let audio_out = audio_info.as_ref().map(|a| {
-            let passthrough = self.passthrough.get();
-            crate::player_api::AudioOut {
-                passthrough,
-                codec: crate::audio_policy::AudioCodec::classify(&a.codec)
-                    .display()
-                    .to_string(),
-                channels: if passthrough {
-                    a.channels
-                } else {
-                    u32::from(crate::packet_audio::OUTPUT_CHANNELS)
-                },
-                atmos: a.object_audio(),
-            }
-        });
-        let audio_note = audio_info.as_ref().map(|a| {
-            let codec = crate::media_names::audio_codec_name(&a.codec);
-            let atmos = if a.object_audio() { " Atmos" } else { "" };
-            if self.passthrough.get() {
-                format!(
-                    "passed through as a {codec}{atmos} bitstream to the TV pipeline in sync with the picture, {} channels at {} Hz",
-                    a.channels, a.sample_rate
-                )
-            } else if platform_clock {
-                format!("decoded by the app ({codec}), played by the TV pipeline in sync with the picture, {OUTPUT_RATE} Hz stereo")
-            } else {
-                format!("decoded by the app ({codec}), output {OUTPUT_RATE} Hz stereo")
-            }
-        });
         let hardware = vc.as_ref().is_some_and(|c| {
             self.backend
                 .capabilities()
@@ -451,9 +607,6 @@ impl PresentedPlayer {
         self.reading = PipelineReading {
             decoded_size: size,
             presented: video_info.as_ref().map(|v| PresentedReading {
-                audio_codec: audio_info.as_ref().map(|a| a.codec.clone()),
-                audio_out: audio_out.clone(),
-                audio_plan: audio_plan.clone(),
                 dolby_vision: dolby_vision.clone(),
                 ..PresentedReading::describe(
                     self.backend.name(),
@@ -472,22 +625,21 @@ impl PresentedPlayer {
         ));
         self.events.push_back(PlayerEvent::Tracks(Self::tracks(
             &info,
-            audio_info.as_ref().map(|a| a.index),
+            route.audio.as_ref().map(|a| a.stream.index),
         )));
-        let audio_index = audio_info.as_ref().map(|a| a.index);
-        self.open = Some(PacketPlayer::new(
-            inner,
-            start_secs,
-            sink,
-            audio_index.zip(audio),
-        ));
+        let (heard, audio) = match route.audio {
+            Some(a) => {
+                let index = a.stream.index;
+                (Some((a.stream, a.route)), Some((index, a.audio)))
+            }
+            None => (None, None),
+        };
+        self.open = Some(PacketPlayer::new(inner, start_secs, route.sink, audio));
         if let Some(p) = self.open.as_mut() {
             p.set_stall_target_duration(crate::hls_open::live_target_duration_secs(url));
         }
         self.running = true;
-        if let Some(n) = &audio_note {
-            self.note(format!("audio: {n}"));
-        }
+        self.show_audio(heard.as_ref().map(|(s, r)| (s, *r)), route.plan);
         match &video_info {
             Some(v) => self.note(format!(
                 "opened {} {}x{} on layer {:?}",
@@ -608,7 +760,6 @@ impl PresentedPlayer {
 impl PresentedPlayer {
     pub fn start(&mut self, url: &str, start_secs: u32) -> Result<(), String> {
         self.close();
-        self.current_url = Some(url.to_string());
         self.begin(url, start_secs).inspect_err(|e| {
             self.log.push(format!("refused: {e}"));
         })
@@ -620,18 +771,10 @@ impl PresentedPlayer {
         if !changed || self.open.is_none() {
             return;
         }
-        let Some(url) = self.current_url.clone() else {
-            return;
-        };
-        let at = self.position_secs().max(0.0);
-        tracing::info!(
-            "presented: audio preference is now {}, reopening the audio route at {at:.1} s",
-            preference.label()
+        self.replan_audio(
+            &format!("the preference is now {}", preference.label()),
+            false,
         );
-        self.close();
-        if let Err(e) = self.begin(&url, at as u32) {
-            self.fail(e);
-        }
     }
 
     pub fn toggle_pause(&mut self) {
@@ -656,29 +799,43 @@ impl PresentedPlayer {
         let Some(p) = self.open.as_ref() else {
             return;
         };
-        let Some(stream) = p
-            .info()
+        let info = p.info().clone();
+        let playing = p.audio_stream();
+        let Some(wanted) = info
             .streams_of(StreamKind::Audio)
-            .find(|s| s.index as i64 == id)
-            .cloned()
+            .map(|s| s.index)
+            .find(|i| *i as i64 == id)
         else {
             return;
         };
-        let audio = match self.open_audio(&stream, Route::DecodeNative) {
-            Ok(a) => a,
-            Err(e) => {
-                self.events.push_back(PlayerEvent::Failed(e));
-                return;
-            }
-        };
-        let Some(p) = self.open.as_mut() else {
+        if playing == Some(wanted) {
+            self.wanted_audio = Some(wanted);
+            return;
+        }
+        let Some(planning) = self.plan_audio(&info, Some(wanted)) else {
             return;
         };
-        let tracks = Self::tracks(p.info(), Some(stream.index));
-        match p.switch_audio(stream.index, audio) {
-            Ok(()) => self.events.push_back(PlayerEvent::Tracks(tracks)),
-            Err(e) => self.fail(e),
+        if planning
+            .candidates
+            .iter()
+            .any(|c| c.track as usize == wanted)
+        {
+            self.wanted_audio = Some(wanted);
+            self.reopen_audio(planning, "the user chose a track");
+            return;
         }
+        let reasons: Vec<&str> = planning
+            .undecodable
+            .iter()
+            .filter(|(t, _)| t.index as usize == wanted)
+            .map(|(_, row)| row.as_str())
+            .collect();
+        self.note(format!(
+            "audio track {wanted} cannot be played, the playing track stays: {}",
+            reasons.join(". ")
+        ));
+        self.events
+            .push_back(PlayerEvent::Tracks(Self::tracks(&info, playing)));
     }
 
     pub fn set_subtitle(&mut self, _id: Option<i64>) {}

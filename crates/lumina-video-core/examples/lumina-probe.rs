@@ -275,6 +275,7 @@ fn run(p: Parsed) -> ExitCode {
                 software: p.software,
                 pause_for: p.pause_for,
                 prepared: p.prepared,
+                switch_audio: None,
             },
         ),
     };
