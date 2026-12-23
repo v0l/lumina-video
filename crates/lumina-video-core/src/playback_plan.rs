@@ -1,3 +1,5 @@
+use crate::audio_outlook::{BitstreamVerdict, NOTHING_PLAYS};
+use crate::audio_passthrough::{AudioOutputCaps, PassthroughRoute};
 use crate::audio_policy::{
     plan_audio, AudioCodec, Candidate, Decoders, OutputPreference, SinkCaps, TrackDesc,
 };
@@ -268,7 +270,34 @@ pub struct PlaybackInputs {
     pub buffer_history: crate::audio_buffer::BufferHistory,
     pub decoders_not_offered: Vec<Rejected>,
     pub deinterlacer: DeinterlaceCaps,
-    pub passthrough_routes: Vec<crate::audio_passthrough::PassthroughRoute>,
+    pub passthrough_routes: Vec<PassthroughRoute>,
+    pub player_output: Option<AudioOutputCaps>,
+}
+
+pub struct AudioStage<'a> {
+    pub decoders: &'a [AudioCodec],
+    pub sink: &'a SinkRange,
+    pub sink_unread: Option<&'a str>,
+    pub player: Option<&'a AudioOutputCaps>,
+    pub routes: &'a [PassthroughRoute],
+    pub preference: OutputPreference,
+    pub preferred_language: Option<&'a str>,
+    pub history: &'a crate::audio_buffer::BufferHistory,
+}
+
+impl PlaybackInputs {
+    fn audio_stage(&self) -> AudioStage<'_> {
+        AudioStage {
+            decoders: &self.audio_decoders,
+            sink: &self.sink,
+            sink_unread: self.sink_unread.as_deref(),
+            player: self.player_output.as_ref(),
+            routes: &self.passthrough_routes,
+            preference: self.preference,
+            preferred_language: self.preferred_language.as_deref(),
+            history: &self.buffer_history,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,7 +482,7 @@ pub fn plan(inputs: &PlaybackInputs, removed: &[String]) -> PlaybackPlan {
     let audio = inputs
         .audio
         .as_ref()
-        .map(|a| plan_audio_stage(a, inputs, removed, &mut rejected));
+        .map(|a| plan_audio_stage(a, &inputs.audio_stage(), removed, &mut rejected));
     PlaybackPlan {
         video,
         audio,
@@ -789,11 +818,48 @@ fn pick_refresh(fps: f32, modes: &[u32], rejected: &mut Vec<Rejected>) -> Option
     best.map(|(_, m)| m)
 }
 
+pub const PLAYER_DECODES: &str =
+    "the player that draws the frames has no bitstream output, it decodes the sound to PCM";
+
+pub fn plan_audio_track(source: &AudioSource, stage: &AudioStage) -> Result<AudioPlan, Refusal> {
+    plan_audio_stage(source, stage, &[], &mut Vec::new())
+}
+
+pub fn bitstream_table(stage: &AudioStage) -> Vec<BitstreamVerdict> {
+    let pcm = SinkCaps::pcm(1);
+    AudioCodec::BITSTREAMS
+        .iter()
+        .map(|codec| {
+            let source = AudioSource {
+                tracks: vec![TrackDesc {
+                    index: 0,
+                    codec: *codec,
+                    channels: 1,
+                    language: None,
+                    default: true,
+                    object_audio: false,
+                }],
+                sample_rate: 0,
+            };
+            let mut rejected = Vec::new();
+            let (caps, _) = passthrough_caps(&source, stage, &[], &pcm, &mut rejected);
+            BitstreamVerdict {
+                codec: *codec,
+                refusal: rejected
+                    .into_iter()
+                    .next()
+                    .map(|r| r.reason)
+                    .filter(|_| !caps.accepts_bitstream(*codec)),
+            }
+        })
+        .collect()
+}
+
 pub const AUDIO_PASSTHROUGH_STAGE: &str = "audio passthrough";
 
 fn passthrough_caps(
     a: &AudioSource,
-    inputs: &PlaybackInputs,
+    stage: &AudioStage,
     removed: &[String],
     pcm: &SinkCaps,
     rejected: &mut Vec<Rejected>,
@@ -811,14 +877,22 @@ fn passthrough_caps(
         let Some(bitstream) = codec.bitstream() else {
             continue;
         };
-        if inputs.passthrough_routes.is_empty() && !pcm.accepts_bitstream(codec) {
+        if stage.player.is_some_and(|p| !p.accepts(bitstream)) {
+            rejected.push(Rejected {
+                stage: AUDIO_PASSTHROUGH_STAGE,
+                option: format!("{} passthrough", codec.display()),
+                reason: PLAYER_DECODES.into(),
+            });
+            continue;
+        }
+        if stage.routes.is_empty() && !pcm.accepts_bitstream(codec) {
             rejected.push(Rejected {
                 stage: AUDIO_PASSTHROUGH_STAGE,
                 option: format!("{} passthrough", codec.display()),
                 reason: "no passthrough route was detected on this device".into(),
             });
         }
-        for route in &inputs.passthrough_routes {
+        for route in stage.routes {
             let mut refuse = |reason: String| {
                 rejected.push(Rejected {
                     stage: AUDIO_PASSTHROUGH_STAGE,
@@ -841,7 +915,7 @@ fn passthrough_caps(
                     continue;
                 }
                 Support::Unknown(why) => {
-                    if inputs.preference != OutputPreference::PreferPassthrough {
+                    if stage.preference != OutputPreference::PreferPassthrough {
                         refuse(format!(
                             "{why}; it is tried only when the output preference is {}",
                             OutputPreference::PreferPassthrough.label()
@@ -850,7 +924,10 @@ fn passthrough_caps(
                     }
                 }
             }
-            if !verdict.rates_hz.is_empty() && !verdict.rates_hz.contains(&a.sample_rate) {
+            if a.sample_rate > 0
+                && !verdict.rates_hz.is_empty()
+                && !verdict.rates_hz.contains(&a.sample_rate)
+            {
                 refuse(format!(
                     "the sink lists {:?} Hz for it and the source is {} Hz",
                     verdict.rates_hz, a.sample_rate
@@ -870,17 +947,17 @@ fn passthrough_caps(
 
 fn plan_audio_stage(
     a: &AudioSource,
-    inputs: &PlaybackInputs,
+    stage: &AudioStage,
     removed: &[String],
     rejected: &mut Vec<Rejected>,
 ) -> Result<AudioPlan, Refusal> {
-    let native = |t: &TrackDesc| inputs.audio_decoders.contains(&t.codec);
+    let native = |t: &TrackDesc| stage.decoders.contains(&t.codec);
     let other = |_: &TrackDesc| false;
     let decoders = Decoders {
         native: &native,
         other: &other,
     };
-    let sink = match &inputs.sink_unread {
+    let mut sink = match stage.sink_unread {
         Some(why) => {
             rejected.push(Rejected {
                 stage: "audio sink",
@@ -894,26 +971,29 @@ fn plan_audio_stage(
                 .max()
                 .unwrap_or_default();
             SinkRange {
-                name: inputs.sink.name.clone(),
+                name: stage.sink.name.clone(),
                 caps: SinkCaps::pcm(widest),
                 rates: None,
                 buffer_frames: None,
             }
         }
-        None => inputs.sink.clone(),
+        None => stage.sink.clone(),
     };
-    let (route_caps, via) = passthrough_caps(a, inputs, removed, &sink.caps, rejected);
+    if let Some(player) = stage.player {
+        sink.caps.max_channels = sink.caps.max_channels.min(player.max_pcm_channels());
+    }
+    let (route_caps, via) = passthrough_caps(a, stage, removed, &sink.caps, rejected);
     let candidates = plan_audio(
         &a.tracks,
         &route_caps,
         &decoders,
-        inputs.preference,
-        inputs.preferred_language.as_deref(),
+        stage.preference,
+        stage.preferred_language,
     );
     let Some(choice) = candidates.first().cloned() else {
         return Err(Refusal {
             stage: "audio route",
-            reason: "no track can be passed through or decoded".into(),
+            reason: NOTHING_PLAYS.into(),
         });
     };
     for c in candidates.iter().skip(1) {
@@ -947,13 +1027,12 @@ fn plan_audio_stage(
         .into_iter()
         .find(|(codec, _)| passes && *codec == choice.codec)
         .map(|(_, name)| name);
-    let mapped_down = inputs.audio.as_ref().and_then(|a| {
-        a.tracks
-            .iter()
-            .find(|t| t.index == choice.track)
-            .and_then(|t| route_caps.maps_bitstream_down(t))
-            .filter(|_| passes)
-    });
+    let mapped_down = a
+        .tracks
+        .iter()
+        .find(|t| t.index == choice.track)
+        .and_then(|t| route_caps.maps_bitstream_down(t))
+        .filter(|_| passes);
     if let Some(listed) = mapped_down {
         rejected.push(Rejected {
             stage: "audio channels",
@@ -971,8 +1050,7 @@ fn plan_audio_stage(
             reason: format!("sink takes {channels}, downmixing"),
         });
     }
-    let decision =
-        crate::audio_buffer::decide(&sink.name, sink.buffer_frames, &inputs.buffer_history);
+    let decision = crate::audio_buffer::decide(&sink.name, sink.buffer_frames, stage.history);
     let buffer = decision.choice;
     rejected.push(Rejected {
         stage: "audio buffer",

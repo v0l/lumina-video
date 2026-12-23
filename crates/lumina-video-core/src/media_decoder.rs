@@ -1618,6 +1618,9 @@ mod tests {
                 Ok(())
             }
         }
+        fn supports_codec(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
         fn open(
             &self,
             _: &StreamInfo,
@@ -1635,10 +1638,13 @@ mod tests {
             "codecs"
         }
         fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-            if self.0.contains(&stream.codec.as_str()) {
+            self.supports_codec(&stream.codec)
+        }
+        fn supports_codec(&self, codec: &str) -> Result<(), String> {
+            if self.0.contains(&codec) {
                 Ok(())
             } else {
-                Err(format!("no decoder for {}", stream.codec))
+                Err(format!("no decoder for {codec}"))
             }
         }
         fn open(
@@ -1781,6 +1787,9 @@ mod tests {
             "fake"
         }
         fn supports(&self, _: &StreamInfo) -> Result<(), String> {
+            Err("no audio".into())
+        }
+        fn supports_codec(&self, _: &str) -> Result<(), String> {
             Err("no audio".into())
         }
         fn open(

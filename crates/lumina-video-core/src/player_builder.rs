@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use crate::audio_outlook::{AudioAbility, TrackFacts};
 use crate::audio_passthrough::PlatformOutput;
 use crate::audio_policy::OutputPreference;
 use crate::decode_open::Pin;
@@ -422,6 +423,79 @@ fn layer_media(
     )
 }
 
+#[cfg(all(
+    target_os = "linux",
+    ffmpeg_backend,
+    any(feature = "hwmedia", feature = "tv-pipeline")
+))]
+fn layer_ability(layer: &PresentedLayer) -> Result<AudioAbility, String> {
+    let (_, decoders) = layer_media(layer);
+    Ok(AudioAbility::of_layer(
+        crate::presented::layer_sink(&layer.backend, &layer.sound()),
+        decoders,
+    ))
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    ffmpeg_backend,
+    any(feature = "hwmedia", feature = "tv-pipeline")
+)))]
+fn layer_ability(_layer: &PresentedLayer) -> Result<AudioAbility, String> {
+    Err("this build has no platform layer player".into())
+}
+
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-native-video")
+    ),
+    ffmpeg_backend
+))]
+fn frame_ability(sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
+    crate::probe::frame_ability(&crate::probe::ProbeOptions {
+        sink_max_channels,
+        ..Default::default()
+    })
+}
+
+#[cfg(not(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-native-video")
+    ),
+    ffmpeg_backend
+)))]
+fn frame_ability(_sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
+    Err("this platform plays the sound inside its own player".into())
+}
+
+pub fn audio_ability(
+    layer: Option<&PresentedLayer>,
+    sink_max_channels: Option<u32>,
+) -> Result<AudioAbility, String> {
+    let ability = match layer.filter(|l| l.offer().state == OptionState::Chosen) {
+        Some(layer) => layer_ability(layer),
+        None => frame_ability(sink_max_channels),
+    }?;
+    tracing::info!(
+        "audio ability: {} PCM channels, bitstreams {}",
+        ability.pcm_channels(),
+        ability
+            .bitstreams(OutputPreference::Auto)
+            .iter()
+            .map(|v| match &v.refusal {
+                None => format!("{} yes", v.codec.display()),
+                Some(why) => format!("{} no ({why})", v.codec.display()),
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    Ok(ability)
+}
+
 pub struct PlayerConfig {
     builder: PlayerBuilder,
     route: PlayerRoute,
@@ -653,6 +727,20 @@ impl PlayerConfig {
     )))]
     fn presented_options(&self) -> Result<Vec<PlanOption>, String> {
         Err("this build has no platform layer player".to_string())
+    }
+
+    pub fn audio_tracks(&self) -> Result<Vec<TrackFacts>, String> {
+        let demuxer = self
+            .builder
+            .layer
+            .as_ref()
+            .and_then(|l| l.demuxer.clone())
+            .or_else(|| crate::media_backend::default_providers().map(|p| p.demuxer))
+            .ok_or("this build has no demuxer")?;
+        let opened = demuxer
+            .open(&self.builder.url)
+            .map_err(|e| format!("This file cannot be read, the app cannot open it ({e})"))?;
+        Ok(opened.info().audio_facts())
     }
 
     pub fn open(self) -> Result<BuiltPlayer, String> {

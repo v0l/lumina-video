@@ -450,9 +450,9 @@ impl PresentedPlayer {
         });
         self.reading = PipelineReading {
             decoded_size: size,
+            audio_out,
             presented: video_info.as_ref().map(|v| PresentedReading {
                 audio_codec: audio_info.as_ref().map(|a| a.codec.clone()),
-                audio_out: audio_out.clone(),
                 audio_plan: audio_plan.clone(),
                 dolby_vision: dolby_vision.clone(),
                 ..PresentedReading::describe(

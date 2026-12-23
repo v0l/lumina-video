@@ -494,6 +494,15 @@ pub fn route_refusals(
     out
 }
 
+pub fn opening_language(tracks: &[TrackDesc]) -> Option<&str> {
+    tracks
+        .iter()
+        .find(|t| t.default)
+        .or(tracks.first())?
+        .language
+        .as_deref()
+}
+
 type PlanKey = (bool, usize, u32, bool, u8, u32);
 
 pub fn plan_audio(

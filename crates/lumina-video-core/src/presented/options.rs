@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
+use crate::audio_outlook::{LayerSink, NOTHING_PLAYS};
 use crate::audio_passthrough::{platform_route_to, PassthroughRoute, PlatformOutput, Support};
 use crate::audio_policy::{
-    plan_audio, route_refusals, AudioCodec, Candidate, Decoders, OutputPreference, SinkCaps,
-    TrackDesc,
+    opening_language, plan_audio, route_refusals, AudioCodec, Candidate, Decoders,
+    OutputPreference, SinkCaps, TrackDesc,
 };
 use crate::media_backend::{AudioDecoderProvider, ContainerInfo, StreamInfo, StreamKind};
 use crate::packet_audio::OUTPUT_CHANNELS;
@@ -21,15 +22,7 @@ pub struct AudioPlanning {
     pub undecodable: Vec<(TrackDesc, String)>,
 }
 
-pub fn plan_tracks(
-    backend: &Arc<dyn Backend>,
-    decoders: &dyn AudioDecoderProvider,
-    info: &ContainerInfo,
-    preference: OutputPreference,
-    sound: &PlatformOutput,
-) -> Option<AudioPlanning> {
-    let best = info.best(StreamKind::Audio)?;
-    let tracks = info.audio_track_descs();
+pub fn layer_sink(backend: &Arc<dyn Backend>, sound: &PlatformOutput) -> LayerSink {
     let offered = offered_audio(backend);
     let pcm_channels = offered
         .iter()
@@ -39,9 +32,26 @@ pub fn plan_tracks(
         .map(|o| u32::from(o.max_channels))
         .find(|c| *c != 0)
         .unwrap_or(u32::from(OUTPUT_CHANNELS));
-    let mut sink = SinkCaps::pcm(pcm_channels.min(u32::from(OUTPUT_CHANNELS)));
-    let route = platform_route_to(PLATFORM_ROUTE, &offered, sound);
-    sink.accept_route_with(&route, preference);
+    LayerSink {
+        pcm_channels: pcm_channels.min(u32::from(OUTPUT_CHANNELS)),
+        route: platform_route_to(PLATFORM_ROUTE, &offered, sound),
+        sound: super::sound_output::label(sound),
+    }
+}
+
+pub fn plan_tracks(
+    backend: &Arc<dyn Backend>,
+    decoders: &dyn AudioDecoderProvider,
+    info: &ContainerInfo,
+    preference: OutputPreference,
+    sound: &PlatformOutput,
+) -> Option<AudioPlanning> {
+    let tracks = info.audio_track_descs();
+    if tracks.is_empty() {
+        return None;
+    }
+    let layer = layer_sink(backend, sound);
+    let sink = layer.caps(preference);
     let native = |t: &TrackDesc| {
         info.streams_of(StreamKind::Audio)
             .find(|s| s.index as u32 == t.index)
@@ -52,7 +62,13 @@ pub fn plan_tracks(
         native: &native,
         other: &none,
     };
-    let candidates = plan_audio(&tracks, &sink, &table, preference, best.language.as_deref());
+    let candidates = plan_audio(
+        &tracks,
+        &sink,
+        &table,
+        preference,
+        opening_language(&tracks),
+    );
     let undecodable = tracks
         .iter()
         .filter(|t| !candidates.iter().any(|c| c.track == t.index))
@@ -77,7 +93,7 @@ pub fn plan_tracks(
     Some(AudioPlanning {
         tracks,
         sink,
-        route,
+        route: layer.route,
         candidates,
         undecodable,
     })
@@ -196,7 +212,7 @@ pub fn options_for(
             "audio route",
             "audio".into(),
             OptionState::Refused,
-            "no track can be passed through or decoded".into(),
+            NOTHING_PLAYS.into(),
         ));
     }
     let mut seen: Vec<AudioCodec> = Vec::new();

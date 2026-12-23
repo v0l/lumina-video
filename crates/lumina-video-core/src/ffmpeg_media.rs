@@ -1248,16 +1248,41 @@ impl VideoDecode for FfmpegVideoDecode {
 
 pub struct FfmpegAudioProvider;
 
+fn audio_decoder_built(id: ffmpeg::codec::Id, codec: &str) -> Result<(), String> {
+    ffmpeg::decoder::find(id)
+        .map(|_| ())
+        .ok_or_else(|| format!("no audio decoder built for {codec}"))
+}
+
 impl AudioDecoderProvider for FfmpegAudioProvider {
     fn name(&self) -> &str {
         "ffmpeg"
     }
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-        let id = stream_codec_id(stream)?;
-        ffmpeg::decoder::find(id)
-            .map(|_| ())
-            .ok_or_else(|| format!("no audio decoder built for {}", stream.codec))
+        audio_decoder_built(stream_codec_id(stream)?, &stream.codec)
+    }
+
+    fn supports_codec(&self, codec: &str) -> Result<(), String> {
+        let lower = codec.to_lowercase();
+        if ffmpeg::decoder::find_by_name(&lower)
+            .is_some_and(|c| c.medium() == ffmpeg::media::Type::Audio)
+        {
+            return Ok(());
+        }
+        let name = std::ffi::CString::new(lower).map_err(|e| e.to_string())?;
+        // SAFETY: name is a NUL terminated string that outlives the call; the result is null or
+        // points at a static descriptor owned by libavcodec.
+        let id = unsafe {
+            ffi::avcodec_descriptor_get_by_name(name.as_ptr())
+                .as_ref()
+                .filter(|d| d.type_ == ffi::AVMediaType::AVMEDIA_TYPE_AUDIO)
+                .map(|d| ffmpeg::codec::Id::from(d.id))
+        };
+        audio_decoder_built(
+            id.ok_or_else(|| format!("FFmpeg knows no audio codec named {codec}"))?,
+            codec,
+        )
     }
 
     fn open(

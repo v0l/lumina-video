@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::audio_outlook::{AudioAbility, FrameSink};
+use crate::audio_passthrough::AudioOutputCaps;
 use crate::audio_policy::{AudioCodec, OutputPreference, SinkCaps, TrackDesc};
 use crate::capabilities::{open_gpu, software_decoders, GpuSelection, UNBOUNDED};
 use crate::colour::{DisplayCaps, DisplayKind};
@@ -34,6 +36,7 @@ pub struct ProbeOptions {
     pub audio_history: Option<std::path::PathBuf>,
     pub refresh_for: Option<RefreshPolicy>,
     pub sink_max_channels: Option<u32>,
+    pub player_output: AudioOutputCaps,
     pub start_secs: f64,
     pub variant_height: Option<u32>,
     pub output_size: Option<(u32, u32)>,
@@ -568,6 +571,15 @@ fn pick_display(
 fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
     #[cfg(device_audio_backend)]
     {
+        if crate::audio_output::null_output() {
+            use crate::packet_audio::{OUTPUT_CHANNELS, OUTPUT_RATE};
+            return Ok(SinkRange {
+                name: "null".into(),
+                caps: SinkCaps::pcm(u32::from(OUTPUT_CHANNELS)),
+                rates: Some((OUTPUT_RATE, OUTPUT_RATE)),
+                buffer_frames: None,
+            });
+        }
         let host = crate::audio_output::system_host();
         let device = crate::audio_output::open_output_device(&host)?;
         crate::capabilities::sink_range(&device).map_err(|why| {
@@ -581,6 +593,49 @@ fn pick_sink(notes: &mut Vec<String>) -> Result<SinkRange, String> {
         let _ = notes;
         Err("built without device audio".into())
     }
+}
+
+pub fn frame_sink(options: &ProbeOptions, notes: &mut Vec<String>) -> FrameSink {
+    let (mut sink, sink_unread) = match pick_sink(notes) {
+        Ok(r) => (r, None),
+        Err(why) => (
+            SinkRange {
+                name: "unreadable sink".into(),
+                caps: SinkCaps::pcm(2),
+                rates: None,
+                buffer_frames: None,
+            },
+            Some(why),
+        ),
+    };
+    if let Some(limit) = options.sink_max_channels {
+        sink.caps.max_channels = sink.caps.max_channels.min(limit.max(1));
+        notes.push(format!(
+            "audio sink limited to {limit} channels by the app's speaker setting"
+        ));
+    }
+    let drm = options
+        .drm_dir
+        .clone()
+        .unwrap_or_else(|| "/sys/class/drm".into());
+    let asound = options
+        .asound_dir
+        .clone()
+        .unwrap_or_else(|| hwmedia::sink::ASOUND_DIR.into());
+    FrameSink {
+        sink,
+        sink_unread,
+        routes: detected_routes(&connected_displays(&drm), &drm, &asound, notes),
+        player: options.player_output.clone(),
+    }
+}
+
+pub fn frame_ability(options: &ProbeOptions) -> Result<AudioAbility, String> {
+    let providers = default_providers().ok_or("this build has no media backend")?;
+    Ok(AudioAbility::of_frames(
+        frame_sink(options, &mut Vec::new()),
+        providers.audio,
+    ))
 }
 
 pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, String> {
@@ -625,33 +680,12 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         None => crate::capabilities::deinterlace_caps_unmeasured(&device),
     };
     let display = pick_display(options, video.as_ref(), &mut notes);
-    let (mut sink, sink_unread) = match pick_sink(&mut notes) {
-        Ok(r) => (r, None),
-        Err(why) => (
-            SinkRange {
-                name: "unreadable sink".into(),
-                caps: SinkCaps::pcm(2),
-                rates: None,
-                buffer_frames: None,
-            },
-            Some(why),
-        ),
-    };
-    if let Some(limit) = options.sink_max_channels {
-        sink.caps.max_channels = sink.caps.max_channels.min(limit.max(1));
-        notes.push(format!(
-            "audio sink limited to {limit} channels by the app's speaker setting"
-        ));
-    }
-    let drm = options
-        .drm_dir
-        .clone()
-        .unwrap_or_else(|| "/sys/class/drm".into());
-    let asound = options
-        .asound_dir
-        .clone()
-        .unwrap_or_else(|| hwmedia::sink::ASOUND_DIR.into());
-    let passthrough_routes = detected_routes(&connected_displays(&drm), &drm, &asound, &mut notes);
+    let FrameSink {
+        sink,
+        sink_unread,
+        routes: passthrough_routes,
+        player,
+    } = frame_sink(options, &mut notes);
     #[cfg(feature = "hwmedia")]
     let (decoders, decoders_not_offered) = {
         let (caps, absent) = crate::capabilities::hwmedia_backend_report();
@@ -685,6 +719,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             decoders_not_offered,
             deinterlacer,
             passthrough_routes,
+            player_output: Some(player),
         },
         colour,
         notes,
@@ -737,13 +772,22 @@ fn plan_json(p: &PlaybackPlan) -> Value {
             "option": r.option,
             "reason": r.reason,
         })).collect::<Vec<_>>(),
-        "options": crate::playback_plan::options(p).iter().map(|o| json!({
-            "stage": o.stage,
-            "option": o.name,
-            "state": o.state.label(),
-            "reason": o.reason,
-        })).collect::<Vec<_>>(),
+        "options": options_json(&crate::playback_plan::options(p)),
     })
+}
+
+pub fn options_json(options: &[crate::playback_plan::PlanOption]) -> Value {
+    options
+        .iter()
+        .map(|o| {
+            json!({
+                "stage": o.stage,
+                "option": o.name,
+                "state": o.state.label(),
+                "reason": o.reason,
+            })
+        })
+        .collect()
 }
 
 pub fn plan_options(

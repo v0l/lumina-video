@@ -463,7 +463,6 @@ fn surround_clip() -> Option<std::path::PathBuf> {
 }
 
 #[test]
-#[ignore = "fails on fork main with no sound card: the plan reads 6 channels from the sink where 2 are expected (issue 2795)"]
 fn plan_follows_the_modes_and_channel_limit_the_app_hands_it() {
     lavapipe();
     let Some(clip) = surround_clip() else {
