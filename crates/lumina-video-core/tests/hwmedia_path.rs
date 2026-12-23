@@ -219,7 +219,11 @@ fn ten_bit_stream_takes_hardware_when_a_ten_bit_decoder_is_offered() {
     )
     .expect("opens");
     let info = decoder.decode_path();
-    assert!(matches!(info.path, DecodePath::Hardware { .. }), "{:?}", info.reason);
+    assert!(
+        matches!(info.path, DecodePath::Hardware { .. }),
+        "{:?}",
+        info.reason
+    );
 }
 
 #[test]
@@ -309,7 +313,10 @@ fn a_stream_the_hardware_refuses_mid_playback_falls_back_to_software_with_hwmedi
         decoder.decode_path()
     );
     let mut frames = 0;
-    while let Some(_frame) = decoder.decode_next().expect("playback continues in software") {
+    while let Some(_frame) = decoder
+        .decode_next()
+        .expect("playback continues in software")
+    {
         frames += 1;
     }
     let info = decoder.decode_path();
@@ -319,7 +326,10 @@ fn a_stream_the_hardware_refuses_mid_playback_falls_back_to_software_with_hwmedi
         "{:?}",
         info.reason
     );
-    assert_eq!(frames, FRAMES, "every picture is shown once across the hand over");
+    assert_eq!(
+        frames, FRAMES,
+        "every picture is shown once across the hand over"
+    );
 }
 
 #[test]

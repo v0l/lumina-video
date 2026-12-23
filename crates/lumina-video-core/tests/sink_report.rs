@@ -1,6 +1,6 @@
 use lumina_video_core::audio_passthrough::{
-    hdmi_route, platform_route, platform_route_to, sink_route, spdif_route, DescriptorDetail,
-    Eld, EldFormat, EldSad, RouteKind, SinkFormat, Support,
+    hdmi_route, platform_route, platform_route_to, sink_route, spdif_route, DescriptorDetail, Eld,
+    EldFormat, EldSad, RouteKind, SinkFormat, Support,
 };
 #[path = "sink_support/mod.rs"]
 mod sink_support;
@@ -283,7 +283,8 @@ fn a_platform_that_takes_only_pcm_refuses_every_bitstream_with_what_it_does_take
     assert!(unread.accepted().is_empty());
     assert!(word(&unread, SinkFormat::DolbyDigitalPlus).contains("sound output was not read"));
     let no_sads = platform_route_to("tv", &with_ddp, &earc);
-    assert!(word(&no_sads, SinkFormat::DolbyDigitalPlus).starts_with("unknown: the sound output external_arc"));
+    assert!(word(&no_sads, SinkFormat::DolbyDigitalPlus)
+        .starts_with("unknown: the sound output external_arc"));
     let route = platform_route_to("tv", &with_ddp, &c4_earc());
     assert_eq!(route.accepted(), vec![SinkFormat::DolbyDigitalPlus]);
     assert!(word(&route, SinkFormat::DolbyAtmosDdPlus).starts_with("unknown: "));
@@ -314,9 +315,8 @@ fn c4_earc() -> hwmedia::sink::SinkReading {
 
 #[test]
 fn the_c4_passes_dd_ddp_atmos_and_dts_only_when_its_pipeline_and_receiver_both_take_them() {
-    let entry = |codec: &str, ch, atmos| {
-        platform_audio(codec, ch, &[32_000, 44_100, 48_000], None, atmos)
-    };
+    let entry =
+        |codec: &str, ch, atmos| platform_audio(codec, ch, &[32_000, 44_100, 48_000], None, atmos);
     let c4 = [
         entry("pcm_s16le", 2, None),
         entry("ac3", 6, None),
@@ -336,7 +336,9 @@ fn the_c4_passes_dd_ddp_atmos_and_dts_only_when_its_pipeline_and_receiver_both_t
     assert!(word(&route, SinkFormat::DolbyTrueHd).contains("takes only: pcm_s16le, ac3, eac3, dts"));
     let speakers = platform_route_to("tv", &c4, &sink_support::speakers("tv_speaker"));
     assert!(speakers.accepted().is_empty());
-    assert!(word(&speakers, SinkFormat::DolbyDigital).contains("tv_speaker, which takes no bitstream"));
+    assert!(
+        word(&speakers, SinkFormat::DolbyDigital).contains("tv_speaker, which takes no bitstream")
+    );
     let bluetooth = platform_route_to("tv", &c4, &sink_support::no_bitstream("bt_soundbar"));
     assert!(bluetooth.accepted().is_empty());
     let optical = platform_route_to("tv", &c4, &sink_support::spdif("external_optical"));

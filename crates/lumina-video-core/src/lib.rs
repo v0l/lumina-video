@@ -16,6 +16,8 @@
 // === Universal modules (compile on all targets including wasm32) ===
 
 pub mod abr;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod android_gpu;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
 pub mod annexb;
@@ -43,7 +45,6 @@ pub mod audio_policy;
 pub(crate) mod audio_pump;
 pub mod audio_tap;
 #[cfg(not(target_arch = "wasm32"))]
-pub mod android_gpu;
 pub mod capabilities;
 pub mod colour;
 pub mod colour_parse;
@@ -70,6 +71,7 @@ pub mod media_backend;
 pub mod media_clock;
 pub mod media_decoder;
 pub mod media_info;
+pub mod media_names;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;
 pub mod numbered_audio;
@@ -95,19 +97,19 @@ pub mod packet_player;
     target_os = "windows"
 ))]
 pub mod platform_audio;
-pub mod media_names;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod playback_plan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_api;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_builder;
+pub mod present_meter;
 #[cfg(all(
     target_os = "linux",
     ffmpeg_backend,
     any(feature = "hwmedia", feature = "tv-pipeline")
 ))]
 pub mod presented;
-pub mod playback_plan;
-pub mod present_meter;
 pub mod presented_pacing;
 #[cfg(all(
     any(
@@ -155,6 +157,7 @@ pub mod audio_ring_buffer;
 pub mod frame_order;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_queue;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod frame_scheduler;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;

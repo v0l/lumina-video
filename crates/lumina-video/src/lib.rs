@@ -47,10 +47,9 @@ pub mod android_wgpu;
 
 // Re-export main video types for convenience
 pub use media::{
-    AudioConfig, AudioHandle, AudioPlayer, AudioSamples, AudioState, CpuFrame,
-    DecodedFrame, HwAccelType, PixelFormat, Plane, VideoControls, VideoControlsConfig,
-    VideoControlsResponse, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata,
-    VideoPlayerHandle, VideoState,
+    AudioConfig, AudioHandle, AudioPlayer, AudioSamples, AudioState, CpuFrame, DecodedFrame,
+    HwAccelType, PixelFormat, Plane, VideoControls, VideoControlsConfig, VideoControlsResponse,
+    VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata, VideoPlayerHandle, VideoState,
 };
 
 // VideoPlayer and SyncMetrics are only available on native platforms (not wasm32)

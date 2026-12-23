@@ -7,9 +7,9 @@ on:
       ffmpeg_version:
         description: 'FFmpeg release to build'
         required: false
-        default: '7.1.1'
+        default: '7.1.6'
       ffmpeg_sha256:
-        description: 'SHA-256 of the source tarball, required when the version is not 7.1.1'
+        description: 'SHA-256 of the source tarball, required when the version is not 7.1.6'
         required: false
         default: ''
   push:
@@ -24,7 +24,7 @@ on:
     types: [published]
 
 env:
-  FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '7.1.1' }}
+  FFMPEG_VERSION: ${{ inputs.ffmpeg_version || '7.1.6' }}
   FFMPEG_SHA256: ${{ inputs.ffmpeg_sha256 }}
 
 jobs:

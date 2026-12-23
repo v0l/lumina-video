@@ -23,7 +23,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             AudioOutputCaps::from_eld(&found.eld)
         );
     }
-    let caps = elds.first().and_then(|f| AudioOutputCaps::from_eld(&f.eld)).unwrap_or_default();
+    let caps = elds
+        .first()
+        .and_then(|f| AudioOutputCaps::from_eld(&f.eld))
+        .unwrap_or_default();
     let device = device
         .or_else(|| elds.first().map(|f| f.hdmi_device_hint()))
         .ok_or("no connected HDMI sink and no device given")?;

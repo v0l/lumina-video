@@ -18,7 +18,10 @@ fn lavapipe() {
 }
 
 fn hdr10_clip(tag: &str) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("lumina-probe-hdr10-{tag}-{}.mkv", std::process::id()));
+    let path = std::env::temp_dir().join(format!(
+        "lumina-probe-hdr10-{tag}-{}.mkv",
+        std::process::id()
+    ));
     let ok = Command::new("ffmpeg")
         .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
         .arg("testsrc2=s=320x180:r=25:d=1")
@@ -32,13 +35,26 @@ fn hdr10_clip(tag: &str) -> Option<std::path::PathBuf> {
 }
 
 fn av_clip(tag: &str, seconds: u32) -> Option<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("lumina-probe-av-{tag}-{}.mkv", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("lumina-probe-av-{tag}-{}.mkv", std::process::id()));
     let ok = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
         .arg(format!("testsrc2=s=320x180:r=24000/1001:d={seconds}"))
         .args(["-f", "lavfi", "-i"])
-        .arg(format!("sine=frequency=440:sample_rate=48000:duration={seconds}"))
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2"])
+        .arg(format!(
+            "sine=frequency=440:sample_rate=48000:duration={seconds}"
+        ))
+        .args([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2",
+        ])
         .arg(&path)
         .status()
         .ok()?
@@ -166,10 +182,18 @@ fn prepared_check_times_prepare_and_start_apart_with_no_sound_before_start() {
     assert!(prepared["prepare_ms"].as_f64().unwrap() > 0.0, "{j}");
     assert!(prepared["start_call_ms"].as_f64().is_some(), "{j}");
     assert!(
-        prepared["start_to_first_device_callback_ms"].as_f64().is_some(),
+        prepared["start_to_first_device_callback_ms"]
+            .as_f64()
+            .is_some(),
         "{j}"
     );
-    assert!(prepared["device_callbacks_while_prepared"].as_u64().unwrap() > 0, "{j}");
+    assert!(
+        prepared["device_callbacks_while_prepared"]
+            .as_u64()
+            .unwrap()
+            > 0,
+        "{j}"
+    );
     assert!(j["open_ms"].as_f64().is_some(), "{j}");
     assert!(j["first_block_ms"].as_f64().is_some(), "{j}");
     let _ = std::fs::remove_file(clip);
@@ -286,7 +310,15 @@ fn check_of_an_audio_stream_reset_by_the_server_reports_the_error() {
     let dir = common::scratch_dir("probe-reset");
     let path = dir.join("audio.webm");
     let ok = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
         .arg("sine=frequency=440:sample_rate=48000:duration=4")
         .args(["-c:a", "libopus", "-b:a", "64k"])
         .arg(&path)
@@ -337,7 +369,10 @@ fn caps_reports_every_section_and_what_could_not_be_read() {
         .all(|g| g["max_texture_dimension_2d"].as_u64().unwrap() > 0));
     assert!(j["video_decoders"]["software"].as_array().is_some());
     assert!(report.text().contains("gpus:"));
-    assert!(j["audio"]["host"].as_str().is_some_and(|h| !h.is_empty()), "{j}");
+    assert!(
+        j["audio"]["host"].as_str().is_some_and(|h| !h.is_empty()),
+        "{j}"
+    );
 }
 
 #[cfg(all(target_os = "linux", feature = "device-audio"))]
@@ -383,7 +418,11 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
     .expect("check");
     let j = &report.json;
     assert_eq!(j["ten_bit_in_half_float_planes"], true, "{j}");
-    assert_eq!(j["gpu_validation_errors"].as_array().unwrap().len(), 0, "{j}");
+    assert_eq!(
+        j["gpu_validation_errors"].as_array().unwrap().len(),
+        0,
+        "{j}"
+    );
     assert!(j["failure"].is_null(), "{j}");
     assert!(j["video"]["frames_shown"].as_u64().unwrap() > 0, "{j}");
     assert!(j["video"]["frames_held"].is_u64());
@@ -399,9 +438,22 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
 fn surround_clip() -> Option<std::path::PathBuf> {
     let path = std::env::temp_dir().join(format!("lumina-probe-51-{}.mkv", std::process::id()));
     Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
         .arg("testsrc2=s=320x180:r=25:d=1")
-        .args(["-f", "lavfi", "-i", "anullsrc=channel_layout=5.1:sample_rate=48000"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=5.1:sample_rate=48000",
+        ])
         .args(["-t", "1", "-c:v", "libx264", "-c:a", "ac3", "-b:a", "384k"])
         .arg(&path)
         .status()
@@ -418,7 +470,9 @@ fn plan_follows_the_modes_and_channel_limit_the_app_hands_it() {
         return;
     };
     let options = ProbeOptions {
-        refresh_for: Some(lumina_video_core::probe::RefreshPolicy(std::sync::Arc::new(|_, _| vec![50_000]))),
+        refresh_for: Some(lumina_video_core::probe::RefreshPolicy(
+            std::sync::Arc::new(|_, _| vec![50_000]),
+        )),
         sink_max_channels: Some(2),
         ..masked()
     };
@@ -571,7 +625,15 @@ fn lumina_probe_never_prints_the_token_of_a_jellyfin_style_url() {
     let dir = common::scratch_dir("probe-token");
     let clip = dir.join("clip.mkv");
     let made = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
         .arg("testsrc2=s=320x180:r=25:d=2")
         .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
         .arg(&clip)
@@ -597,10 +659,22 @@ fn lumina_probe_never_prints_the_token_of_a_jellyfin_style_url() {
     let runs = [
         (["plan", url.as_str(), "--json"].to_vec(), &url, true),
         (["plan", url.as_str()].to_vec(), &url, true),
-        ([["check", url.as_str()].as_slice(), &short].concat(), &url, true),
-        ([["check"].as_slice(), &from_env, &short].concat(), &url, true),
+        (
+            [["check", url.as_str()].as_slice(), &short].concat(),
+            &url,
+            true,
+        ),
+        (
+            [["check"].as_slice(), &from_env, &short].concat(),
+            &url,
+            true,
+        ),
         (["plan", refused.as_str()].to_vec(), &refused, false),
-        ([["check"].as_slice(), &from_env, &["--null-audio"]].concat(), &refused, false),
+        (
+            [["check"].as_slice(), &from_env, &["--null-audio"]].concat(),
+            &refused,
+            false,
+        ),
     ];
     for (args, env_url, succeeds) in runs {
         let (code, text) = run_probe(&bin, &args, &[("LUMINA_TEST_URL", env_url)]);

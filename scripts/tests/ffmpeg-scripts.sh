@@ -73,8 +73,8 @@ guard_passes_on_the_clean_tree() {
 fake_prefix() {
     local dir=$1
     mkdir -p "$dir"
-    echo 7.1.1 > "$dir/FFMPEG_VERSION.txt"
-    echo https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz > "$dir/SOURCE_URL.txt"
+    echo 7.1.6 > "$dir/FFMPEG_VERSION.txt"
+    echo https://ffmpeg.org/releases/ffmpeg-7.1.6.tar.xz > "$dir/SOURCE_URL.txt"
     echo './configure --disable-gpl --disable-nonfree --disable-version3' > "$dir/CONFIGURE_LINE.txt"
 }
 
@@ -235,7 +235,7 @@ build_script_always_verifies_the_source_hash() {
 build_script_rejects_a_tarball_with_the_wrong_hash() {
     local work status=0 out
     work=$(mktemp -d)
-    echo x > "$work/ffmpeg-7.1.1.tar.xz"
+    echo x > "$work/ffmpeg-7.1.6.tar.xz"
     out=$(bash "$root/scripts/build-ffmpeg.sh" "$work/p" "$work" 2>&1) || status=$?
     rm -rf "$work"
     [ "$status" -ne 0 ] && printf '%s' "$out" | grep -qiE 'FAILED|did NOT match|checksum'

@@ -139,6 +139,7 @@ fn close(a: [u8; 4], want: [u8; 3], tol: i32) -> bool {
     (0..3).all(|i| (a[i] as i32 - want[i] as i32).abs() <= tol)
 }
 
+#[cfg(target_os = "linux")]
 fn device_without_sixteen_bit_textures() -> Option<(wgpu::Device, wgpu::Queue)> {
     std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -157,8 +158,10 @@ fn device_without_sixteen_bit_textures() -> Option<(wgpu::Device, wgpu::Queue)> 
     Some((device, queue))
 }
 
+#[cfg(target_os = "linux")]
 #[test]
-fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_path_without_validation_errors() {
+fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_path_without_validation_errors(
+) {
     let Some((narrow_device, narrow_queue)) = device_without_sixteen_bit_textures() else {
         eprintln!("no lavapipe adapter, skipping");
         return;
@@ -524,6 +527,7 @@ fn pq_tone_map_render_matches_the_cpu_reference_within_the_aa_tolerance() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn pq_tone_map_on_a_device_without_16_bit_textures_matches_the_cpu_reference() {
     let Some((device, queue)) = device_without_sixteen_bit_textures() else {
@@ -548,7 +552,8 @@ fn pq_tone_map_on_a_device_without_16_bit_textures_matches_the_cpu_reference() {
                 want[i]
             );
         }
-        mid_grey_checked |= want[0] > 40.0 && want[0] < 215.0 && want[0] == want[1] && want[1] == want[2];
+        mid_grey_checked |=
+            want[0] > 40.0 && want[0] < 215.0 && want[0] == want[1] && want[1] == want[2];
     }
     assert!(mid_grey_checked, "no mid grey patch in the sample set");
 }

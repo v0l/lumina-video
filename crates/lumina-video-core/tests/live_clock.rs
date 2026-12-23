@@ -46,7 +46,10 @@ impl PacketSink for StampSink {
     fn poll(&mut self) -> Result<Vec<SinkEvent>, String> {
         if self.offered > 0 && !self.started {
             self.started = true;
-            return Ok(vec![SinkEvent::Started, SinkEvent::FirstPresented { pts_us: 0 }]);
+            return Ok(vec![
+                SinkEvent::Started,
+                SinkEvent::FirstPresented { pts_us: 0 },
+            ]);
         }
         Ok(Vec::new())
     }
@@ -59,8 +62,15 @@ fn late_audio_ts(dir: &Path, first_pts: u32, audio_delay: &str) -> Option<PathBu
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-f", "lavfi", "-i", "testsrc=s=320x180:r=25:d=8"])
         .args(["-itsoffset", audio_delay])
-        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=8"])
-        .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-bf", "0"])
+        .args([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8",
+        ])
+        .args([
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "25", "-bf", "0",
+        ])
         .args(["-c:a", "ac3", "-b:a", "96k"])
         .args(["-output_ts_offset", &first_pts.to_string(), "-f", "mpegts"])
         .arg(&out)
@@ -152,7 +162,10 @@ fn run_core_player_clock(path: &Path, seconds: f64) -> Vec<(f64, f64)> {
     let mut samples = Vec::new();
     while began.elapsed() < Duration::from_secs_f64(seconds) {
         if player.poll_frame().is_some() {
-            samples.push((began.elapsed().as_secs_f64(), player.position().as_secs_f64()));
+            samples.push((
+                began.elapsed().as_secs_f64(),
+                player.position().as_secs_f64(),
+            ));
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -160,17 +173,30 @@ fn run_core_player_clock(path: &Path, seconds: f64) -> Vec<(f64, f64)> {
 }
 
 fn assert_late_audio_clock(path: &str, samples: &[(f64, f64)]) {
-    assert!(samples.len() > 20, "{path}: {} position events", samples.len());
+    assert!(
+        samples.len() > 20,
+        "{path}: {} position events",
+        samples.len()
+    );
     let first = samples.first().unwrap().1;
-    assert!(first.abs() < 0.5, "{path}: the first position was {first} s");
+    assert!(
+        first.abs() < 0.5,
+        "{path}: the first position was {first} s"
+    );
     for (wall, position) in samples {
         assert!(
             *position >= -0.1 && *position <= wall + 1.0,
             "{path}: position {position} s after {wall} s of wall time: {samples:?}"
         );
     }
-    let backwards = samples.windows(2).filter(|w| w[1].1 + 0.05 < w[0].1).count();
-    assert_eq!(backwards, 0, "{path}: the position went backwards {backwards} times");
+    let backwards = samples
+        .windows(2)
+        .filter(|w| w[1].1 + 0.05 < w[0].1)
+        .count();
+    assert_eq!(
+        backwards, 0,
+        "{path}: the position went backwards {backwards} times"
+    );
     let (w0, p0) = samples[samples.len() / 3];
     let (w1, p1) = *samples.last().unwrap();
     let pace = (p1 - p0) / (w1 - w0);
@@ -230,7 +256,10 @@ fn production_feed_owners() -> Vec<String> {
 
 #[test]
 fn every_file_that_builds_an_audio_feed_has_a_clock_path_in_this_test() {
-    let mut listed: Vec<String> = CLOCK_PATHS.iter().map(|p| p.feed_owner.to_string()).collect();
+    let mut listed: Vec<String> = CLOCK_PATHS
+        .iter()
+        .map(|p| p.feed_owner.to_string())
+        .collect();
     listed.sort();
     assert_eq!(
         production_feed_owners(),
@@ -240,7 +269,8 @@ fn every_file_that_builds_an_audio_feed_has_a_clock_path_in_this_test() {
 }
 
 #[test]
-fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_at_zero_and_keeps_wall_pace_on_every_path() {
+fn a_live_channel_with_a_large_first_pts_and_audio_starting_2600_ms_late_starts_at_zero_and_keeps_wall_pace_on_every_path(
+) {
     if !common::ffmpeg_available() {
         return;
     }
@@ -299,7 +329,13 @@ fn a_live_channel_with_a_large_first_pts_and_late_audio_keeps_the_position_near_
             "position {position} s after {wall} s of wall time"
         );
     }
-    let backwards = samples.windows(2).filter(|w| w[1].1 + 0.05 < w[0].1).count();
-    assert_eq!(backwards, 0, "the position went backwards {backwards} times");
+    let backwards = samples
+        .windows(2)
+        .filter(|w| w[1].1 + 0.05 < w[0].1)
+        .count();
+    assert_eq!(
+        backwards, 0,
+        "the position went backwards {backwards} times"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

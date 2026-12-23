@@ -370,6 +370,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_host_whose_stream_failed_is_replaced_by_the_next_available_one() {
         use cpal::HostId::{Alsa, PulseAudio};
@@ -382,6 +383,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn rejecting_a_host_reports_whether_another_is_left() {
         use cpal::HostId::{Alsa, PulseAudio};
@@ -402,6 +404,7 @@ mod tests {
         assert_eq!(chosen, cpal::HostId::Alsa);
     }
 
+    #[cfg(unix)]
     #[test]
     fn with_no_pulse_server_in_the_environment_the_system_socket_is_found_and_chosen() {
         let dir = std::env::temp_dir().join(format!("lumina-pulse-{}", std::process::id()));

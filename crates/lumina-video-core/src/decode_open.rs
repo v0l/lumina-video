@@ -478,6 +478,7 @@ pub fn set_semi_planar_software(on: bool) {
     SEMI_PLANAR.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
+#[cfg(ffmpeg_backend)]
 fn semi_planar_software() -> bool {
     SEMI_PLANAR.load(std::sync::atomic::Ordering::SeqCst)
 }

@@ -121,7 +121,11 @@ fn a_reset_mid_segment_of_a_resolved_hls_stream_keeps_playing_without_a_second_m
     while Instant::now() < deadline {
         match audio.decode_next() {
             Ok(Some(s)) => {
-                assert!(s.pts >= last_pts, "pts went backwards {:?} after {last_pts:?}", s.pts);
+                assert!(
+                    s.pts >= last_pts,
+                    "pts went backwards {:?} after {last_pts:?}",
+                    s.pts
+                );
                 last_pts = s.pts;
                 frames += 1;
             }
@@ -133,9 +137,15 @@ fn a_reset_mid_segment_of_a_resolved_hls_stream_keeps_playing_without_a_second_m
     stop.store(true, Ordering::Relaxed);
     let requests = log.lock().expect("log").clone();
     std::fs::remove_dir_all(dir).ok();
-    let masters = requests.iter().filter(|p| p.as_str() == "master.m3u8").count();
+    let masters = requests
+        .iter()
+        .filter(|p| p.as_str() == "master.m3u8")
+        .count();
     assert!(frames > 0, "no audio decoded");
-    assert_eq!(masters, 1, "the master was fetched again after the open: {requests:?}");
+    assert_eq!(
+        masters, 1,
+        "the master was fetched again after the open: {requests:?}"
+    );
 }
 
 #[test]

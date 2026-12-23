@@ -320,7 +320,15 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(
+        test,
+        any(
+            target_os = "macos",
+            target_os = "android",
+            target_os = "windows",
+            all(target_os = "linux", feature = "device-audio")
+        )
+    ))]
     fn wait_for_audio_decode(&self) {
         let until = std::time::Instant::now() + Duration::from_secs(5);
         while self.audio.as_ref().is_some_and(|a| !a.is_idle()) {
@@ -1351,6 +1359,12 @@ mod tests {
         assert!((100_000_000..100_100_000).contains(&clock), "{clock}");
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
     #[test]
     fn with_audio_the_sink_gets_no_clock_until_the_audio_clock_is_ready() {
         let (producer, consumer) =
