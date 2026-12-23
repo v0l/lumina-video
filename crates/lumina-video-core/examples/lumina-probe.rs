@@ -190,13 +190,8 @@ struct RedactedStderr {
 const STDERR: RawFd = 2;
 
 fn redact_stderr() -> Option<RedactedStderr> {
-    let mut fds: [RawFd; 2] = [-1; 2];
-    // SAFETY: fds is a valid array of two descriptors for pipe to fill.
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return None;
-    }
-    // SAFETY: pipe2 succeeded, so both descriptors are open and owned by nobody else.
-    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let (read, write) = std::io::pipe().ok()?;
+    let (read, write) = (OwnedFd::from(read), OwnedFd::from(write));
     // SAFETY: STDERR is open for the life of the process; dup returns a new descriptor we own.
     let saved = unsafe { libc::dup(STDERR) };
     if saved < 0 {

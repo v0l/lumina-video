@@ -14,6 +14,12 @@ pub const PRESENTED_ROUTE: &str = "The platform shows the picture on its own lay
 
 pub type SoundSource = Arc<dyn Fn() -> PlatformOutput + Send + Sync>;
 pub type LayerClock = Arc<dyn Fn() -> f64 + Send + Sync>;
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
 pub type LayerAudioOutput = Arc<
     dyn Fn(
             Box<dyn crate::media_backend::AudioDecode>,
@@ -32,6 +38,12 @@ pub struct PresentedLayer {
     sound: Option<SoundSource>,
     demuxer: Option<Arc<dyn crate::media_backend::DemuxerProvider>>,
     decoders: Option<Arc<dyn crate::media_backend::AudioDecoderProvider>>,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    ))]
     audio_output: Option<LayerAudioOutput>,
     clock: Option<LayerClock>,
 }
@@ -71,6 +83,12 @@ impl PresentedLayer {
             sound: None,
             demuxer: None,
             decoders: None,
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "linux",
+                target_os = "android",
+                target_os = "windows"
+            ))]
             audio_output: None,
             clock: None,
         }
@@ -86,6 +104,12 @@ impl PresentedLayer {
         self
     }
 
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    ))]
     pub fn with_audio_output(mut self, output: LayerAudioOutput) -> PresentedLayer {
         self.audio_output = Some(output);
         self
