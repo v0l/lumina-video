@@ -205,7 +205,9 @@ fn the_c4_passes_the_toy_story_4_dolby_digital_track_and_not_the_truehd_default(
         .unwrap();
     assert_eq!((got.track, got.route), (1, Route::Passthrough));
     assert_eq!(got.out.display(), "Dolby Digital bitstream, 5.1");
-    assert!(ability.receiver().unwrap().starts_with("eARC"));
+    let receiver = ability.receiver().unwrap().as_ref().unwrap();
+    assert_eq!(receiver.name, "eARC");
+    assert_eq!(receiver.formats.len(), 6);
     let verdicts = ability.bitstreams(OutputPreference::Auto);
     let refused: Vec<AudioCodec> = verdicts
         .iter()

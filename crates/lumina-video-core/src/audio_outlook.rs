@@ -42,11 +42,17 @@ pub struct AudioOutlook {
     pub out: AudioOut,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receiver {
+    pub name: String,
+    pub formats: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerSink {
     pub pcm_channels: u32,
     pub route: PassthroughRoute,
-    pub sound: String,
+    pub receiver: Result<Receiver, String>,
 }
 
 impl LayerSink {
@@ -118,9 +124,9 @@ impl AudioAbility {
         }
     }
 
-    pub fn receiver(&self) -> Option<&str> {
+    pub fn receiver(&self) -> Option<&Result<Receiver, String>> {
         match &self.path {
-            Path::Layer(l) => Some(&l.sound),
+            Path::Layer(l) => Some(&l.receiver),
             Path::Frames(_) => None,
         }
     }

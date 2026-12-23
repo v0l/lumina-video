@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::audio_outlook::{LayerSink, NOTHING_PLAYS};
+use crate::audio_outlook::{LayerSink, Receiver, NOTHING_PLAYS};
 use crate::audio_passthrough::{platform_route_to, PassthroughRoute, PlatformOutput, Support};
 use crate::audio_policy::{
     opening_language, plan_audio, route_refusals, AudioCodec, Candidate, Decoders,
@@ -35,7 +35,17 @@ pub fn layer_sink(backend: &Arc<dyn Backend>, sound: &PlatformOutput) -> LayerSi
     LayerSink {
         pcm_channels: pcm_channels.min(u32::from(OUTPUT_CHANNELS)),
         route: platform_route_to(PLATFORM_ROUTE, &offered, sound),
-        sound: super::sound_output::label(sound),
+        receiver: match sound {
+            hwmedia::sink::Reading::Read(sink) => Ok(Receiver {
+                name: sink.name.clone(),
+                formats: sink
+                    .entries()
+                    .iter()
+                    .map(|e| e.format.short_label().to_string())
+                    .collect(),
+            }),
+            hwmedia::sink::Reading::Unread(why) => Err(why.clone()),
+        },
     }
 }
 
