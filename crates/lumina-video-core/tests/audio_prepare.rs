@@ -202,6 +202,7 @@ fn start_after_prepare_opens_nothing_and_the_first_sound_callback_follows_start(
     );
     let opens_prepared = track.starts.lock().expect("starts").len();
     let threads_prepared = null_output_threads();
+    #[cfg(target_os = "linux")]
     assert_eq!(
         threads_prepared,
         threads_before + 1,

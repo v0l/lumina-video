@@ -6,7 +6,7 @@ pub const UNBOUNDED: u32 = u32::MAX;
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]
@@ -20,7 +20,7 @@ pub fn deinterlace_caps_unmeasured(device: &wgpu::Device) -> crate::playback_pla
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]
@@ -58,7 +58,7 @@ pub fn deinterlace_caps(
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]
@@ -196,7 +196,7 @@ pub fn dmabuf_import(_device: &wgpu::Device) -> Result<(), String> {
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]
@@ -207,7 +207,7 @@ pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]
@@ -220,7 +220,7 @@ pub struct GpuSelection {
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]
@@ -260,7 +260,7 @@ static OPENED: std::sync::Mutex<Option<crate::playback_plan::GpuCaps>> =
 #[cfg(any(
     target_os = "linux",
     target_os = "macos",
-    target_os = "windows",
+    all(target_os = "windows", feature = "windows-native-video"),
     target_os = "android",
     target_os = "ios"
 ))]

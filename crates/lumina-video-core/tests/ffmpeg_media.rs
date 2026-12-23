@@ -441,12 +441,12 @@ fn the_stream_probe_reads_field_order_scan_facts_and_the_dolby_vision_rpu() {
             "testsrc2=size=720x576:rate=25:duration=4",
         ])
         .args([
+            "-vf",
+            "setfield=tff",
             "-c:v",
             "libx264",
             "-flags",
             "+ilme+ildct",
-            "-top",
-            "1",
             "-x264opts",
             "tff=1",
         ])

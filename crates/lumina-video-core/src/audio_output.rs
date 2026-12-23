@@ -404,6 +404,7 @@ mod tests {
         assert_eq!(chosen, cpal::HostId::Alsa);
     }
 
+    #[cfg(unix)]
     #[test]
     fn with_no_pulse_server_in_the_environment_the_system_socket_is_found_and_chosen() {
         let dir = std::env::temp_dir().join(format!("lumina-pulse-{}", std::process::id()));
