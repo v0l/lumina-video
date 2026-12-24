@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use crate::audio_passthrough::{AudioOutputCaps, PassthroughRoute};
 use crate::audio_policy::{
-    opening_language, plan_audio, AudioCodec, Decoders, OutputPreference, Route, SinkCaps,
-    TrackDesc,
+    language_to_open, plan_audio, wanted_language, AudioCodec, Decoders, OutputPreference, Route,
+    SinkCaps, TrackDesc,
 };
 use crate::media_backend::AudioDecoderProvider;
 use crate::playback_plan::{bitstream_table, plan_audio_track, AudioSource, AudioStage, SinkRange};
@@ -31,6 +31,11 @@ impl TrackFacts {
             language: self.language.clone(),
             default: self.default,
             object_audio: self.object_audio,
+            description: crate::audio_desc::is_audio_description(
+                self.language.as_deref(),
+                None,
+                None,
+            ),
         }
     }
 }
@@ -186,7 +191,8 @@ impl AudioAbility {
                     native: &decodes,
                     other: &none,
                 };
-                let language = opening_language(&descs);
+                let wanted = wanted_language();
+                let language = language_to_open(&descs, wanted.as_deref());
                 let choice = plan_audio(&descs, &sink, &decoders, preference, language)
                     .into_iter()
                     .next()

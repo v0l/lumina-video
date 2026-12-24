@@ -197,6 +197,7 @@ pub struct TrackDesc {
     pub language: Option<String>,
     pub default: bool,
     pub object_audio: bool,
+    pub description: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,15 +496,43 @@ pub fn route_refusals(
 }
 
 pub fn opening_language(tracks: &[TrackDesc]) -> Option<&str> {
-    tracks
-        .iter()
+    let main = || tracks.iter().filter(|t| !t.description);
+    main()
         .find(|t| t.default)
+        .or_else(|| main().next())
         .or(tracks.first())?
         .language
         .as_deref()
 }
 
-type PlanKey = (bool, usize, u32, bool, u8, u32);
+pub fn language_to_open<'a>(tracks: &'a [TrackDesc], wanted: Option<&'a str>) -> Option<&'a str> {
+    wanted
+        .filter(|w| tracks.iter().any(|t| language_matches(t, Some(w))))
+        .or_else(|| opening_language(tracks))
+}
+
+fn wanted_slot() -> &'static std::sync::RwLock<Option<String>> {
+    static WANTED: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+        std::sync::OnceLock::new();
+    WANTED.get_or_init(Default::default)
+}
+
+pub fn prefer_language(language: Option<&str>) {
+    let language = language
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty());
+    tracing::info!("audio language wanted by the user: {language:?}");
+    *wanted_slot().write().unwrap_or_else(|e| e.into_inner()) = language;
+}
+
+pub fn wanted_language() -> Option<String> {
+    wanted_slot()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+type PlanKey = (bool, bool, usize, u32, bool, u8, u32);
 
 pub fn plan_audio(
     tracks: &[TrackDesc],
@@ -524,6 +553,7 @@ pub fn plan_audio(
                 t.channels.min(sink.limit())
             };
             let key = (
+                t.description,
                 !language_matches(t, preferred_language),
                 tier_rank,
                 u32::MAX - heard,
@@ -545,6 +575,27 @@ pub fn plan_audio(
     }
     keyed.sort_by_key(|(key, _)| *key);
     keyed.into_iter().map(|(_, c)| c).collect()
+}
+
+pub fn track_order(
+    tracks: &[TrackDesc],
+    sink: &SinkCaps,
+    decoders: &Decoders,
+    preference: OutputPreference,
+    preferred_language: Option<&str>,
+) -> Vec<u32> {
+    let mut order: Vec<u32> = Vec::new();
+    for c in plan_audio(tracks, sink, decoders, preference, preferred_language) {
+        if !order.contains(&c.track) {
+            order.push(c.track);
+        }
+    }
+    for t in tracks {
+        if !order.contains(&t.index) {
+            order.push(t.index);
+        }
+    }
+    order
 }
 
 pub fn choose_track(
@@ -587,6 +638,14 @@ mod tests {
             language: Some(lang.into()),
             default,
             object_audio: false,
+            description: false,
+        }
+    }
+
+    fn described(track: TrackDesc) -> TrackDesc {
+        TrackDesc {
+            description: true,
+            ..track
         }
     }
 
@@ -982,6 +1041,100 @@ mod tests {
             route_refusals(&track, &pcm_tv, &d)[0].1,
             "the output does not accept TrueHD as a bitstream"
         );
+    }
+
+    #[test]
+    fn the_opening_language_is_the_users_when_a_track_has_it_and_never_a_narration() {
+        let bbc = vec![
+            described(t(0, AudioCodec::Other, 2, "NAR", true)),
+            t(1, AudioCodec::Other, 2, "eng", false),
+            t(2, AudioCodec::Other, 2, "gle", false),
+        ];
+        assert_eq!(opening_language(&bbc), Some("eng"));
+        assert_eq!(language_to_open(&bbc, Some("gle")), Some("gle"));
+        assert_eq!(language_to_open(&bbc, Some("ga")), Some("eng"));
+        assert_eq!(language_to_open(&bbc, Some("deu")), Some("eng"));
+        assert_eq!(language_to_open(&bbc, None), Some("eng"));
+        let film = vec![
+            t(0, AudioCodec::Ac3, 6, "jpn", true),
+            t(1, AudioCodec::Ac3, 6, "eng", false),
+        ];
+        assert_eq!(language_to_open(&film, None), Some("jpn"));
+        assert_eq!(language_to_open(&film, Some("eng")), Some("eng"));
+        let only = vec![described(t(0, AudioCodec::Other, 2, "NAR", true))];
+        assert_eq!(opening_language(&only), Some("NAR"));
+    }
+
+    #[test]
+    fn a_narration_track_is_chosen_only_when_nothing_else_plays() {
+        let none = |_: &TrackDesc| false;
+        let all = |_: &TrackDesc| true;
+        let d = Decoders {
+            native: &all,
+            other: &none,
+        };
+        let first = |tracks: &[TrackDesc], sink: &SinkCaps, language: Option<&str>| {
+            plan_audio(tracks, sink, &d, OutputPreference::Auto, language)[0].track
+        };
+        let bbc = vec![
+            described(t(0, AudioCodec::Other, 2, "NAR", true)),
+            t(1, AudioCodec::Other, 2, "eng", false),
+            t(2, AudioCodec::Ac3, 6, "eng", false),
+        ];
+        for language in [None, Some("eng"), Some("deu"), Some("nar")] {
+            for (sink, best) in [(SinkCaps::pcm(2), 1), (SinkCaps::pcm(6), 2)] {
+                assert_eq!(
+                    first(&bbc, &sink, language),
+                    best,
+                    "language {language:?}, sink {} channels",
+                    sink.limit()
+                );
+            }
+        }
+        let described_surround = vec![
+            described(t(0, AudioCodec::Ac3, 6, "eng", true)),
+            t(1, AudioCodec::Other, 2, "eng", false),
+        ];
+        assert_eq!(
+            first(&described_surround, &SinkCaps::pcm(6), Some("eng")),
+            1,
+            "more channels do not make a description the main track"
+        );
+        let only = vec![described(t(0, AudioCodec::Other, 2, "NAR", true))];
+        assert_eq!(first(&only, &SinkCaps::pcm(2), Some("eng")), 0);
+    }
+
+    #[test]
+    fn tracks_are_listed_main_first_then_by_language_and_quality() {
+        let none = |_: &TrackDesc| false;
+        let all = |_: &TrackDesc| true;
+        let d = Decoders {
+            native: &all,
+            other: &none,
+        };
+        let tracks = vec![
+            described(t(0, AudioCodec::Other, 2, "NAR", true)),
+            t(1, AudioCodec::Other, 2, "fra", false),
+            t(2, AudioCodec::Other, 2, "eng", false),
+            t(3, AudioCodec::Ac3, 6, "eng", false),
+            t(4, AudioCodec::Ac3, 6, "fra", false),
+        ];
+        let order = track_order(
+            &tracks,
+            &SinkCaps::pcm(6),
+            &d,
+            OutputPreference::Auto,
+            Some("eng"),
+        );
+        assert_eq!(order, vec![3, 2, 4, 1, 0]);
+        let order = track_order(
+            &tracks,
+            &SinkCaps::pcm(6),
+            &d,
+            OutputPreference::Auto,
+            Some("fra"),
+        );
+        assert_eq!(order, vec![4, 1, 3, 2, 0]);
     }
 
     #[test]

@@ -142,6 +142,7 @@ fn track_descs(candidates: &[&StreamInfo]) -> Vec<TrackDesc> {
             language: s.language.as_deref().and_then(normalize_language),
             default: s.default,
             object_audio: s.object_audio(),
+            description: s.audio_description(),
         })
         .collect()
 }
@@ -164,7 +165,9 @@ pub fn preferred_audio_stream(
     let candidates = audio_candidates(info);
     let descs = track_descs(&candidates);
     let has_decoder = decoder_query(&candidates, provider);
-    let pick = audio_policy::choose_track(&descs, &sink_caps(), None, &has_decoder);
+    let wanted = audio_policy::wanted_language();
+    let language = audio_policy::language_to_open(&descs, wanted.as_deref());
+    let pick = audio_policy::choose_track(&descs, &sink_caps(), language, &has_decoder);
     pick.and_then(|i| candidates.get(i as usize))
         .map(|s| s.index)
         .or_else(|| initial_audio_stream(info).map(|s| s.index))

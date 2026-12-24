@@ -871,6 +871,7 @@ pub fn bitstream_table(stage: &AudioStage) -> Vec<BitstreamVerdict> {
                     language: None,
                     default: true,
                     object_audio: false,
+                    description: false,
                 }],
                 sample_rate: 0,
             };

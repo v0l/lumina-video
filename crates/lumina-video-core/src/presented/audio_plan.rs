@@ -91,6 +91,7 @@ mod tests {
             language: Some("eng".into()),
             default,
             object_audio: false,
+            description: false,
         }
     }
 

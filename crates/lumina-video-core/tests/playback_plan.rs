@@ -597,6 +597,7 @@ fn track_of(codec: AudioCodec, channels: u32) -> TrackDesc {
         language: None,
         default: true,
         object_audio: false,
+        description: false,
     }
 }
 
@@ -621,6 +622,7 @@ fn tracks() -> Vec<TrackDesc> {
                 language: None,
                 default: true,
                 object_audio: false,
+                description: false,
             });
         }
     }
@@ -773,6 +775,7 @@ fn a_track_nothing_can_decode_or_pass_through_is_refused_with_a_reason() {
             language: None,
             default: true,
             object_audio: false,
+            description: false,
         }],
         sample_rate: 48000,
     });

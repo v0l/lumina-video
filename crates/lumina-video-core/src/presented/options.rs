@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::audio_outlook::{LayerSink, Receiver, NOTHING_PLAYS};
 use crate::audio_passthrough::{platform_route_to, PassthroughRoute, PlatformOutput, Support};
 use crate::audio_policy::{
-    opening_language, plan_audio, route_refusals, AudioCodec, Candidate, Decoders,
+    language_to_open, plan_audio, route_refusals, wanted_language, AudioCodec, Candidate, Decoders,
     OutputPreference, SinkCaps, TrackDesc,
 };
 use crate::media_backend::{AudioDecoderProvider, ContainerInfo, StreamInfo, StreamKind};
@@ -72,12 +72,13 @@ pub fn plan_tracks(
         native: &native,
         other: &none,
     };
+    let wanted = wanted_language();
     let candidates = plan_audio(
         &tracks,
         &sink,
         &table,
         preference,
-        opening_language(&tracks),
+        language_to_open(&tracks, wanted.as_deref()),
     );
     let undecodable = tracks
         .iter()

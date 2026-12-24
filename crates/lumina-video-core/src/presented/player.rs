@@ -531,7 +531,22 @@ impl PresentedPlayer {
     }
 
     fn tracks(info: &ContainerInfo, selected: Option<usize>) -> Vec<Track> {
-        info.streams_of(StreamKind::Audio)
+        let descs = info.audio_track_descs();
+        let none = |_: &crate::audio_policy::TrackDesc| false;
+        let all = |_: &crate::audio_policy::TrackDesc| true;
+        let wanted = crate::audio_policy::wanted_language();
+        let order = crate::audio_policy::track_order(
+            &descs,
+            &crate::audio_policy::SinkCaps::pcm(u32::MAX),
+            &crate::audio_policy::Decoders {
+                native: &all,
+                other: &none,
+            },
+            OutputPreference::default(),
+            crate::audio_policy::language_to_open(&descs, wanted.as_deref()),
+        );
+        let mut tracks: Vec<Track> = info
+            .streams_of(StreamKind::Audio)
             .map(|a| {
                 let mut t = Track::new(a.index as i64, "audio");
                 t.lang = a.language.clone();
@@ -540,10 +555,19 @@ impl PresentedPlayer {
                 t.channels = Some(a.channels);
                 t.sample_rate = Some(a.sample_rate);
                 t.atmos = a.object_audio();
+                t.default = a.default;
+                t.description = a.audio_description();
                 t.selected = selected == Some(a.index);
                 t
             })
-            .collect()
+            .collect();
+        tracks.sort_by_key(|t| {
+            order
+                .iter()
+                .position(|i| i64::from(*i) == t.id)
+                .unwrap_or(usize::MAX)
+        });
+        tracks
     }
 
     fn video_window(&mut self) -> Result<String, String> {

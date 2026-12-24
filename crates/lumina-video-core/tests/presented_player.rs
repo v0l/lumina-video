@@ -1788,6 +1788,98 @@ fn the_headless_check_switches_the_track_and_prints_the_route_before_and_after()
     assert!(refused.contains("no audio track to switch to"), "{refused}");
 }
 
+fn bbc_one_with_narration_first() -> ContainerInfo {
+    let mut info = media("h264", "mp2");
+    info.streams[1].language = Some("NAR".into());
+    info.streams[1].default = true;
+    info.streams.push(stream(2, StreamKind::Audio, "mp2"));
+    info.streams.push(stream(3, StreamKind::Audio, "ac3"));
+    info.streams.push(stream(4, StreamKind::Audio, "mp2"));
+    for (i, language, channels) in [(2, "eng", 2), (3, "eng", 6), (4, "gle", 2)] {
+        info.streams[i].default = false;
+        info.streams[i].language = Some(language.into());
+        info.streams[i].channels = channels;
+    }
+    info.duration = None;
+    for s in &mut info.streams {
+        s.start_time = Some(SATIP_ORIGIN);
+    }
+    info
+}
+
+fn opened_tracks(
+    info: ContainerInfo,
+    entries: Vec<CodecCaps>,
+) -> (Option<i64>, Vec<i64>, Vec<i64>) {
+    let mut rig = route_rig_from(
+        entries,
+        Arc::new(FakeOpener {
+            info,
+            seeks: Arc::new(Mutex::new(Vec::new())),
+            count: 2_000,
+            slow: None,
+        }),
+        Arc::new(FakeDecoders),
+        vec![],
+    );
+    rig.player.start("fake://channel", 0).unwrap();
+    let events = rig.play_on(0.05);
+    let listed = events
+        .iter()
+        .rev()
+        .find_map(|e| match e {
+            PlayerEvent::Tracks(t) => Some(t.clone()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    (
+        selected_track(&events),
+        listed.iter().map(|t| t.id).collect(),
+        listed
+            .iter()
+            .filter(|t| t.description)
+            .map(|t| t.id)
+            .collect(),
+    )
+}
+
+static LANGUAGE_WISH: Mutex<()> = Mutex::new(());
+
+#[test]
+fn a_channel_whose_first_track_is_narration_opens_on_the_best_main_track() {
+    let _one_at_a_time = LANGUAGE_WISH.lock().unwrap_or_else(|e| e.into_inner());
+    lumina_video_core::audio_policy::prefer_language(None);
+    let (playing, listed, described) =
+        opened_tracks(bbc_one_with_narration_first(), vec![pcm_entry()]);
+    assert_eq!(playing, Some(2), "stereo output: the English stereo track");
+    assert_eq!(
+        listed,
+        vec![3, 2, 4, 1],
+        "the list is the user's language first, best quality first, narration last"
+    );
+    assert_eq!(described, vec![1]);
+
+    let (playing, listed, _) = opened_tracks(
+        bbc_one_with_narration_first(),
+        vec![pcm_entry(), bitstream_entry("ac3", 6)],
+    );
+    assert_eq!(playing, Some(3), "a receiver that takes AC3: the 5.1 track");
+    assert_eq!(listed.last(), Some(&1));
+
+    lumina_video_core::audio_policy::prefer_language(Some("gle"));
+    let (playing, listed, _) = opened_tracks(
+        bbc_one_with_narration_first(),
+        vec![pcm_entry(), bitstream_entry("ac3", 6)],
+    );
+    lumina_video_core::audio_policy::prefer_language(None);
+    assert_eq!(
+        playing,
+        Some(4),
+        "the user's language wins over more channels"
+    );
+    assert_eq!(listed, vec![4, 3, 2, 1]);
+}
+
 #[test]
 fn every_way_to_reopen_the_audio_keeps_the_planned_route() {
     use lumina_video_core::audio_policy::OutputPreference;
