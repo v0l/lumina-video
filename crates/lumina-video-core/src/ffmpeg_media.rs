@@ -6,7 +6,7 @@ use std::time::Duration;
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi;
 
-use crate::audio::AudioSamples;
+use crate::audio::{AudioSamples, SampleRun};
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ChapterInfo, ContainerInfo,
     DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
@@ -1351,46 +1351,6 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
             next_pts: None,
             run: None,
         }))
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SampleRun {
-    start: Duration,
-    frames: u64,
-    rate: u32,
-}
-
-impl SampleRun {
-    fn end(&self) -> Duration {
-        self.start + Duration::from_nanos(self.frames * 1_000_000_000 / u64::from(self.rate.max(1)))
-    }
-
-    fn stamp(
-        run: &mut Option<SampleRun>,
-        stamped: Duration,
-        tick: Duration,
-        frames: u64,
-        rate: u32,
-    ) -> Duration {
-        let continued = run
-            .filter(|r| r.rate == rate)
-            .map(|r| r.end())
-            .filter(|end| end.abs_diff(stamped) <= tick);
-        match (continued, run.as_mut()) {
-            (Some(at), Some(r)) => {
-                r.frames += frames;
-                at
-            }
-            _ => {
-                *run = Some(SampleRun {
-                    start: stamped,
-                    frames,
-                    rate,
-                });
-                stamped
-            }
-        }
     }
 }
 

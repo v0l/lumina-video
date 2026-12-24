@@ -99,6 +99,7 @@ struct AudioHandleInner {
     audio_base_pts_us_plus1: AtomicU64,
     audio_lead_us: AtomicU64,
     picture_position_us: AtomicU64,
+    shown_picture_us: AtomicU64,
     /// Stream PTS offset in microseconds: (audio_start_time - video_start_time).
     /// Used to normalize audio position when comparing against video PTS.
     /// Positive = audio stream starts after video, negative = audio starts before video.
@@ -203,6 +204,7 @@ impl AudioHandle {
                 audio_base_pts_us_plus1: AtomicU64::new(0),
                 audio_lead_us: AtomicU64::new(0),
                 picture_position_us: AtomicU64::new(0),
+                shown_picture_us: AtomicU64::new(u64::MAX),
                 stream_pts_offset_us: AtomicI64::new(0),
                 video_start_time_us_plus1: AtomicU64::new(0),
                 timeline_origin_us_plus1: AtomicU64::new(0),
@@ -792,6 +794,16 @@ impl AudioHandle {
             .store(position.as_micros() as u64, Ordering::Relaxed);
     }
 
+    pub fn set_shown_picture(&self, position: Option<Duration>) {
+        let us = position.map_or(u64::MAX, |p| p.as_micros() as u64);
+        self.inner.shown_picture_us.store(us, Ordering::Relaxed);
+    }
+
+    pub fn shown_picture(&self) -> Option<Duration> {
+        let us = self.inner.shown_picture_us.load(Ordering::Relaxed);
+        (us != u64::MAX).then(|| Duration::from_micros(us))
+    }
+
     pub fn picture_position(&self) -> Duration {
         Duration::from_micros(self.inner.picture_position_us.load(Ordering::Relaxed))
     }
@@ -1113,6 +1125,46 @@ impl AudioSamples {
         let rate = f64::from(self.sample_rate.max(1));
         let frames = self.data.len() / channels;
         (self.media_us() as f64 + frames as f64 * 1_000_000.0 / rate) as u64
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SampleRun {
+    start: Duration,
+    frames: u64,
+    rate: u32,
+}
+
+impl SampleRun {
+    pub fn end(&self) -> Duration {
+        self.start + Duration::from_nanos(self.frames * 1_000_000_000 / u64::from(self.rate.max(1)))
+    }
+
+    pub fn stamp(
+        run: &mut Option<SampleRun>,
+        stamped: Duration,
+        tick: Duration,
+        frames: u64,
+        rate: u32,
+    ) -> Duration {
+        let continued = run
+            .filter(|r| r.rate == rate)
+            .map(|r| r.end())
+            .filter(|end| end.abs_diff(stamped) <= tick);
+        match (continued, run.as_mut()) {
+            (Some(at), Some(r)) => {
+                r.frames += frames;
+                at
+            }
+            _ => {
+                *run = Some(SampleRun {
+                    start: stamped,
+                    frames,
+                    rate,
+                });
+                stamped
+            }
+        }
     }
 }
 

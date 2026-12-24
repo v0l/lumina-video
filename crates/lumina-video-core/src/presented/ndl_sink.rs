@@ -89,6 +89,13 @@ impl NdlSink {
         }
     }
 
+    pub fn displayed_pts_us(&self) -> Option<i64> {
+        match &self.route {
+            Route::Direct(v) => v.displayed_pts_us(),
+            Route::Paced(f) => f.with_decoder(|v| v.displayed_pts_us()),
+        }
+    }
+
     pub fn fill(&self, r: &mut PipelineReading) {
         self.meter.fill_sends(r);
         if let Route::Paced(f) = &self.route {

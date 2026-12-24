@@ -1351,6 +1351,7 @@ fn a_source_that_never_returns_ends_with_the_stall_reason() {
 
 #[derive(Default)]
 struct PipelineLog {
+    shown_us: Option<i64>,
     loaded: bool,
     joined: bool,
     audio_codecs: Vec<String>,
@@ -1401,6 +1402,9 @@ impl hwmedia::Instance for Joined {
 }
 
 impl hwmedia::PresentedInstance for Joined {
+    fn displayed_pts_us(&self) -> Option<i64> {
+        self.log.lock().unwrap().shown_us
+    }
     fn target(&self) -> &PresentTarget {
         self.inner.target()
     }
@@ -1878,6 +1882,89 @@ fn a_channel_whose_first_track_is_narration_opens_on_the_best_main_track() {
         "the user's language wins over more channels"
     );
     assert_eq!(listed, vec![4, 3, 2, 1]);
+}
+
+fn film_rig(seeks: Arc<Mutex<Vec<Duration>>>, now: Arc<Mutex<f64>>) -> RouteRig {
+    let mut info = media("hevc", "ac3");
+    info.duration = Some(Duration::from_secs(600));
+    let mut rig = route_rig_from(
+        vec![pcm_entry(), bitstream_entry("ac3", 6)],
+        Arc::new(FakeOpener {
+            info,
+            seeks,
+            count: 20_000,
+            slow: None,
+        }),
+        Arc::new(FakeDecoders),
+        vec![],
+    );
+    rig.player = rig
+        .player
+        .with_clock(Arc::new(move || *now.lock().unwrap()));
+    rig
+}
+
+fn play_with_a_picture(
+    rig: &mut RouteRig,
+    now: &Arc<Mutex<f64>>,
+    secs: f64,
+    picture: impl Fn(f64, f64) -> Option<f64>,
+) {
+    let from = *now.lock().unwrap();
+    let real = std::time::Instant::now();
+    while real.elapsed().as_secs_f64() < secs {
+        let t = from + real.elapsed().as_secs_f64();
+        *now.lock().unwrap() = t;
+        let sound = rig.player.reading().feed.map_or(0.0, |f| f.position_secs);
+        rig.pipeline.lock().unwrap().shown_us = picture(t, sound).map(|s| (s * 1e6) as i64);
+        rig.player.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn a_picture_and_sound_that_stay_together_are_never_restarted_and_ones_that_part_are() {
+    use lumina_video_core::presented::sync_watch::{HOLD, SETTLE, TOLERANCE};
+    let tv_delay = 0.4;
+    let seeks = Arc::new(Mutex::new(Vec::new()));
+    let now = Arc::new(Mutex::new(0.0));
+    let mut rig = film_rig(seeks.clone(), now.clone());
+    rig.player.start("fake://film", 0).unwrap();
+
+    let settle = SETTLE.as_secs_f64() + 1.0;
+    play_with_a_picture(&mut rig, &now, settle, |_, sound| Some(sound - tv_delay));
+    assert_eq!(rig.player.resyncs(), 0, "in sync from the start");
+    assert!(seeks.lock().unwrap().is_empty());
+
+    let parted_at = *now.lock().unwrap();
+    let apart = TOLERANCE.as_secs_f64() * 4.0;
+    let before = Arc::new(Mutex::new((0u32, 0.0f64)));
+    let seen = before.clone();
+    let counted = seeks.clone();
+    play_with_a_picture(&mut rig, &now, HOLD.as_secs_f64() + 1.5, move |_, sound| {
+        let picture = sound - tv_delay + apart;
+        if counted.lock().unwrap().is_empty() {
+            *seen.lock().unwrap() = (1, picture);
+        }
+        Some(picture)
+    });
+    assert_eq!(rig.player.resyncs(), 1, "{:?}", rig.player.log());
+    let to = seeks.lock().unwrap().last().copied().unwrap();
+    let picture_then = before.lock().unwrap().1;
+    assert!(parted_at >= 0.0);
+    assert!(
+        (to.as_secs_f64() - picture_then).abs() < 1.5,
+        "playback starts again where the picture is ({picture_then:.1} s), not at {to:?}"
+    );
+
+    play_with_a_picture(&mut rig, &now, settle + 1.0, |_, sound| {
+        Some(sound - tv_delay)
+    });
+    assert_eq!(
+        rig.player.resyncs(),
+        1,
+        "once back in step it is left alone"
+    );
 }
 
 #[test]

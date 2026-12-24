@@ -24,12 +24,19 @@ pub trait PlatformPcmSink: Send {
     }
 }
 
+pub const PICTURE_STALE: Duration = Duration::from_secs(3);
+pub const PICTURE_LEARN: Duration = Duration::from_secs(3);
+pub const LATE_MARGIN: Duration = Duration::from_millis(100);
+
 pub struct FeedPace {
     lead: Duration,
     first_pts: Option<Duration>,
     played: Duration,
     last_tick: Option<Duration>,
     fed_until: Option<Duration>,
+    picture: Option<(Duration, Duration)>,
+    live_since: Option<Duration>,
+    depth: Option<Duration>,
 }
 
 impl FeedPace {
@@ -40,7 +47,37 @@ impl FeedPace {
             played: Duration::ZERO,
             last_tick: None,
             fed_until: None,
+            picture: None,
+            live_since: None,
+            depth: None,
         }
+    }
+
+    pub fn see_picture(&mut self, picture: Option<Duration>) {
+        let Some(now) = picture else {
+            self.picture = None;
+            self.live_since = None;
+            return;
+        };
+        if self.picture.map(|(seen, _)| seen) != Some(now) {
+            self.picture = Some((now, self.played));
+            self.live_since.get_or_insert(self.played);
+        }
+    }
+
+    fn picture_now(&self) -> Option<Duration> {
+        let (seen, at) = self.picture?;
+        let age = self.played.saturating_sub(at);
+        (age <= PICTURE_STALE).then(|| seen + age)
+    }
+
+    pub fn depth(&self) -> Option<Duration> {
+        self.depth
+    }
+
+    pub fn late_before(&self) -> Option<Duration> {
+        self.depth?;
+        self.picture_now().map(|p| p.saturating_sub(LATE_MARGIN))
     }
 
     pub fn tick(&mut self, now: Duration, playing: bool) {
@@ -54,6 +91,9 @@ impl FeedPace {
         self.first_pts = None;
         self.fed_until = None;
         self.played = Duration::ZERO;
+        self.picture = None;
+        self.live_since = None;
+        self.depth = None;
     }
 
     pub fn fed(&mut self, until: Duration) {
@@ -71,7 +111,28 @@ impl FeedPace {
         let first = *self.first_pts.get_or_insert(pts);
         let by_wall = first + self.played;
         let reference = platform.map_or(by_wall, |p| p.max(by_wall));
-        pts <= reference + self.lead
+        let by_the_clock = reference + self.lead;
+        let Some(picture) = self.picture_now() else {
+            self.live_since = None;
+            return pts <= by_the_clock;
+        };
+        let depth = match self.depth {
+            Some(depth) => depth,
+            None => {
+                let since = *self.live_since.get_or_insert(self.played);
+                if self.played.saturating_sub(since) < PICTURE_LEARN {
+                    return pts <= by_the_clock;
+                }
+                let learned = by_the_clock.saturating_sub(picture).max(self.lead);
+                tracing::info!(
+                    "platform audio: following the picture from here, audio is kept {} ms ahead of what is shown",
+                    learned.as_millis()
+                );
+                self.depth = Some(learned);
+                learned
+            }
+        };
+        pts <= picture + depth
     }
 }
 
@@ -238,6 +299,7 @@ pub struct BitstreamShadow {
     sample_rate: u32,
     ready: std::collections::VecDeque<crate::audio::AudioSamples>,
     owed_frames: f64,
+    run: Option<crate::audio::SampleRun>,
 }
 
 impl BitstreamShadow {
@@ -248,6 +310,7 @@ impl BitstreamShadow {
             sample_rate,
             ready: Default::default(),
             owed_frames: 0.0,
+            run: None,
         }
     }
 }
@@ -273,11 +336,18 @@ impl crate::media_backend::AudioDecode for BitstreamShadow {
         self.owed_frames += duration.as_secs_f64() * f64::from(OUTPUT_RATE);
         let whole = self.owed_frames.floor();
         self.owed_frames -= whole;
+        let clock_pts = crate::audio::SampleRun::stamp(
+            &mut self.run,
+            pts,
+            ticks_to_duration(1, self.time_base).unwrap_or(Duration::ZERO),
+            whole as u64,
+            OUTPUT_RATE,
+        );
         self.ready.push_back(crate::audio::AudioSamples {
             data: vec![0.0; whole as usize * usize::from(OUTPUT_CHANNELS)],
             sample_rate: OUTPUT_RATE,
             channels: OUTPUT_CHANNELS,
-            pts,
+            pts: clock_pts,
         });
         Ok(())
     }
@@ -300,6 +370,7 @@ impl crate::media_backend::AudioDecode for BitstreamShadow {
         self.frames.clear();
         self.ready.clear();
         self.owed_frames = 0.0;
+        self.run = None;
     }
 
     fn set_output_rate(&mut self, _sample_rate: u32) {}
@@ -361,6 +432,7 @@ impl PlatformOutput {
         });
         let queued_us = Arc::new(AtomicU64::new(0));
         let queued = queued_us.clone();
+        let (seen, origin) = (handle.clone(), origin_us.clone());
         let (p, s) = (playing.clone(), stop.clone());
         let feeder = std::thread::Builder::new()
             .name("lumina-platform-audio".into())
@@ -368,6 +440,7 @@ impl PlatformOutput {
                 let mut blocks = PcmBlocks::new(consumer, handle, rate, channels);
                 let mut pace = FeedPace::new(lead);
                 let mut first_pts: Option<Duration> = None;
+                let mut dropping = false;
                 let began = std::time::Instant::now();
                 tracing::info!(
                     "platform audio: {} is fed at real time, at most {} ms ahead",
@@ -399,12 +472,38 @@ impl PlatformOutput {
                         std::thread::sleep(IDLE_WAIT);
                         continue;
                     };
+                    pace.see_picture(seen.shown_picture().map(|shown| {
+                        shown + Duration::from_micros(origin.load(Ordering::Acquire))
+                    }));
+                    let late = pace.late_before();
+                    if frames.is_none() && late.is_some_and(|late| pts + BLOCK_DURATION < late) {
+                        if !std::mem::replace(&mut dropping, true) {
+                            tracing::warn!(
+                                "platform audio: sound is behind the picture, skipping ahead from {:.2} s",
+                                pts.as_secs_f64()
+                            );
+                        }
+                        blocks.taken(bytes.len());
+                        continue;
+                    }
                     if !pace.allows(pts, sink.position()) {
                         blocks.put_back((bytes, pts));
                         std::thread::sleep(IDLE_WAIT);
                         continue;
                     }
                     let from = *first_pts.get_or_insert(pts);
+                    let from = late.map_or(from, |late| late.max(from));
+                    if frames.is_some() && late.is_some_and(|late| pts + BLOCK_DURATION < late) {
+                        if !std::mem::replace(&mut dropping, true) {
+                            tracing::warn!(
+                                "platform audio: sound is behind the picture, skipping ahead from {:.2} s",
+                                pts.as_secs_f64()
+                            );
+                        }
+                    } else if dropping {
+                        dropping = false;
+                        tracing::info!("platform audio: sound caught the picture up");
+                    }
                     let offered = match &frames {
                         Some(frames) => {
                             frames.offer_window(from, pts + BLOCK_DURATION, sink.as_mut())
@@ -722,6 +821,36 @@ mod tests {
     }
 
     #[test]
+    fn a_long_bitstream_stamped_in_whole_milliseconds_reaches_the_sink_whole() {
+        use crate::media_backend::{AudioDecode, Receive};
+        use crate::packet_audio::OUTPUT_CHANNELS;
+        let (producer, _consumer) = audio_ring_buffer(RingBufferConfig {
+            capacity_samples: 1 << 22,
+            prefill_samples: 0,
+        });
+        let handle = AudioHandle::new();
+        let mut feed = crate::ring_feed::RingFeed::new(producer, handle.clone(), 48_000);
+        let mut shadow = BitstreamShadow::new(FrameQueue::default(), (1, 1000), 48_000);
+        let resume_ms = 1_534_000u64;
+        let frames = 30 * 60 * 48_000 / 512u64;
+        let mut sent_frames = 0u64;
+        for n in 0..frames {
+            let pts_ms = resume_ms + (n * 512 * 1000).div_ceil(48_000);
+            shadow.send(&dts_packet(pts_ms as i64, 10)).unwrap();
+            while let Ok(Receive::Item(s)) = shadow.receive() {
+                sent_frames += (s.data.len() / usize::from(OUTPUT_CHANNELS)) as u64;
+                feed.write(&s);
+                feed.service();
+            }
+        }
+        let dropped = handle.repeat_trimmed_samples() / u64::from(OUTPUT_CHANNELS);
+        assert_eq!(
+            dropped, 0,
+            "{dropped} of {sent_frames} frames of clock were dropped as repeats over 30 minutes of DTS"
+        );
+    }
+
+    #[test]
     fn a_packet_that_is_not_a_dolby_frame_and_has_no_duration_is_refused() {
         use crate::media_backend::AudioDecode;
         let mut shadow = BitstreamShadow::new(FrameQueue::default(), (1, 1000), 48_000);
@@ -732,6 +861,110 @@ mod tests {
         assert!(shadow.send(&packet).is_ok());
         packet.pts = None;
         assert!(shadow.send(&packet).is_err());
+    }
+
+    fn fed_against_a_picture(
+        picture_speed: f64,
+        secs: u64,
+        freeze: Option<(u64, u64)>,
+    ) -> (Duration, Duration, Duration) {
+        let lead = Duration::from_millis(500);
+        let tv_delay = Duration::from_millis(1033);
+        let mut pace = FeedPace::new(lead);
+        let base = Duration::from_secs(1534);
+        let (mut sent, mut now, mut picture_ran) = (0u32, Duration::ZERO, Duration::ZERO);
+        let mut worst = Duration::ZERO;
+        for ms in 0..secs * 1000 {
+            pace.tick(now, true);
+            let frozen = freeze.is_some_and(|(from, to)| (from * 1000..to * 1000).contains(&ms));
+            if !frozen {
+                picture_ran += Duration::from_secs_f64(picture_speed / 1000.0);
+            }
+            let picture = (base + picture_ran).checked_sub(tv_delay);
+            if ms % 33 == 0 {
+                pace.see_picture(picture.filter(|_| now > tv_delay));
+            }
+            while pace.allows(base + BLOCK_DURATION * sent, None) {
+                sent += 1;
+            }
+            if let (Some(p), Some(depth)) = (picture.filter(|_| ms > 8000), pace.depth()) {
+                let fed_to = base + BLOCK_DURATION * sent;
+                worst = worst.max(fed_to.abs_diff(p + depth));
+            }
+            now += Duration::from_millis(1);
+        }
+        (BLOCK_DURATION * sent, picture_ran, worst)
+    }
+
+    #[test]
+    fn the_feed_follows_the_shown_picture_all_the_time_not_the_wall_clock() {
+        for speed in [1.0, 0.94, 1.02, 0.5] {
+            let (fed, picture, worst) = fed_against_a_picture(speed, 900, None);
+            let offset = Duration::from_millis(1033 + 500)
+                + (PICTURE_LEARN + PICTURE_STALE).mul_f64((1.0 - speed).abs())
+                + BLOCK_DURATION * 4;
+            assert!(
+                fed.abs_diff(picture) <= offset,
+                "picture at {speed}x ran {picture:?} in 15 minutes, audio was fed {fed:?}"
+            );
+            assert!(
+                worst <= Duration::from_millis(80),
+                "picture at {speed}x: the feed strayed {worst:?} from its place ahead of the picture"
+            );
+        }
+        let (fed, picture, _) = fed_against_a_picture(1.0, 120, Some((40, 43)));
+        assert!(
+            fed.abs_diff(picture) <= Duration::from_millis(2100),
+            "a picture that stood still for 3 s: picture {picture:?}, audio fed {fed:?}"
+        );
+    }
+
+    #[test]
+    fn with_no_picture_reading_the_feed_keeps_to_the_clock_and_a_lost_reading_falls_back() {
+        let lead = Duration::from_millis(500);
+        let mut pace = FeedPace::new(lead);
+        let base = Duration::from_secs(10);
+        let (mut sent, mut now) = (0u32, Duration::ZERO);
+        let mut run = |pace: &mut FeedPace, ms: u64, picture: Option<Duration>| {
+            for _ in 0..ms {
+                pace.tick(now, true);
+                pace.see_picture(picture);
+                while pace.allows(base + BLOCK_DURATION * sent, None) {
+                    sent += 1;
+                }
+                now += Duration::from_millis(1);
+            }
+            BLOCK_DURATION * sent
+        };
+        let fed = run(&mut pace, 10_000, None);
+        assert!(fed.abs_diff(Duration::from_secs(10) + lead) <= BLOCK_DURATION * 2);
+        assert_eq!(pace.depth(), None);
+        assert_eq!(pace.late_before(), None);
+
+        let stuck = Some(base + Duration::from_secs(9));
+        let fed = run(&mut pace, 20_000, stuck);
+        assert!(
+            fed.abs_diff(Duration::from_secs(30) + lead) <= BLOCK_DURATION * 2,
+            "a reading that never moves is stale after {PICTURE_STALE:?}, the clock takes over: {fed:?}"
+        );
+    }
+
+    #[test]
+    fn audio_older_than_the_picture_is_named_late_so_it_can_be_skipped() {
+        let mut pace = FeedPace::new(Duration::from_millis(500));
+        let base = Duration::from_secs(100);
+        let mut now = Duration::ZERO;
+        for ms in 0..6000u64 {
+            pace.tick(now, true);
+            pace.see_picture(Some(base + Duration::from_millis(ms)));
+            pace.allows(base + Duration::from_millis(ms), None);
+            now += Duration::from_millis(1);
+        }
+        let late = pace.late_before().unwrap();
+        let picture = base + Duration::from_millis(5999);
+        assert!(late <= picture && picture - late <= LATE_MARGIN + Duration::from_millis(2));
+        pace.restart();
+        assert_eq!(pace.late_before(), None, "a seek starts the learning again");
     }
 
     #[test]

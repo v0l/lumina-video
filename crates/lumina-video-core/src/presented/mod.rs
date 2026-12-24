@@ -5,6 +5,7 @@ mod options;
 mod platform_pcm;
 mod player;
 mod seam;
+pub mod sync_watch;
 pub mod sound_output;
 pub mod video_feed;
 pub use check::check_presented;

@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::audio::AudioHandle;
 use crate::audio_policy::{OutputPreference, Route};
@@ -104,6 +105,9 @@ pub struct PresentedPlayer {
     route: Option<AudioRoute>,
     wanted_audio: Option<usize>,
     slow_polls: u32,
+    sync: super::sync_watch::SyncWatch,
+    resyncs: u32,
+    picture_at_restart: Option<i64>,
     sound: super::sound_output::SoundSource,
 }
 
@@ -135,6 +139,9 @@ impl PresentedPlayer {
             route: None,
             wanted_audio: None,
             slow_polls: 0,
+            sync: Default::default(),
+            resyncs: 0,
+            picture_at_restart: None,
             sound: Arc::new(|| {
                 crate::audio_passthrough::PlatformOutput::Unread(
                     "no sound output reader was given".into(),
@@ -747,7 +754,64 @@ impl PresentedPlayer {
         if finished {
             self.close();
         }
+        self.keep_in_sync(now);
         Ok(())
+    }
+
+    pub fn resyncs(&self) -> u32 {
+        self.resyncs
+    }
+
+    fn keep_in_sync(&mut self, now: f64) {
+        use super::sync_watch::SyncVerdict;
+        let Some(p) = self.open.as_ref() else {
+            return;
+        };
+        let picture = p.sink().and_then(|s| s.displayed_pts_us());
+        let picture = match self.picture_at_restart {
+            Some(stale) if picture == Some(stale) => None,
+            _ => {
+                self.picture_at_restart = None;
+                picture
+            }
+        };
+        if let Some(a) = p.audio() {
+            a.handle()
+                .set_shown_picture(picture.map(|us| Duration::from_micros(us.max(0) as u64)));
+        }
+        let sound_us = (p.position_secs() * 1e6) as i64;
+        let playing = !p.is_paused() && p.audio().is_some() && p.duration_secs() > 0.0;
+        let verdict = self.sync.observe(
+            Duration::from_secs_f64(now.max(0.0)),
+            picture,
+            sound_us,
+            playing,
+        );
+        match verdict {
+            SyncVerdict::InSync | SyncVerdict::Learning | SyncVerdict::Off { .. } => {}
+            SyncVerdict::Resync { error_ms } => {
+                let to = picture.map_or(sound_us, |p| p.max(0)) as f64 / 1e6;
+                self.resyncs += 1;
+                tracing::warn!(
+                    "presented: picture and sound are {error_ms} ms apart, more than {} ms for {} s: playing again from {to:.1} s (resync {})",
+                    super::sync_watch::TOLERANCE.as_millis(),
+                    super::sync_watch::HOLD.as_secs(),
+                    self.resyncs
+                );
+                self.restart(to);
+            }
+            SyncVerdict::GaveUp { error_ms } => {
+                tracing::error!(
+                    "presented: picture and sound are {error_ms} ms apart and {} resyncs in {} s did not hold, leaving it",
+                    super::sync_watch::BURST,
+                    super::sync_watch::BURST_WINDOW.as_secs()
+                );
+                self.note(format!(
+                    "sync lost: {error_ms} ms apart after {} resyncs",
+                    super::sync_watch::BURST
+                ));
+            }
+        }
     }
 
     fn position_secs(&self) -> f64 {
@@ -759,9 +823,14 @@ impl PresentedPlayer {
     }
 
     fn restart(&mut self, secs: f64) {
+        self.sync.relearn();
         let Some(p) = self.open.as_mut() else {
             return;
         };
+        self.picture_at_restart = p.sink().and_then(|s| s.displayed_pts_us());
+        if let Some(a) = p.audio() {
+            a.handle().set_shown_picture(None);
+        }
         if let Err(e) = p.seek(secs) {
             self.fail(e);
         }
