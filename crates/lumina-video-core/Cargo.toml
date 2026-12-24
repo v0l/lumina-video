@@ -10,7 +10,7 @@ categories = ["multimedia", "rendering"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-isolang = "2.4"
+isolang = { version = "2.4", features = ["list_languages"] }
 bytemuck = { version = "1.14", features = ["derive"] }
 dolby_vision = { version = "3.4.0", default-features = false }
 thiserror = { workspace = true }
