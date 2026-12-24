@@ -348,11 +348,22 @@ impl PresentedPlayer {
         let name = crate::media_names::audio_codec_name(&stream.codec);
         let channels = u16::try_from(stream.channels)
             .map_err(|_| format!("{name} has {} channels", stream.channels))?;
+        let listed = super::platform_pcm::offered_audio(&self.backend)
+            .iter()
+            .filter(|e| e.codec == Codec::Other(stream.codec.clone()))
+            .map(|e| e.max_channels)
+            .max();
+        let declared = listed.map_or(channels, |most| channels.min(most));
+        if declared < channels {
+            tracing::info!(
+                "presented: the TV pipeline lists {name} with {declared} channels, the track has {channels}: it is sent whole and declared as {declared}, the TV and the receiver map the rest"
+            );
+        }
         let sink = PlatformPcm::open_stream(
             &self.backend,
             Codec::Other(stream.codec.clone()),
             stream.sample_rate,
-            channels,
+            declared,
             stream.object_audio(),
         )
         .map_err(|why| format!("the TV pipeline refused the {name} bitstream ({why})"))?;

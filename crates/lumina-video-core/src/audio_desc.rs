@@ -189,6 +189,10 @@ pub fn pid_of_track_id(id: &str) -> Option<u16> {
 
 const DESCRIPTION_CODES: [&str; 4] = ["nar", "ad", "qad", "vis"];
 
+pub fn is_commentary(title: Option<&str>) -> bool {
+    title.is_some_and(|t| t.to_lowercase().contains("commentary"))
+}
+
 pub fn is_audio_description(
     language: Option<&str>,
     title: Option<&str>,
@@ -409,6 +413,12 @@ mod tests {
         ));
         assert!(is_audio_description(None, Some("English AD"), None));
         assert!(!is_audio_description(None, Some("Commentary"), None));
+        assert!(is_commentary(Some(
+            "Commentary with directors Chris Renaud and Pierre Coffin"
+        )));
+        assert!(is_commentary(Some("Director's COMMENTARY")));
+        assert!(!is_commentary(Some("English 7.1")));
+        assert!(!is_commentary(None));
         assert!(!is_audio_description(None, Some("Dad's cut"), None));
     }
 

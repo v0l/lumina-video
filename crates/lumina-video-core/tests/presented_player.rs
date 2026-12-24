@@ -401,14 +401,24 @@ fn c4_earc() -> lumina_video_core::presented::sound_output::SoundSource {
     sound(hwmedia::webos::device::SoundOutput::Arc)
 }
 
+const DOLBY_SADS: [[u8; 3]; 2] = [[0x15, 0x07, 0x50], [0x57, 0x06, 0x03]];
+const DTS_SAD: [u8; 3] = [0x3d, 0x1e, 0xc0];
+
 fn sound(
     output: hwmedia::webos::device::SoundOutput,
+) -> lumina_video_core::presented::sound_output::SoundSource {
+    sound_with(output, DOLBY_SADS.to_vec())
+}
+
+fn sound_with(
+    output: hwmedia::webos::device::SoundOutput,
+    sads: Vec<[u8; 3]>,
 ) -> lumina_video_core::presented::sound_output::SoundSource {
     let reading = hwmedia::webos::device::SoundReading {
         output: Ok(output),
         arc: Ok(hwmedia::webos::device::ArcState {
             activation: "eARC".into(),
-            sads: vec![[0x15, 0x07, 0x50], [0x57, 0x06, 0x03]],
+            sads,
             object_audio: Some(true),
         }),
         route: None,
@@ -633,8 +643,8 @@ fn the_bitstream_is_decoded_instead_when_the_platform_lacks_it_or_the_user_prefe
     let (mut p, _) = sync_player_with(vec![pcm_entry(), bitstream_entry("ac3", 6)], wide);
     p.start("fake://movie", 0).unwrap();
     assert!(
-        !p.passes_audio_through(),
-        "more channels than the platform takes"
+        p.passes_audio_through(),
+        "a track wider than the platform lists is still sent whole, declared at the listed width"
     );
     p.stop();
 }
@@ -1815,6 +1825,22 @@ fn opened_tracks(
     info: ContainerInfo,
     entries: Vec<CodecCaps>,
 ) -> (Option<i64>, Vec<i64>, Vec<i64>) {
+    let (playing, listed, described, _) = opened_tracks_with_log(info, entries);
+    (playing, listed, described)
+}
+
+fn opened_tracks_with_log(
+    info: ContainerInfo,
+    entries: Vec<CodecCaps>,
+) -> (Option<i64>, Vec<i64>, Vec<i64>, String) {
+    opened_on(info, entries, DOLBY_SADS.to_vec())
+}
+
+fn opened_on(
+    info: ContainerInfo,
+    entries: Vec<CodecCaps>,
+    receiver: Vec<[u8; 3]>,
+) -> (Option<i64>, Vec<i64>, Vec<i64>, String) {
     let mut rig = route_rig_from(
         entries,
         Arc::new(FakeOpener {
@@ -1826,6 +1852,10 @@ fn opened_tracks(
         Arc::new(FakeDecoders),
         vec![],
     );
+    rig.player = rig.player.with_sound(sound_with(
+        hwmedia::webos::device::SoundOutput::Arc,
+        receiver,
+    ));
     rig.player.start("fake://channel", 0).unwrap();
     let events = rig.play_on(0.05);
     let listed = events
@@ -1844,10 +1874,83 @@ fn opened_tracks(
             .filter(|t| t.description)
             .map(|t| t.id)
             .collect(),
+        rig.player.log().join(" | "),
     )
 }
 
 static LANGUAGE_WISH: Mutex<()> = Mutex::new(());
+
+fn film_with_a_commentary_track() -> ContainerInfo {
+    let mut info = media("hevc", "dts");
+    info.streams[1].language = Some("eng".into());
+    info.streams[1].default = true;
+    info.streams[1].channels = 8;
+    info.streams.push(stream(2, StreamKind::Audio, "aac"));
+    info.streams[2].language = Some("eng".into());
+    info.streams[2].default = false;
+    info.streams[2].channels = 2;
+    info.streams[2].title = Some("Commentary with directors Chris Renaud and Pierre Coffin".into());
+    info
+}
+
+#[test]
+fn a_film_never_opens_on_its_commentary_track_while_the_main_track_can_play() {
+    let _one_at_a_time = LANGUAGE_WISH.lock().unwrap_or_else(|e| e.into_inner());
+    lumina_video_core::audio_policy::prefer_language(None);
+    for (case, entries) in [
+        (
+            "the TV lists DTS with 6 channels, the track has 8",
+            vec![pcm_entry(), bitstream_entry("dts", 6)],
+        ),
+        (
+            "the TV takes 8 channel DTS",
+            vec![pcm_entry(), bitstream_entry("dts", 8)],
+        ),
+    ] {
+        let mut receiver = DOLBY_SADS.to_vec();
+        receiver.push(DTS_SAD);
+        let (playing, listed, described, log) =
+            opened_on(film_with_a_commentary_track(), entries, receiver);
+        assert_eq!(playing, Some(1), "{case}: the main track plays. {log}");
+        assert_eq!(listed, vec![1, 2], "{case}: commentary is listed last");
+        assert_eq!(
+            described,
+            Vec::<i64>::new(),
+            "{case}: commentary is not labelled as audio description"
+        );
+    }
+
+    let mut commentary_first = film_with_a_commentary_track();
+    commentary_first.streams.swap(1, 2);
+    commentary_first.streams[1].index = 1;
+    commentary_first.streams[2].index = 2;
+    commentary_first.streams[1].default = true;
+    commentary_first.streams[2].default = false;
+    let mut with_dts = DOLBY_SADS.to_vec();
+    with_dts.push(DTS_SAD);
+    let (playing, listed, _, log) = opened_on(
+        commentary_first,
+        vec![pcm_entry(), bitstream_entry("dts", 6)],
+        with_dts,
+    );
+    assert_eq!(
+        playing,
+        Some(2),
+        "a commentary flagged default still loses. {log}"
+    );
+    assert_eq!(listed, vec![2, 1]);
+
+    let (playing, _, _, log) = opened_on(
+        film_with_a_commentary_track(),
+        vec![pcm_entry()],
+        DOLBY_SADS.to_vec(),
+    );
+    assert_eq!(
+        playing,
+        Some(2),
+        "with no way at all to play the main track, sound beats silence. {log}"
+    );
+}
 
 #[test]
 fn a_channel_whose_first_track_is_narration_opens_on_the_best_main_track() {

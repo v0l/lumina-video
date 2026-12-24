@@ -98,6 +98,12 @@ impl StreamInfo {
             )
     }
 
+    pub fn beside_the_main_sound(&self) -> bool {
+        self.audio_description()
+            || (self.kind == StreamKind::Audio
+                && crate::audio_desc::is_commentary(self.title.as_deref()))
+    }
+
     pub fn with_picture_size_from_parameter_sets(mut self) -> StreamInfo {
         if self.kind == StreamKind::Video && (self.width == 0 || self.height == 0) {
             match crate::annexb::picture_size(&self.codec, &self.extradata) {
@@ -156,7 +162,7 @@ impl ContainerInfo {
                 language: s.language.clone(),
                 default: s.default,
                 object_audio: s.object_audio(),
-                description: s.audio_description(),
+                description: s.beside_the_main_sound(),
             })
             .collect()
     }

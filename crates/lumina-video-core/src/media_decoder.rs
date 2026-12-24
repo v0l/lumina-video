@@ -142,7 +142,7 @@ fn track_descs(candidates: &[&StreamInfo]) -> Vec<TrackDesc> {
             language: s.language.as_deref().and_then(normalize_language),
             default: s.default,
             object_audio: s.object_audio(),
-            description: s.audio_description(),
+            description: s.beside_the_main_sound(),
         })
         .collect()
 }
