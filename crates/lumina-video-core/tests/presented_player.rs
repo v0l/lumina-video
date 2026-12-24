@@ -123,6 +123,16 @@ fn packets_from(start: Duration, count: usize) -> Vec<(usize, i64, bool)> {
     out
 }
 
+const SHORT_SOURCE_PACKETS: usize = 1_000;
+
+fn packets_after_a_seek(count: usize) -> usize {
+    if count > SHORT_SOURCE_PACKETS {
+        count
+    } else {
+        count.min(10)
+    }
+}
+
 struct FakeDemux {
     info: ContainerInfo,
     opened: std::time::Instant,
@@ -171,7 +181,7 @@ impl Demuxer for FakeDemux {
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
         self.seeks.lock().unwrap().push(position);
         self.pending.clear();
-        self.packets = packets_from(position, self.count.min(10));
+        self.packets = packets_from(position, packets_after_a_seek(self.count));
         self.at = 0;
         Ok(())
     }
