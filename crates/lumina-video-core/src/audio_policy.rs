@@ -234,11 +234,7 @@ pub fn playability(
 
 fn language_matches(track: &TrackDesc, preferred: Option<&str>) -> bool {
     match (preferred, track.language.as_deref()) {
-        (Some(p), Some(l)) => {
-            let p = p.to_lowercase();
-            let l = l.to_lowercase();
-            l == p || l.starts_with(&p) || p.starts_with(&l)
-        }
+        (Some(p), Some(l)) => crate::media_info::same_language(p, l),
         _ => false,
     }
 }
@@ -1052,7 +1048,22 @@ mod tests {
         ];
         assert_eq!(opening_language(&bbc), Some("eng"));
         assert_eq!(language_to_open(&bbc, Some("gle")), Some("gle"));
-        assert_eq!(language_to_open(&bbc, Some("ga")), Some("eng"));
+        assert_eq!(language_to_open(&bbc, Some("ga")), Some("ga"));
+        assert_eq!(language_to_open(&bbc, Some("en-IE")), Some("en-IE"));
+        assert_eq!(
+            plan_audio(
+                &bbc,
+                &SinkCaps::pcm(2),
+                &Decoders {
+                    native: &all_decoders,
+                    other: &|_| false,
+                },
+                OutputPreference::Auto,
+                Some("ga"),
+            )[0]
+            .track,
+            2
+        );
         assert_eq!(language_to_open(&bbc, Some("deu")), Some("eng"));
         assert_eq!(language_to_open(&bbc, None), Some("eng"));
         let film = vec![

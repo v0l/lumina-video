@@ -658,55 +658,76 @@ pub fn redact_credentials(text: &str) -> String {
     out
 }
 
-pub fn normalize_language(tag: &str) -> Option<String> {
+const ISO_639_2_BIBLIOGRAPHIC: [(&str, &str); 20] = [
+    ("alb", "sqi"),
+    ("arm", "hye"),
+    ("baq", "eus"),
+    ("bur", "mya"),
+    ("chi", "zho"),
+    ("cze", "ces"),
+    ("dut", "nld"),
+    ("fre", "fra"),
+    ("geo", "kat"),
+    ("ger", "deu"),
+    ("gre", "ell"),
+    ("ice", "isl"),
+    ("mac", "mkd"),
+    ("mao", "mri"),
+    ("may", "msa"),
+    ("per", "fas"),
+    ("rum", "ron"),
+    ("slo", "slk"),
+    ("tib", "bod"),
+    ("wel", "cym"),
+];
+
+fn primary_subtag(tag: &str) -> Option<String> {
     let tag = tag.trim().to_ascii_lowercase();
     let primary = tag.split(['-', '_']).next().unwrap_or("");
-    if primary.is_empty() || primary == "und" || primary == "zxx" {
-        return None;
-    }
-    if primary.len() == 2 {
-        return Some(primary.to_string());
-    }
-    const THREE_TO_TWO: &[(&str, &str)] = &[
-        ("eng", "en"),
-        ("fra", "fr"),
-        ("fre", "fr"),
-        ("deu", "de"),
-        ("ger", "de"),
-        ("spa", "es"),
-        ("ita", "it"),
-        ("por", "pt"),
-        ("rus", "ru"),
-        ("jpn", "ja"),
-        ("kor", "ko"),
-        ("zho", "zh"),
-        ("chi", "zh"),
-        ("ara", "ar"),
-        ("hin", "hi"),
-        ("nld", "nl"),
-        ("dut", "nl"),
-        ("swe", "sv"),
-        ("nor", "no"),
-        ("dan", "da"),
-        ("fin", "fi"),
-        ("pol", "pl"),
-        ("tur", "tr"),
-        ("ces", "cs"),
-        ("cze", "cs"),
-        ("ell", "el"),
-        ("gre", "el"),
-        ("heb", "he"),
-        ("hun", "hu"),
-        ("ukr", "uk"),
-        ("vie", "vi"),
-        ("tha", "th"),
-        ("ind", "id"),
-    ];
-    THREE_TO_TWO
+    (!primary.is_empty() && primary != "und" && primary != "zxx").then(|| primary.to_string())
+}
+
+pub fn language_of(tag: &str) -> Option<isolang::Language> {
+    let primary = primary_subtag(tag)?;
+    let terminology = ISO_639_2_BIBLIOGRAPHIC
         .iter()
-        .find(|(three, _)| *three == primary)
-        .map(|(_, two)| (*two).to_string())
-        .or(Some(primary.to_string()))
+        .find(|(bibliographic, _)| *bibliographic == primary)
+        .map_or(primary.as_str(), |(_, terminology)| terminology);
+    match terminology.len() {
+        2 => isolang::Language::from_639_1(terminology),
+        3 => isolang::Language::from_639_3(terminology),
+        _ => None,
+    }
+}
+
+pub fn normalize_language(tag: &str) -> Option<String> {
+    let primary = primary_subtag(tag)?;
+    Some(match language_of(tag) {
+        Some(language) => language
+            .to_639_1()
+            .unwrap_or_else(|| language.to_639_3())
+            .to_string(),
+        None => primary,
+    })
+}
+
+pub fn same_language(a: &str, b: &str) -> bool {
+    match (normalize_language(a), normalize_language(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+pub fn language_name(tag: &str) -> Option<&'static str> {
+    language_of(tag).map(|language| language.to_name())
+}
+
+pub fn spoken_languages() -> Vec<(&'static str, &'static str)> {
+    let mut all: Vec<(&'static str, &'static str)> = isolang::languages()
+        .filter_map(|language| Some((language.to_639_1()?, language.to_name())))
+        .collect();
+    all.sort_by_key(|(_, name)| *name);
+    all
 }
 
 pub fn subtitle_flags_from_title(title: &str) -> (bool, bool) {
@@ -785,6 +806,42 @@ mod tests {
         assert_eq!(normalize_language("und"), None);
         assert_eq!(normalize_language(""), None);
         assert_eq!(normalize_language("tlh").as_deref(), Some("tlh"));
+    }
+
+    #[test]
+    fn two_tags_of_one_language_match_whatever_their_form() {
+        for (a, b) in [
+            ("ga", "gle"),
+            ("en-IE", "eng"),
+            ("ENG", "en"),
+            ("fre", "fra"),
+            ("ger", "de"),
+            ("cy", "wel"),
+        ] {
+            assert!(same_language(a, b), "{a} and {b}");
+        }
+        for (a, b) in [
+            ("en", "nar"),
+            ("ga", "gla"),
+            ("en", "und"),
+            ("", "eng"),
+            ("de", "da"),
+        ] {
+            assert!(!same_language(a, b), "{a} and {b}");
+        }
+        assert_eq!(language_name("gle"), Some("Irish"));
+        assert_eq!(language_name("ger"), Some("German"));
+        assert_eq!(language_name("en-GB"), Some("English"));
+        assert_eq!(language_name("qaa"), None);
+        let listed = spoken_languages();
+        assert!(listed.contains(&("ga", "Irish")) && listed.contains(&("en", "English")));
+        assert!(
+            listed.windows(2).all(|w| w[0].1 <= w[1].1),
+            "sorted by name"
+        );
+        assert!(listed
+            .iter()
+            .all(|(code, name)| language_name(code) == Some(*name)));
     }
 
     #[test]
