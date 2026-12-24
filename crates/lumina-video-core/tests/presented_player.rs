@@ -126,7 +126,8 @@ fn packets_from(start: Duration, count: usize) -> Vec<(usize, i64, bool)> {
 struct FakeDemux {
     info: ContainerInfo,
     opened: std::time::Instant,
-    audio: usize,
+    audio: Vec<usize>,
+    pending: std::collections::VecDeque<(usize, i64, bool)>,
     packets: Vec<(usize, i64, bool)>,
     at: usize,
     seeks: Arc<Mutex<Vec<Duration>>>,
@@ -139,6 +140,9 @@ impl Demuxer for FakeDemux {
         &self.info
     }
     fn read(&mut self) -> Result<Option<Packet>, MediaError> {
+        if let Some((s, pts, key)) = self.pending.pop_front() {
+            return Ok(Some(packet(s, pts, key)));
+        }
         let held = self
             .slow
             .as_ref()
@@ -155,15 +159,18 @@ impl Demuxer for FakeDemux {
             let sent = Duration::from_micros(*pts as u64).saturating_sub(self.info.origin());
             std::thread::sleep(sent.saturating_sub(self.opened.elapsed()));
         }
-        let p = self
-            .packets
-            .get(self.at)
-            .map(|(s, pts, key)| packet(if *s == 0 { 0 } else { self.audio }, *pts, *key));
+        let next = self.packets.get(self.at).copied();
         self.at += 1;
-        Ok(p)
+        if let Some((1, pts, key)) = next {
+            self.pending
+                .extend(self.audio.iter().map(|s| (*s, pts, key)));
+            return self.read();
+        }
+        Ok(next.map(|(s, pts, key)| packet(s, pts, key)))
     }
     fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
         self.seeks.lock().unwrap().push(position);
+        self.pending.clear();
         self.packets = packets_from(position, self.count.min(10));
         self.at = 0;
         Ok(())
@@ -173,8 +180,8 @@ impl Demuxer for FakeDemux {
             .info
             .streams_of(StreamKind::Audio)
             .map(|s| s.index)
-            .find(|i| streams.contains(i))
-            .unwrap_or(self.audio);
+            .filter(|i| streams.contains(i))
+            .collect();
         Ok(())
     }
     fn can_seek(&self) -> bool {
@@ -197,7 +204,8 @@ impl DemuxerProvider for FakeOpener {
         Ok(Box::new(FakeDemux {
             info: self.info.clone(),
             opened: std::time::Instant::now(),
-            audio: 1,
+            audio: vec![1],
+            pending: Default::default(),
             packets: packets_from(self.info.origin(), self.count),
             at: 0,
             seeks: self.seeks.clone(),
@@ -1464,6 +1472,25 @@ fn satip_channel(live: bool) -> ContainerInfo {
 }
 
 fn route_rig(entries: Vec<CodecCaps>, live: bool, refuse: Vec<&'static str>) -> RouteRig {
+    route_rig_from(
+        entries,
+        Arc::new(FakeOpener {
+            info: satip_channel(live),
+            seeks: Arc::new(Mutex::new(Vec::new())),
+            count: 2_000,
+            slow: None,
+        }),
+        Arc::new(FakeDecoders),
+        refuse,
+    )
+}
+
+fn route_rig_from(
+    entries: Vec<CodecCaps>,
+    demuxers: Arc<dyn DemuxerProvider>,
+    decoders: Arc<dyn AudioDecoderProvider>,
+    refuse: Vec<&'static str>,
+) -> RouteRig {
     let mut caps = tv_caps(true);
     caps.entries.extend(entries);
     let pipeline = Arc::new(Mutex::new(PipelineLog::default()));
@@ -1477,13 +1504,8 @@ fn route_rig(entries: Vec<CodecCaps>, live: bool, refuse: Vec<&'static str>) -> 
             log: pipeline.clone(),
             refuse,
         }),
-        Arc::new(FakeOpener {
-            info: satip_channel(live),
-            seeks: Arc::new(Mutex::new(Vec::new())),
-            count: 2_000,
-            slow: None,
-        }),
-        Arc::new(FakeDecoders),
+        demuxers,
+        decoders,
         Some("window-1".into()),
         (1920, 1080),
     )
@@ -1567,6 +1589,95 @@ fn switching_the_audio_track_of_a_live_channel_stays_on_the_tv_pipeline() {
         "the audio clock advances"
     );
     assert!(buffering_changes(&events) <= 1, "{events:?}");
+}
+
+fn live_channel_server(file: &str, lasts: Duration, ahead: Duration) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = std::fs::read(data(file)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { break };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let _ = s.read(&mut [0u8; 2048]);
+                let _ = write!(
+                    s,
+                    "HTTP/1.0 200 OK\r\nContent-Type: video/mp2t\r\nConnection: close\r\n\r\n"
+                );
+                let began = std::time::Instant::now();
+                let size = body.len();
+                for (i, chunk) in body.chunks(188 * 7).enumerate() {
+                    let due = lasts.mul_f64((i * 188 * 7) as f64 / size as f64);
+                    std::thread::sleep(due.saturating_sub(began.elapsed() + ahead));
+                    if s.write_all(chunk).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    format!("http://127.0.0.1:{port}/?src=1&freq=10847&msys=dvbs2")
+}
+
+fn positions(events: &[PlayerEvent]) -> Vec<f64> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            PlayerEvent::Position(s) => Some(*s),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_real_live_channel_keeps_its_position_when_the_audio_track_changes() {
+    switch_tracks_on_a_real_live_channel(0);
+}
+
+#[test]
+fn a_real_live_channel_read_two_seconds_ahead_keeps_its_position_too() {
+    switch_tracks_on_a_real_live_channel(2);
+}
+
+fn switch_tracks_on_a_real_live_channel(ahead: u64) {
+    let mut rig = route_rig_from(
+        vec![pcm_entry(), bitstream_entry("ac3", 6)],
+        Arc::new(lumina_video_core::ffmpeg_media::FfmpegDemuxerProvider),
+        Arc::new(lumina_video_core::ffmpeg_media::FfmpegAudioProvider),
+        vec![],
+    );
+    use lumina_video_core::presented::AudioRoute;
+    let url = live_channel_server(
+        "synth_live_mp2_ac3.ts",
+        Duration::from_secs(7),
+        Duration::from_secs(ahead),
+    );
+    rig.player.start(&url, 0).unwrap();
+    rig.play_on(2.0);
+    assert_eq!(
+        rig.player.audio_route(),
+        Some(AudioRoute::PlatformBitstream)
+    );
+    for (track, route) in [
+        (1, AudioRoute::PlatformPcm),
+        (2, AudioRoute::PlatformBitstream),
+    ] {
+        let before = rig.player.reading().feed.unwrap().position_secs;
+        let fed_before = rig.pipeline.lock().unwrap().fed.len();
+        rig.player.set_audio(track);
+        let events = rig.play_on(1.0);
+        assert_eq!(rig.player.audio_route(), Some(route));
+        let lowest = positions(&events).into_iter().fold(f64::MAX, f64::min);
+        let first = rig.pipeline.lock().unwrap().fed[fed_before].1 as f64 / 1e6;
+        assert!(
+            lowest >= before - 0.1 && first >= before - 0.1,
+            "track {track}: at {before} s the position fell to {lowest} s and the TV was fed audio of {first} s: {:#?}",
+            rig.player.log()
+        );
+        assert_eq!(buffering_changes(&events), 0, "{:#?}", rig.player.log());
+    }
 }
 
 #[test]
@@ -1727,8 +1838,16 @@ fn every_way_to_reopen_the_audio_keeps_the_planned_route() {
             rig.player.set_audio(2);
             rig.play_on(0.05);
             assert_eq!(rig.player.audio_route(), Some(route), "before {what}");
+            let before = rig.player.reading().feed.unwrap().position_secs;
             trigger(&mut rig);
             let events = rig.play_on(0.1);
+            if !name.contains("reconnect") {
+                let lowest = positions(&events).into_iter().fold(f64::MAX, f64::min);
+                assert!(
+                    lowest >= before - 0.1,
+                    "{what}: the position fell from {before} to {lowest}"
+                );
+            }
             assert!(
                 !events.iter().any(|e| matches!(e, PlayerEvent::Failed(_))),
                 "{what}: {events:?}"

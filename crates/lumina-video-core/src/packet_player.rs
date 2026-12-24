@@ -260,6 +260,7 @@ pub struct PacketPlayer<S: PacketSink> {
     silence: SilenceWatch,
     stall: StallWatch,
     audio_packets: u64,
+    last_audio_us: Option<i64>,
     started_at: std::time::Instant,
     demux_done: bool,
     first_presented: bool,
@@ -278,6 +279,23 @@ fn secs_of(us: i64) -> f64 {
     us as f64 / 1_000_000.0
 }
 
+fn active_streams(
+    info: &ContainerInfo,
+    can_seek: bool,
+    video: Option<usize>,
+    audio: Option<usize>,
+) -> Vec<usize> {
+    let mut active: Vec<usize> = video.into_iter().chain(audio).collect();
+    if !can_seek && audio.is_some() {
+        let others = info
+            .streams_of(crate::media_backend::StreamKind::Audio)
+            .map(|s| s.index)
+            .filter(|i| Some(*i) != audio);
+        active.extend(others);
+    }
+    active
+}
+
 fn packet_us(packet: &Packet, time_base: (i32, i32), origin: Duration) -> Option<i64> {
     let ticks = packet.pts.or(packet.dts)?;
     crate::media_backend::ticks_to_us(ticks, time_base).map(|us| us - origin.as_micros() as i64)
@@ -293,11 +311,12 @@ impl<S: PacketSink> PacketPlayer<S> {
         let info = inner.info().clone();
         let origin = info.origin();
         let audio_stream = audio.as_ref().map(|a| a.0);
-        let active: Vec<usize> = sink
-            .iter()
-            .map(|s| s.stream())
-            .chain(audio_stream)
-            .collect();
+        let active = active_streams(
+            &info,
+            inner.can_seek(),
+            sink.as_ref().map(|s| s.stream()),
+            audio_stream,
+        );
         let _ = inner.set_active_streams(&active);
         let mut audio = audio;
         let mut start_us = 0;
@@ -349,6 +368,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             silence: SilenceWatch::default(),
             stall,
             audio_packets: 0,
+            last_audio_us: None,
             started_at: std::time::Instant::now(),
             demux_done: false,
             position_us: start_us,
@@ -498,7 +518,9 @@ impl<S: PacketSink> PacketPlayer<S> {
                 self.audio_started = true;
                 audio.start();
             }
-            if self.sink.is_none() && self.device_reading().is_none() {
+            if self.device_reading().is_some() {
+                self.last_audio_us = at.or(self.last_audio_us);
+            } else if self.sink.is_none() {
                 if let Some(p) = at {
                     self.position_us = p;
                 }
@@ -634,6 +656,11 @@ impl<S: PacketSink> PacketPlayer<S> {
         let audio_ms = audio_samples as u64 * 1000
             / (u64::from(crate::packet_audio::OUTPUT_RATE)
                 * u64::from(crate::packet_audio::OUTPUT_CHANNELS));
+        let audio_ms = audio_ms
+            + self
+                .audio
+                .as_ref()
+                .map_or(0, |a| a.queued().as_millis() as u64);
         if audio_ms > 0 {
             return audio_ms;
         }
@@ -795,6 +822,7 @@ impl<S: PacketSink> PacketPlayer<S> {
             a.flush();
         }
         self.held = None;
+        self.last_audio_us = None;
         self.clock.clear();
         self.video_queue.clear();
         self.clock_noted = false;
@@ -817,11 +845,28 @@ impl<S: PacketSink> PacketPlayer<S> {
     }
 
     pub fn release_outputs(&mut self, with_sink: bool) {
-        self.audio = None;
+        self.retire_audio();
         if with_sink {
             if let Some(mut s) = self.sink.take() {
                 s.close();
             }
+        }
+    }
+
+    fn retire_audio(&mut self) {
+        let Some(old) = self.audio.take() else {
+            return;
+        };
+        let read = self.last_audio_us.take();
+        let Some(read) = read.filter(|_| self.demux.is_live()) else {
+            return;
+        };
+        let samples = old.backlog_samples() + old.capacity();
+        let reach = samples as u64 * 1_000_000
+            / (u64::from(crate::packet_audio::OUTPUT_RATE)
+                * u64::from(crate::packet_audio::OUTPUT_CHANNELS));
+        if (read - self.position_us).unsigned_abs() > reach {
+            self.position_us = read;
         }
     }
 
@@ -831,18 +876,19 @@ impl<S: PacketSink> PacketPlayer<S> {
         mut audio: PacketAudio,
         sink: Option<S>,
     ) -> Result<(), String> {
+        self.retire_audio();
         audio.set_origin(self.origin);
         if let Some(mut s) = sink {
             s.set_paused(self.paused);
             self.sink = Some(s);
             self.video_ended = false;
         }
-        let active: Vec<usize> = self
-            .sink
-            .iter()
-            .map(|s| s.stream())
-            .chain([stream])
-            .collect();
+        let active = active_streams(
+            &self.info,
+            self.demux.can_seek(),
+            self.sink.as_ref().map(|s| s.stream()),
+            Some(stream),
+        );
         let _ = self.demux.set_active_streams(&active);
         self.audio = Some(audio);
         self.audio_started = false;
@@ -857,6 +903,10 @@ impl<S: PacketSink> PacketPlayer<S> {
             self.clock.clear();
             self.clock_noted = false;
             self.audio_ended = false;
+            let start = self.origin + Duration::from_micros(self.position_us.max(0) as u64);
+            if let Some(a) = self.audio.as_mut() {
+                a.expect_start(Some(start));
+            }
             if self.demux_done {
                 self.end_of_stream()?;
             }
@@ -1358,6 +1408,40 @@ mod tests {
         assert_eq!(log.lock().unwrap().offered, vec![0, 40_000, 80_000]);
         assert_eq!(log.lock().unwrap().resets, 0);
         assert!(seeks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stream_that_cannot_seek_keeps_reading_every_audio_track() {
+        let info = ContainerInfo {
+            streams: vec![
+                stream(0, StreamKind::Video),
+                stream(1, StreamKind::Audio),
+                stream(2, StreamKind::Audio),
+            ],
+            ..ContainerInfo::default()
+        };
+        assert_eq!(active_streams(&info, true, Some(0), Some(2)), [0, 2]);
+        assert_eq!(active_streams(&info, false, Some(0), Some(2)), [0, 2, 1]);
+        assert_eq!(active_streams(&info, false, Some(0), None), [0]);
+    }
+
+    #[test]
+    fn a_live_track_change_starts_at_the_playhead_unless_the_timeline_jumped() {
+        let second = 1_000_000;
+        for (read, expected) in [
+            (None, 15 * second),
+            (Some(15 * second + 200_000), 15 * second),
+            (Some(900 * second), 900 * second),
+            (Some(2 * second), 2 * second),
+        ] {
+            let (d, _) = source_of(3, true);
+            let mut p = PacketPlayer::<FakeSink>::new(d, 0, None, Some((1, audio())));
+            p.position_us = 15 * second;
+            p.last_audio_us = read;
+            p.switch_audio(1, audio(), None).unwrap();
+            assert_eq!(p.position_us, expected, "last audio read at {read:?}");
+            assert_eq!(p.last_audio_us, None);
+        }
     }
 
     #[test]

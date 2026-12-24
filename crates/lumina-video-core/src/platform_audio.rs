@@ -29,6 +29,7 @@ pub struct FeedPace {
     first_pts: Option<Duration>,
     played: Duration,
     last_tick: Option<Duration>,
+    fed_until: Option<Duration>,
 }
 
 impl FeedPace {
@@ -38,6 +39,7 @@ impl FeedPace {
             first_pts: None,
             played: Duration::ZERO,
             last_tick: None,
+            fed_until: None,
         }
     }
 
@@ -50,7 +52,19 @@ impl FeedPace {
 
     pub fn restart(&mut self) {
         self.first_pts = None;
+        self.fed_until = None;
         self.played = Duration::ZERO;
+    }
+
+    pub fn fed(&mut self, until: Duration) {
+        self.fed_until = Some(until);
+    }
+
+    pub fn queued(&self, platform: Option<Duration>) -> Duration {
+        let (Some(first), Some(until)) = (self.first_pts, self.fed_until) else {
+            return Duration::ZERO;
+        };
+        until.saturating_sub(platform.unwrap_or(first + self.played))
     }
 
     pub fn allows(&mut self, pts: Duration, platform: Option<Duration>) -> bool {
@@ -297,6 +311,7 @@ pub struct PlatformOutput {
     playing: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     origin_us: Arc<AtomicU64>,
+    queued_us: Arc<AtomicU64>,
     feeder: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -344,6 +359,8 @@ impl PlatformOutput {
             sink,
             origin_us: origin_us.clone(),
         });
+        let queued_us = Arc::new(AtomicU64::new(0));
+        let queued = queued_us.clone();
         let (p, s) = (playing.clone(), stop.clone());
         let feeder = std::thread::Builder::new()
             .name("lumina-platform-audio".into())
@@ -364,6 +381,10 @@ impl PlatformOutput {
                 while !s.load(Ordering::Acquire) {
                     let playing = p.load(Ordering::Acquire);
                     pace.tick(began.elapsed(), playing);
+                    queued.store(
+                        pace.queued(sink.position()).as_micros() as u64,
+                        Ordering::Release,
+                    );
                     if !playing {
                         std::thread::sleep(IDLE_WAIT);
                         continue;
@@ -391,7 +412,19 @@ impl PlatformOutput {
                         None => sink.offer(&bytes, pts),
                     };
                     match offered {
-                        Ok(PcmOffer::Taken) => blocks.taken(bytes.len()),
+                        Ok(PcmOffer::Taken) => {
+                            let frames = bytes.len() as u64 / (2 * u64::from(channels.max(1)));
+                            pace.fed(
+                                pts + Duration::from_micros(
+                                    frames * 1_000_000 / u64::from(rate.max(1)),
+                                ),
+                            );
+                            queued.store(
+                                pace.queued(sink.position()).as_micros() as u64,
+                                Ordering::Release,
+                            );
+                            blocks.taken(bytes.len())
+                        }
                         Ok(PcmOffer::Busy) => {
                             blocks.put_back((bytes, pts));
                             std::thread::sleep(BUSY_WAIT);
@@ -407,6 +440,7 @@ impl PlatformOutput {
             playing,
             stop,
             origin_us,
+            queued_us,
             feeder: feeder.ok(),
         }
     }
@@ -424,6 +458,10 @@ impl Transport for PlatformOutput {
     fn set_origin(&mut self, origin: Duration) {
         self.origin_us
             .store(origin.as_micros() as u64, Ordering::Release);
+    }
+
+    fn queued(&self) -> Duration {
+        Duration::from_micros(self.queued_us.load(Ordering::Acquire))
     }
 }
 
@@ -733,6 +771,24 @@ mod tests {
         pace.restart();
         assert!(pace.allows(Duration::from_secs(90), None));
         assert!(!pace.allows(Duration::from_secs(91), None));
+    }
+
+    #[test]
+    fn what_the_platform_still_holds_is_what_it_was_fed_less_what_it_played() {
+        let ms = Duration::from_millis;
+        let mut pace = FeedPace::new(ms(500));
+        assert_eq!(pace.queued(None), Duration::ZERO);
+        pace.tick(ms(0), true);
+        assert!(pace.allows(ms(9_000), None));
+        pace.fed(ms(9_500));
+        assert_eq!(pace.queued(None), ms(500));
+        pace.tick(ms(200), true);
+        assert_eq!(pace.queued(None), ms(300));
+        assert_eq!(pace.queued(Some(ms(9_100))), ms(400));
+        pace.tick(ms(900), true);
+        assert_eq!(pace.queued(None), Duration::ZERO);
+        pace.restart();
+        assert_eq!(pace.queued(None), Duration::ZERO);
     }
 
     #[test]

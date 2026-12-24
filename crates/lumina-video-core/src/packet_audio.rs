@@ -13,6 +13,9 @@ pub trait Transport: Send {
     fn pause(&mut self);
     fn flush(&mut self) {}
     fn set_origin(&mut self, _origin: Duration) {}
+    fn queued(&self) -> Duration {
+        Duration::ZERO
+    }
     fn tune(&mut self, _refill_gap: Option<crate::audio_buffer::RefillGap>) {}
 }
 
@@ -268,6 +271,11 @@ impl PacketAudio {
     }
 
     pub fn has_room(&self) -> bool {
+        let half = self.capacity() / 2;
+        self.backlog_samples() < half
+    }
+
+    pub fn backlog_samples(&self) -> usize {
         use std::sync::atomic::Ordering;
         let decoded = self.shared.decoded();
         let half = decoded.feed.capacity() / 2;
@@ -276,7 +284,7 @@ impl PacketAudio {
             measured => measured,
         };
         let coming = self.shared.packets_in_flight.load(Ordering::Acquire) * per_packet;
-        decoded.feed.fill_level() + decoded.feed.pending_samples() + coming < half
+        decoded.feed.fill_level() + decoded.feed.pending_samples() + coming
     }
 
     pub fn expect_start(&mut self, start: Option<Duration>) {
@@ -289,6 +297,10 @@ impl PacketAudio {
 
     pub fn service(&mut self) {
         self.shared.decoded().feed.service();
+    }
+
+    pub fn queued(&self) -> Duration {
+        self.transport.queued()
     }
 
     pub fn fill_level(&self) -> usize {
