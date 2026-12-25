@@ -1188,6 +1188,13 @@ pub trait VideoDecoderBackend: Send {
         Ok(()) // Default no-op
     }
 
+    fn set_audio_preference(
+        &mut self,
+        _preference: crate::audio_policy::OutputPreference,
+    ) -> Result<(), VideoError> {
+        Ok(())
+    }
+
     /// Returns true if this decoder handles audio playback internally.
     ///
     /// Decoders like macOS VideoToolbox (AVPlayer) and Android ExoPlayer
@@ -1358,6 +1365,13 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn set_volume(&mut self, volume: f32) -> Result<(), VideoError> {
         (**self).set_volume(volume)
+    }
+
+    fn set_audio_preference(
+        &mut self,
+        preference: crate::audio_policy::OutputPreference,
+    ) -> Result<(), VideoError> {
+        (**self).set_audio_preference(preference)
     }
 
     fn duration(&self) -> Option<Duration> {

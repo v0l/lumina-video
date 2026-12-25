@@ -107,6 +107,18 @@ object LuminaVideo {
         }
     }
 
+    @JvmStatic
+    fun useContext(context: Context) {
+        if (appContext == null) appContext = context.applicationContext
+    }
+
+    @JvmStatic
+    fun readAudio(context: Context): String = DeviceAudio.read(context)
+
+    @JvmStatic
+    fun readTracks(context: Context, url: String, timeoutMs: Long): String =
+        DeviceAudio.tracks(context, url, timeoutMs)
+
     /**
      * Creates an ExoPlayer instance and returns a configured bridge.
      *
@@ -117,7 +129,8 @@ object LuminaVideo {
      * @return Configured ExoPlayerBridge, or null if init() wasn't called or creation failed
      */
     @JvmStatic
-    fun createPlayer(nativeHandle: Long): ExoPlayerBridge? {
+    @JvmOverloads
+    fun createPlayer(nativeHandle: Long, audioOrders: String = ""): ExoPlayerBridge? {
         val ctx = appContext
         if (ctx == null) {
             Log.e(TAG, "createPlayer() called before init(). Call LuminaVideo.init(activity) in onCreate().")
@@ -125,7 +138,7 @@ object LuminaVideo {
         }
 
         val bridge = ExoPlayerBridge(nativeHandle)
-        if (!bridge.initializeWithPlayer(ctx, builderFactory?.invoke(ctx) ?: customBuilder)) {
+        if (!bridge.initializeWithPlayer(ctx, builderFactory?.invoke(ctx) ?: customBuilder, audioOrders)) {
             Log.e(TAG, "createPlayer() failed: ExoPlayer creation timed out or threw")
             return null
         }

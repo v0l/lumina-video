@@ -45,6 +45,7 @@ pub enum DecodeCommand {
     SelectSubtitle(Option<u32>),
     SelectVariant(Option<u32>),
     SetSpeed(f32),
+    SetAudioPreference(crate::audio_policy::OutputPreference),
 }
 
 /// A thread-safe queue of decoded video frames.
@@ -409,6 +410,12 @@ impl DecodeThread {
         let _ = self.command_tx.send(DecodeCommand::SetVolume(volume));
     }
 
+    pub fn set_audio_preference(&self, preference: crate::audio_policy::OutputPreference) {
+        let _ = self
+            .command_tx
+            .send(DecodeCommand::SetAudioPreference(preference));
+    }
+
     pub fn select_audio(&self, index: u32) {
         let _ = self.command_tx.send(DecodeCommand::SelectAudio(index));
     }
@@ -516,6 +523,11 @@ fn process_decode_command<D: VideoDecoderBackend>(
         DecodeCommand::SetVolume(volume) => {
             if let Err(e) = decoder.set_volume(volume) {
                 tracing::error!("Failed to set volume: {}", e);
+            }
+        }
+        DecodeCommand::SetAudioPreference(preference) => {
+            if let Err(e) = decoder.set_audio_preference(preference) {
+                tracing::warn!("Audio output preference failed: {}", e);
             }
         }
         DecodeCommand::SelectAudio(index) => {
@@ -1402,6 +1414,7 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
         // SetMuted and SetVolume are handled by the video decoder thread
         DecodeCommand::SetMuted(_)
         | DecodeCommand::SetVolume(_)
+        | DecodeCommand::SetAudioPreference(_)
         | DecodeCommand::SelectSubtitle(_)
         | DecodeCommand::SelectVariant(_) => CommandResult::Continue(None),
         DecodeCommand::SelectAudio(track) => {

@@ -858,6 +858,18 @@ pub fn plan_audio_track(source: &AudioSource, stage: &AudioStage) -> Result<Audi
     plan_audio_stage(source, stage, &[], &mut Vec::new())
 }
 
+pub const AUDIO_BUFFER_STAGE: &str = "audio buffer";
+
+pub fn audio_options(source: &AudioSource, stage: &AudioStage) -> Vec<PlanOption> {
+    let mut rejected = Vec::new();
+    let audio = plan_audio_stage(source, stage, &[], &mut rejected);
+    options(&PlaybackPlan {
+        video: None,
+        audio: Some(audio),
+        rejected,
+    })
+}
+
 pub fn bitstream_table(stage: &AudioStage) -> Vec<BitstreamVerdict> {
     let pcm = SinkCaps::pcm(1);
     AudioCodec::BITSTREAMS
@@ -1087,7 +1099,7 @@ fn plan_audio_stage(
     let decision = crate::audio_buffer::decide(&sink.name, sink.buffer_frames, stage.history);
     let buffer = decision.choice;
     rejected.push(Rejected {
-        stage: "audio buffer",
+        stage: AUDIO_BUFFER_STAGE,
         option: "buffer size".into(),
         reason: decision.reason,
     });

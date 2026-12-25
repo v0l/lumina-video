@@ -168,12 +168,13 @@ pub struct AudioPlanReading {
     pub tried: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AudioOut {
     pub passthrough: bool,
     pub codec: String,
     pub channels: u32,
     pub atmos: bool,
+    pub sample_rate: Option<u32>,
 }
 
 impl AudioOut {

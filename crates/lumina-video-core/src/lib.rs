@@ -17,6 +17,8 @@
 
 pub mod abr;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod android_audio;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod android_gpu;
 #[cfg(any(target_os = "android", test))]
 pub mod android_media;
@@ -129,6 +131,13 @@ pub mod probe;
 pub mod ranged_http;
 pub mod read_ahead;
 #[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android"
+))]
+pub mod report;
+#[cfg(any(
     target_os = "macos",
     target_os = "linux",
     target_os = "android",
@@ -197,6 +206,8 @@ pub mod hwmedia_video;
 #[cfg(target_os = "linux")]
 pub mod linux_video;
 
+#[cfg(target_os = "android")]
+pub mod android_play;
 #[cfg(target_os = "android")]
 pub mod android_video;
 #[cfg(target_os = "android")]

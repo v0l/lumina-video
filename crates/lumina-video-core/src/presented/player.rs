@@ -458,6 +458,7 @@ impl PresentedPlayer {
                 u32::from(OUTPUT_CHANNELS)
             },
             atmos: a.object_audio(),
+            sample_rate: None,
         });
         if let Some(r) = self.reading.presented.as_mut() {
             r.audio_codec = audio.map(|(a, _)| a.codec.clone());

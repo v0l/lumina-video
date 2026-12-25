@@ -149,6 +149,7 @@ pub struct CorePlayer {
     ))]
     audio_thread: Option<AudioThread>,
     audio_output: crate::audio_passthrough::AudioOutputCaps,
+    audio_preference: crate::audio_policy::OutputPreference,
     audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     #[cfg(all(
         ffmpeg_backend,
@@ -213,6 +214,7 @@ impl CorePlayer {
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
+            audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
             #[cfg(all(
                 ffmpeg_backend,
@@ -283,6 +285,7 @@ impl CorePlayer {
             ))]
             audio_thread: None,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
+            audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
             #[cfg(all(
                 ffmpeg_backend,
@@ -411,7 +414,8 @@ impl CorePlayer {
         let decode_pin = self.decode_pin.clone();
         let decode_attempts = Arc::clone(&self.decode_attempts);
         let deliver_frames = self.deliver_frames;
-        let _ = deliver_frames;
+        let audio_preference = self.audio_preference;
+        let _ = (deliver_frames, audio_preference);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (&init_cancel, &decode_pin, &decode_attempts);
         let (sender, promise) = Promise::new();
@@ -453,7 +457,7 @@ impl CorePlayer {
                     "Using Android ExoPlayer decoder for {}",
                     crate::media_info::redact_credentials(&url)
                 );
-                AndroidVideoDecoder::new(&url)
+                AndroidVideoDecoder::with_audio_preference(&url, audio_preference)
                     .map(|d| {
                         if deliver_frames {
                             d.delivering_frames()
@@ -1228,6 +1232,20 @@ impl CorePlayer {
 
     pub fn speed(&self) -> f32 {
         self.speed
+    }
+
+    pub fn audio_out(&self) -> Option<crate::player_api::AudioOut> {
+        self.media_info
+            .as_ref()
+            .and_then(|m| m.audio_out())
+            .or_else(|| self.audio_handle.pcm_out())
+    }
+
+    pub fn set_audio_preference(&mut self, preference: crate::audio_policy::OutputPreference) {
+        self.audio_preference = preference;
+        if let Some(ref decode_thread) = self.decode_thread {
+            decode_thread.set_audio_preference(preference);
+        }
     }
 
     /// Sets volume and syncs to the decode thread.

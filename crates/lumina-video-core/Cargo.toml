@@ -31,6 +31,7 @@ ndk-context = "0.1"
 ndk-sys = { version = "0.6" }
 opus = { workspace = true }
 pollster = "0.4"
+serde_json = "1"
 symphonia-codec-aac = { workspace = true }
 symphonia-core = { workspace = true }
 webpki-roots = { workspace = true }

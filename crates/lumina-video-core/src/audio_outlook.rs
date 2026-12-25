@@ -6,7 +6,10 @@ use crate::audio_policy::{
     SinkCaps, TrackDesc,
 };
 use crate::media_backend::AudioDecoderProvider;
-use crate::playback_plan::{bitstream_table, plan_audio_track, AudioSource, AudioStage, SinkRange};
+use crate::playback_plan::{
+    audio_options, bitstream_table, plan_audio_track, AudioSource, AudioStage, PlanOption,
+    SinkRange,
+};
 use crate::player_api::AudioOut;
 
 pub const NOTHING_PLAYS: &str = "no track can be passed through or decoded";
@@ -106,6 +109,8 @@ enum Path {
 pub struct AudioAbility {
     path: Path,
     decoders: Arc<dyn AudioDecoderProvider>,
+    receiver: Option<Result<Receiver, String>>,
+    dts_core_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,8 +122,10 @@ pub struct BitstreamVerdict {
 impl AudioAbility {
     pub fn of_layer(sink: LayerSink, decoders: Arc<dyn AudioDecoderProvider>) -> AudioAbility {
         AudioAbility {
+            receiver: Some(sink.receiver.clone()),
             path: Path::Layer(sink),
             decoders,
+            dts_core_only: false,
         }
     }
 
@@ -126,14 +133,64 @@ impl AudioAbility {
         AudioAbility {
             path: Path::Frames(sink),
             decoders,
+            receiver: None,
+            dts_core_only: false,
         }
     }
 
+    pub fn with_receiver(mut self, receiver: Result<Receiver, String>) -> AudioAbility {
+        self.receiver = Some(receiver);
+        self
+    }
+
+    pub fn sending_dts_core(mut self, core_only: bool) -> AudioAbility {
+        self.dts_core_only = core_only;
+        self
+    }
+
     pub fn receiver(&self) -> Option<&Result<Receiver, String>> {
-        match &self.path {
-            Path::Layer(l) => Some(&l.receiver),
-            Path::Frames(_) => None,
-        }
+        self.receiver.as_ref()
+    }
+
+    pub fn plan_options(
+        &self,
+        tracks: &[TrackFacts],
+        preference: OutputPreference,
+    ) -> Vec<PlanOption> {
+        let Path::Frames(sink) = &self.path else {
+            return Vec::new();
+        };
+        let (source, decoders) = self.source(tracks);
+        audio_options(
+            &source,
+            &sink.stage(&decoders, preference, &Default::default()),
+        )
+    }
+
+    fn decodes(&self, track: &TrackFacts) -> bool {
+        self.decoders.supports_codec(&track.codec).is_ok()
+    }
+
+    fn source(&self, tracks: &[TrackFacts]) -> (AudioSource, Vec<AudioCodec>) {
+        let descs: Vec<TrackDesc> = tracks.iter().enumerate().map(|(i, t)| t.desc(i)).collect();
+        let decoders = tracks
+            .iter()
+            .filter(|t| self.decodes(t))
+            .map(|t| AudioCodec::classify(&t.codec))
+            .collect();
+        let sample_rate = tracks
+            .iter()
+            .find(|t| t.default)
+            .or(tracks.first())
+            .and_then(|t| t.sample_rate)
+            .unwrap_or_default();
+        (
+            AudioSource {
+                tracks: descs,
+                sample_rate,
+            },
+            decoders,
+        )
     }
 
     pub fn pcm_channels(&self) -> u32 {
@@ -181,7 +238,7 @@ impl AudioAbility {
         let decodes = |t: &TrackDesc| {
             tracks
                 .get(t.index as usize)
-                .is_some_and(|f| self.decoders.supports_codec(&f.codec).is_ok())
+                .is_some_and(|f| self.decodes(f))
         };
         let (choice, channels) = match &self.path {
             Path::Layer(l) => {
@@ -201,20 +258,7 @@ impl AudioAbility {
                 (choice, channels)
             }
             Path::Frames(f) => {
-                let decoders: Vec<AudioCodec> = descs
-                    .iter()
-                    .filter(|t| decodes(t))
-                    .map(|t| t.codec)
-                    .collect();
-                let source = AudioSource {
-                    sample_rate: tracks
-                        .iter()
-                        .find(|t| t.default)
-                        .or(tracks.first())
-                        .and_then(|t| t.sample_rate)
-                        .unwrap_or_default(),
-                    tracks: descs.clone(),
-                };
+                let (source, decoders) = self.source(tracks);
                 let plan = plan_audio_track(
                     &source,
                     &f.stage(&decoders, preference, &Default::default()),
@@ -224,12 +268,16 @@ impl AudioAbility {
             }
         };
         let passthrough = choice.route == Route::Passthrough;
+        let codec = match choice.codec {
+            AudioCodec::DtsHd if passthrough && self.dts_core_only => AudioCodec::Dts,
+            codec => codec,
+        };
         Ok(AudioOutlook {
             track: choice.track as usize,
             route: choice.route,
             out: AudioOut {
                 passthrough,
-                codec: choice.codec.display().to_string(),
+                codec: codec.display().to_string(),
                 channels: if passthrough {
                     choice.channels
                 } else {
@@ -238,6 +286,7 @@ impl AudioAbility {
                 atmos: descs
                     .iter()
                     .any(|t| t.index == choice.track && t.object_audio),
+                sample_rate: None,
             },
         })
     }

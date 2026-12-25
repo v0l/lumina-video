@@ -460,13 +460,21 @@ fn frame_ability(sink_max_channels: Option<u32>) -> Result<AudioAbility, String>
     })
 }
 
-#[cfg(not(all(
-    any(
-        target_os = "linux",
-        target_os = "macos",
-        all(target_os = "windows", feature = "windows-native-video")
-    ),
-    ffmpeg_backend
+#[cfg(target_os = "android")]
+fn frame_ability(_sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
+    crate::android_video::read_device_audio().map(|audio| audio.ability())
+}
+
+#[cfg(not(any(
+    target_os = "android",
+    all(
+        any(
+            target_os = "linux",
+            target_os = "macos",
+            all(target_os = "windows", feature = "windows-native-video")
+        ),
+        ffmpeg_backend
+    )
 )))]
 fn frame_ability(_sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
     Err("this platform plays the sound inside its own player".into())
@@ -698,12 +706,19 @@ impl PlayerConfig {
 
     #[cfg(not(all(target_os = "linux", ffmpeg_backend)))]
     fn frame_options(&self) -> Result<Vec<PlanOption>, String> {
-        Ok(vec![PlanOption {
+        #[allow(unused_mut)]
+        let mut options = vec![PlanOption {
             stage: "Decoder".to_string(),
             name: "The platform's own player".to_string(),
             state: OptionState::Chosen,
             reason: "this platform decodes inside its own player and reports what it chose once it plays".to_string(),
-        }])
+        }];
+        #[cfg(target_os = "android")]
+        options.extend(
+            crate::android_video::read_device_audio()?
+                .options(&self.audio_tracks()?, self.builder.preference),
+        );
+        Ok(options)
     }
 
     #[cfg(all(
@@ -735,6 +750,12 @@ impl PlayerConfig {
         Err("this build has no platform layer player".to_string())
     }
 
+    #[cfg(target_os = "android")]
+    pub fn audio_tracks(&self) -> Result<Vec<TrackFacts>, String> {
+        crate::android_video::read_audio_tracks(&self.builder.url)
+    }
+
+    #[cfg(not(target_os = "android"))]
     pub fn audio_tracks(&self) -> Result<Vec<TrackFacts>, String> {
         let demuxer = self
             .builder
@@ -769,6 +790,7 @@ impl PlayerConfig {
         core.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::from_history_file(
             b.audio_history.as_deref(),
         ));
+        core.set_audio_preference(b.preference);
         core.init_decoder();
         core
     }

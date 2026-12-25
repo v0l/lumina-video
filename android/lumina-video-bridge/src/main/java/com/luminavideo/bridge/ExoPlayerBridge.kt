@@ -33,6 +33,7 @@ import android.os.HandlerThread
 import android.util.Log
 import android.view.Surface
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Metadata
 import androidx.media3.common.PlaybackParameters
@@ -44,7 +45,10 @@ import androidx.media3.common.text.CueGroup
 import androidx.media3.extractor.metadata.id3.ChapterFrame
 import androidx.media3.extractor.metadata.id3.TextInformationFrame
 import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -99,6 +103,74 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
     // Volume before muting (to restore on unmute)
     private var volumeBeforeMute: Float = 1.0f
+
+    private var audioSink: OrderedAudioSink? = null
+    private var audioFormat: Format? = null
+    private var openAudioTracks = 0
+
+    private val audioListener = object : AnalyticsListener {
+        override fun onAudioInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?,
+        ) {
+            audioFormat = format
+        }
+
+        override fun onAudioTrackInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            audioTrackConfig: AudioSink.AudioTrackConfig,
+        ) {
+            openAudioTracks += 1
+            publishAudioOutput(openedPayload(audioTrackConfig, audioFormat))
+        }
+
+        override fun onAudioTrackReleased(
+            eventTime: AnalyticsListener.EventTime,
+            audioTrackConfig: AudioSink.AudioTrackConfig,
+        ) {
+            openAudioTracks = maxOf(openAudioTracks - 1, 0)
+            if (openAudioTracks == 0) publishAudioOutput("")
+        }
+
+        override fun onAudioSinkError(eventTime: AnalyticsListener.EventTime, audioSinkError: Exception) {
+            Log.w(TAG, "audio sink error with ${audioFormat?.sampleMimeType}", audioSinkError)
+        }
+    }
+
+    private fun publishAudioOutput(payload: String) {
+        if (nativeHandle == 0L || isReleased.get()) return
+        nativeOnAudioOutput(nativeHandle, payload)
+    }
+
+    private fun retriesWithoutBitstream(
+        exoPlayer: ExoPlayer,
+        error: androidx.media3.common.PlaybackException,
+    ): Boolean {
+        val fromSink = error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+            error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
+        val format = audioFormat
+        if (!fromSink || format == null || audioSink?.giveUpOn(encodingOf(format)) != true) return false
+        Log.w(TAG, "the output did not take ${format.sampleMimeType}, planning again without it")
+        exoPlayer.prepare()
+        return true
+    }
+
+    fun setAudioOrders(payload: String) {
+        handler?.post {
+            val p = player
+            val sink = audioSink
+            if (p == null || sink == null) {
+                Log.w(TAG, "setAudioOrders(): this player has no ordered sink")
+                return@post
+            }
+            val before = sink.orders
+            sink.orders = AudioOrders(payload)
+            if (before.refuse == sink.orders.refuse || p.playbackState == Player.STATE_IDLE) return@post
+            p.stop()
+            p.prepare()
+        }
+    }
 
     // Player reference for lifecycle management
     private var player: ExoPlayer? = null
@@ -155,7 +227,11 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
      * @param builder Optional custom ExoPlayer.Builder. If null, default is used.
      * @return true if ExoPlayer was created successfully, false on timeout or error
      */
-    internal fun initializeWithPlayer(context: Context, builder: ExoPlayer.Builder? = null): Boolean {
+    internal fun initializeWithPlayer(
+        context: Context,
+        builder: ExoPlayer.Builder? = null,
+        audioOrders: String = "",
+    ): Boolean {
         if (isReleased.get()) {
             Log.w(TAG, "Cannot initialize - bridge is released")
             return false
@@ -184,10 +260,10 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
         handler!!.post {
             try {
+                val renderers = OrderedRenderersFactory(context, AudioOrders(audioOrders))
                 val exoPlayer = (builder ?: ExoPlayer.Builder(
                     context,
-                    androidx.media3.exoplayer.DefaultRenderersFactory(context)
-                        .setEnableDecoderFallback(true)
+                    renderers.setEnableDecoderFallback(true)
                 ))
                     .setLooper(handlerThread!!.looper)
                     .build()
@@ -196,6 +272,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                     }
 
                 player = exoPlayer
+                audioSink = renderers.sink
+                exoPlayer.addAnalyticsListener(audioListener)
                 exoPlayer.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
                     if (playerId != 0L && nativeLibraryLoaded) {
                         try {
@@ -290,6 +368,7 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 Log.e(TAG, "ExoPlayer error: ${error.message}", error)
+                if (retriesWithoutBitstream(exoPlayer, error)) return
                 if (nativeHandle != 0L) {
                     nativeOnError(nativeHandle, error.message ?: "Unknown ExoPlayer error")
                 }
@@ -449,11 +528,6 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         }
     }
 
-    private fun escapeField(value: String?): String {
-        if (value == null) return ""
-        return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "")
-    }
-
     private fun collectChapters(metadata: Metadata): Boolean {
         var added = false
         for (i in 0 until metadata.length()) {
@@ -492,11 +566,7 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                 val default = if (f.selectionFlags and C.SELECTION_FLAG_DEFAULT != 0) "1" else "0"
                 when (group.type) {
                     C.TRACK_TYPE_AUDIO -> {
-                        sb.append("A\t${audio.size}\t$id\t${escapeField(f.language)}\t${escapeField(f.label)}\t")
-                            .append("${escapeField(f.codecs ?: f.sampleMimeType)}\t")
-                            .append("${if (f.channelCount > 0) f.channelCount else ""}\t")
-                            .append("${if (f.sampleRate > 0) f.sampleRate else ""}\t")
-                            .append("${if (f.bitrate > 0) f.bitrate else ""}\t$default\t$selected\n")
+                        sb.append(audioLine(audio.size, id, f, default, selected))
                         audio.add(Pair(group, ti))
                     }
                     C.TRACK_TYPE_TEXT -> {
@@ -862,6 +932,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private external fun nativeOnDurationChanged(nativeHandle: Long, durationMs: Long)
 
     private external fun nativeOnMediaInfo(nativeHandle: Long, payload: String)
+
+    private external fun nativeOnAudioOutput(nativeHandle: Long, payload: String)
 
     private external fun nativeOnSpeedChanged(nativeHandle: Long, speed: Float)
 

@@ -100,6 +100,8 @@ struct MediaState {
     info: MediaInfo,
     cues: Vec<EmbeddedCue>,
     switches: VariantSwitches,
+    #[cfg(not(target_arch = "wasm32"))]
+    audio_out: Option<crate::player_api::AudioOut>,
 }
 
 #[derive(Clone)]
@@ -132,6 +134,16 @@ impl MediaInfoHandle {
 
     pub fn update(&self, f: impl FnOnce(&mut MediaInfo)) {
         f(&mut self.state().info);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_audio_out(&self, out: Option<crate::player_api::AudioOut>) {
+        self.state().audio_out = out;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn audio_out(&self) -> Option<crate::player_api::AudioOut> {
+        self.state().audio_out.clone()
     }
 
     pub fn push_variant_switch(&self, switch: VariantSwitch) {

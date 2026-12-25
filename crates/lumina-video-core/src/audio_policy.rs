@@ -23,9 +23,11 @@ impl AudioCodec {
         } else if squeezed.contains("dtshd")
             || squeezed.contains("dtsma")
             || squeezed.contains("dtsx")
+            || squeezed.contains("dtsuhd")
         {
             AudioCodec::DtsHd
-        } else if squeezed.contains("eac3")
+        } else if squeezed == "ec3"
+            || squeezed.contains("eac3")
             || squeezed.contains("enhancedac3")
             || squeezed.contains("ddp")
         {
@@ -40,7 +42,10 @@ impl AudioCodec {
             || squeezed.contains("coherentacoustics")
         {
             AudioCodec::Dts
-        } else if squeezed.contains("aac") || squeezed.contains("mpeg4audio") {
+        } else if squeezed.contains("aac")
+            || squeezed.contains("mpeg4audio")
+            || squeezed.contains("mp4a")
+        {
             AudioCodec::Aac
         } else if squeezed.contains("opus") {
             AudioCodec::Opus
@@ -48,12 +53,16 @@ impl AudioCodec {
             AudioCodec::Flac
         } else if squeezed.contains("vorbis") {
             AudioCodec::Vorbis
-        } else if squeezed.contains("mp3")
+        } else if squeezed == "audiompeg"
+            || squeezed.contains("mp3")
             || squeezed.contains("mpeglayer3")
             || squeezed.contains("mpeg1audio")
         {
             AudioCodec::Mp3
-        } else if squeezed.contains("pcm") || squeezed.contains("rawaudio") {
+        } else if squeezed == "audioraw"
+            || squeezed.contains("pcm")
+            || squeezed.contains("rawaudio")
+        {
             AudioCodec::Pcm
         } else {
             AudioCodec::Other

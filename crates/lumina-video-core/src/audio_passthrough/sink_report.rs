@@ -3,6 +3,7 @@ use hwmedia::sink::{
 };
 
 use super::{plan_audio, AudioOutputCaps, AudioPlan, AudioSource, BitstreamCodec, Carrier};
+use crate::audio_policy::AudioCodec;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SinkFormat {
@@ -394,7 +395,7 @@ pub fn platform_route_to(
         .iter()
         .map(|format| {
             let entry = offered.iter().find(|o| {
-                BitstreamCodec::from_codec_name(o.codec.name(), None) == Some(format.codec())
+                AudioCodec::classify(o.codec.name()).bitstream() == Some(format.codec())
             });
             let pipeline = match entry {
                 None => Support::No(format!(

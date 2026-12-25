@@ -50,6 +50,9 @@ use jni::objects::{GlobalRef, JClass, JObject, JValue};
 use jni::sys::{jint, jlong};
 use jni::{JNIEnv, JavaVM};
 
+use crate::android_audio::DeviceAudio;
+use crate::audio_outlook::TrackFacts;
+use crate::audio_policy::OutputPreference;
 use crate::video::{
     CpuFrame, DecodedFrame, HwAccelType, PixelFormat, Plane, VideoDecoderBackend, VideoError,
     VideoFrame, VideoMetadata,
@@ -66,6 +69,110 @@ fn get_jvm() -> Result<JavaVM, VideoError> {
     // from an Android app that has been properly initialized by android-activity.
     unsafe { JavaVM::from_raw(ndk_context::android_context().vm().cast()) }
         .map_err(|e| VideoError::DecoderInit(format!("Failed to get JavaVM: {}", e)))
+}
+
+fn bridge_class<'a>(env: &mut JNIEnv<'a>, context: &JObject) -> Result<JObject<'a>, String> {
+    let loader = env
+        .call_method(context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
+        .and_then(|v| v.l())
+        .map_err(|e| format!("Failed to get class loader: {e}"))?;
+    let name = env
+        .new_string("com.luminavideo.bridge.LuminaVideo")
+        .map_err(|e| format!("Failed to create class name string: {e}"))?;
+    env.call_method(
+        &loader,
+        "loadClass",
+        "(Ljava/lang/String;)Ljava/lang/Class;",
+        &[JValue::Object(&name)],
+    )
+    .and_then(|v| v.l())
+    .map_err(|e| format!("Failed to load LuminaVideo class: {e}"))
+}
+
+fn with_bridge<T>(
+    call: impl FnOnce(&mut JNIEnv, &JClass, &JObject) -> jni::errors::Result<T>,
+) -> Result<T, String> {
+    let vm = get_jvm().map_err(|e| e.to_string())?;
+    let mut env = vm.attach_current_thread().map_err(|e| e.to_string())?;
+    let context = unsafe { JObject::from_raw(ndk_context::android_context().context().cast()) };
+    let class = JClass::from(bridge_class(&mut env, &context)?);
+    let result = call(&mut env, &class, &context);
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+    result.map_err(|e| e.to_string())
+}
+
+fn returned_text(
+    env: &mut JNIEnv,
+    value: jni::objects::JValueOwned,
+) -> jni::errors::Result<String> {
+    let text = jni::objects::JString::from(value.l()?);
+    let text = env.get_string(&text)?.into();
+    Ok(text)
+}
+
+pub fn use_context_for_players() -> Result<(), String> {
+    with_bridge(|env, class, context| {
+        env.call_static_method(
+            class,
+            "useContext",
+            "(Landroid/content/Context;)V",
+            &[JValue::Object(context)],
+        )?;
+        Ok(())
+    })
+}
+
+pub fn read_device_audio() -> Result<DeviceAudio, String> {
+    let began = std::time::Instant::now();
+    let payload = with_bridge(|env, class, context| {
+        let value = env.call_static_method(
+            class,
+            "readAudio",
+            "(Landroid/content/Context;)Ljava/lang/String;",
+            &[JValue::Object(context)],
+        )?;
+        returned_text(env, value)
+    })?;
+    let audio = DeviceAudio {
+        sink: hwmedia::sink::read(),
+        player: crate::android_audio::BridgeReading::parse(&payload),
+    };
+    tracing::info!(
+        "audio output read in {} ms: {:?}",
+        began.elapsed().as_millis(),
+        audio
+    );
+    Ok(audio)
+}
+
+pub fn read_audio_tracks(url: &str) -> Result<Vec<TrackFacts>, String> {
+    let limit = crate::media_backend::REQUEST_DEADLINE.as_millis() as i64;
+    let payload = with_bridge(|env, class, context| {
+        let url = env.new_string(url)?;
+        let value = env.call_static_method(
+            class,
+            "readTracks",
+            "(Landroid/content/Context;Ljava/lang/String;J)Ljava/lang/String;",
+            &[
+                JValue::Object(context),
+                JValue::Object(&url),
+                JValue::Long(limit),
+            ],
+        )?;
+        returned_text(env, value)
+    })
+    .map_err(|e| format!("This file cannot be read, the app cannot open it ({e})"))?;
+    let media = crate::media_info::MediaInfoHandle::new();
+    crate::android_media::apply_media_payload(&media, &payload);
+    Ok(media
+        .snapshot()
+        .audio_tracks
+        .iter()
+        .map(crate::android_audio::facts_of)
+        .collect())
 }
 
 /// Fetches the Android SDK API level via JNI and logs device info for diagnostics.
@@ -174,6 +281,7 @@ pub struct AndroidVideoDecoder {
     media: crate::media_info::MediaInfoHandle,
     generation: Arc<std::sync::atomic::AtomicI64>,
     deliver_frames: bool,
+    preference: OutputPreference,
 }
 
 /// Converts an Arc<Mutex<SharedState>> into a raw pointer handle for JNI.
@@ -219,6 +327,24 @@ fn get_native_state(handle: i64) -> Option<Arc<Mutex<SharedState>>> {
 impl AndroidVideoDecoder {
     /// Creates a new Android video decoder for the given URL.
     pub fn new(url: &str) -> Result<Self, VideoError> {
+        Self::with_audio_preference(url, OutputPreference::default())
+    }
+
+    pub fn with_audio_preference(
+        url: &str,
+        preference: OutputPreference,
+    ) -> Result<Self, VideoError> {
+        let audio_orders = read_device_audio()
+            .map(|audio| audio.orders(preference))
+            .unwrap_or_else(|why| {
+                tracing::warn!("audio output not read, ExoPlayer decides alone: {why}");
+                Default::default()
+            });
+        tracing::info!(
+            "audio preference {}: {}",
+            preference.label(),
+            audio_orders.payload().replace('\t', " ").replace('\n', "; ")
+        );
         // Get JNI environment
         let vm = get_jvm()?;
         let mut env = vm
@@ -255,61 +381,21 @@ impl AndroidVideoDecoder {
         // This creates a dedicated HandlerThread, builds ExoPlayer on it, and sets up
         // ImageReader — all blocking until ready via CountDownLatch.
 
-        // Get the app's class loader (native threads can't use find_class for app classes)
-        let class_loader = env
-            .call_method(&context, "getClassLoader", "()Ljava/lang/ClassLoader;", &[])
-            .map_err(|e| {
-                release_on_error(VideoError::DecoderInit(format!(
-                    "Failed to get class loader: {}",
-                    e
-                )))
-            })?
-            .l()
-            .map_err(|e| {
-                release_on_error(VideoError::DecoderInit(format!(
-                    "Failed to get class loader object: {}",
-                    e
-                )))
-            })?;
-
-        // Load LuminaVideo class via app classloader
-        let class_name = env
-            .new_string("com.luminavideo.bridge.LuminaVideo")
-            .map_err(|e| {
-                release_on_error(VideoError::DecoderInit(format!(
-                    "Failed to create class name string: {}",
-                    e
-                )))
-            })?;
-
-        let lumina_class = env
-            .call_method(
-                &class_loader,
-                "loadClass",
-                "(Ljava/lang/String;)Ljava/lang/Class;",
-                &[JValue::Object(&class_name)],
-            )
-            .map_err(|e| {
-                release_on_error(VideoError::DecoderInit(format!(
-                    "Failed to load LuminaVideo class: {}",
-                    e
-                )))
-            })?
-            .l()
-            .map_err(|e| {
-                release_on_error(VideoError::DecoderInit(format!(
-                    "Failed to get LuminaVideo class: {}",
-                    e
-                )))
-            })?;
+        let lumina_class = bridge_class(&mut env, &context)
+            .map_err(|e| release_on_error(VideoError::DecoderInit(e)))?;
+        let orders = env.new_string(audio_orders.payload()).map_err(|e| {
+            release_on_error(VideoError::DecoderInit(format!(
+                "Failed to create the audio orders: {e}"
+            )))
+        })?;
 
         // Call LuminaVideo.createPlayer(nativeHandle) — blocks until ExoPlayer is ready
         let bridge_obj = env
             .call_static_method(
                 JClass::from(lumina_class),
                 "createPlayer",
-                "(J)Lcom/luminavideo/bridge/ExoPlayerBridge;",
-                &[JValue::Long(native_handle)],
+                "(JLjava/lang/String;)Lcom/luminavideo/bridge/ExoPlayerBridge;",
+                &[JValue::Long(native_handle), JValue::Object(&orders)],
             )
             .map_err(|e| {
                 release_on_error(VideoError::DecoderInit(format!(
@@ -393,6 +479,7 @@ impl AndroidVideoDecoder {
             media,
             generation,
             deliver_frames: false,
+            preference,
         })
     }
 
@@ -661,6 +748,39 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
     /// Android ExoPlayer handles audio internally - no separate FFmpeg audio thread needed.
     fn handles_audio_internally(&self) -> bool {
         true
+    }
+
+    fn set_audio_preference(&mut self, preference: OutputPreference) -> Result<(), VideoError> {
+        if preference == self.preference {
+            return Ok(());
+        }
+        let orders = read_device_audio()
+            .map_err(VideoError::Generic)?
+            .orders(preference)
+            .payload();
+        tracing::info!(
+            "audio preference now {}: {}",
+            preference.label(),
+            orders.replace('\t', " ").replace('\n', "; ")
+        );
+        {
+            let vm = get_jvm()?;
+            let mut env = vm
+                .attach_current_thread()
+                .map_err(|e| VideoError::Generic(format!("Failed to attach JNI thread: {e}")))?;
+            let text = env
+                .new_string(&orders)
+                .map_err(|e| VideoError::Generic(format!("audio orders: {e}")))?;
+            env.call_method(
+                &self.bridge,
+                "setAudioOrders",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&text)],
+            )
+            .map_err(|e| VideoError::Generic(format!("setAudioOrders failed: {e}")))?;
+        }
+        self.preference = preference;
+        Ok(())
     }
 
     fn set_muted(&mut self, muted: bool) -> Result<(), VideoError> {
@@ -1941,6 +2061,35 @@ fn submit_hardware_buffer(
         }
         wake_frame_consumer(player_id_u64);
     }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeOnAudioOutput(
+    mut env: JNIEnv,
+    _this: JObject,
+    native_handle: jlong,
+    payload: jni::objects::JString,
+) {
+    let payload: String = match env.get_string(&payload) {
+        Ok(s) => s.into(),
+        Err(_) => return,
+    };
+    let Some(state) = get_native_state(native_handle) else {
+        return;
+    };
+    let out = crate::android_audio::opened_output(&payload);
+    match &out {
+        Some(o) => tracing::info!(
+            "audio output opened: {} at {} Hz, passthrough {} (from {})",
+            o.display(),
+            o.sample_rate.unwrap_or_default(),
+            o.passthrough,
+            payload.replace('\t', " ")
+        ),
+        None => tracing::info!("audio output closed"),
+    }
+    let media = state.lock().media.clone();
+    media.set_audio_out(out);
 }
 
 #[no_mangle]

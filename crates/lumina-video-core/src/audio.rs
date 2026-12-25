@@ -514,6 +514,7 @@ impl AudioHandle {
                 .to_string(),
             channels: self.channels(),
             atmos: false,
+            sample_rate: Some(self.sample_rate()).filter(|r| *r > 0),
         })
     }
 
