@@ -394,9 +394,9 @@ pub fn platform_route_to(
     let formats = SinkFormat::ALL
         .iter()
         .map(|format| {
-            let entry = offered.iter().find(|o| {
-                AudioCodec::classify(o.codec.name()).bitstream() == Some(format.codec())
-            });
+            let entry = offered
+                .iter()
+                .find(|o| AudioCodec::classify(o.codec.name()).bitstream() == Some(format.codec()));
             let pipeline = match entry {
                 None => Support::No(format!(
                     "the platform pipeline takes only: {}",

@@ -12,12 +12,12 @@ use crate::colour::{DisplayCaps, DisplayKind};
 use crate::display_probe::{connected_displays, display_caps, ConnectedDisplay, SurfaceHdr};
 use crate::media_backend::{default_providers, StreamKind};
 use crate::media_info::redact_credentials;
-use crate::report::route_json;
-pub use crate::report::{options_json, AudioSwitch, Report};
 use crate::playback_plan::{
     plan as negotiate, AudioSource, DecoderCaps, DisplayModes, PlaybackInputs, PlaybackPlan,
     SinkRange, VideoSource,
 };
+use crate::report::route_json;
+pub use crate::report::{options_json, AudioSwitch, Report};
 
 #[derive(Clone)]
 pub struct RefreshPolicy(pub Arc<dyn Fn(f32, u32) -> Vec<u32> + Send + Sync>);

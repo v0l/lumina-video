@@ -1291,6 +1291,7 @@ mod tests {
         metadata: VideoMetadata,
         info: Option<MediaInfoHandle>,
         max_speed: Option<f32>,
+        preference: Arc<Mutex<Option<crate::audio_policy::OutputPreference>>>,
     }
 
     impl FakeDecoder {
@@ -1307,6 +1308,7 @@ mod tests {
                 },
                 info,
                 max_speed,
+                preference: Default::default(),
             }
         }
     }
@@ -1338,6 +1340,14 @@ mod tests {
 
         fn media_info(&self) -> Option<MediaInfoHandle> {
             self.info.clone()
+        }
+
+        fn set_audio_preference(
+            &mut self,
+            preference: crate::audio_policy::OutputPreference,
+        ) -> Result<(), VideoError> {
+            *self.preference.lock() = Some(preference);
+            Ok(())
         }
 
         fn set_speed(&mut self, speed: f32) -> Result<(), VideoError> {
@@ -1383,6 +1393,36 @@ mod tests {
         let player =
             CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(Some(info), None)));
         assert_eq!(player.media_info().selected_audio, Some(3));
+    }
+
+    #[test]
+    fn what_a_platform_player_opened_is_what_the_player_reports() {
+        let info = MediaInfoHandle::new();
+        let player = CorePlayer::with_decoder(
+            "fake://",
+            Box::new(FakeDecoder::new(Some(info.clone()), None)),
+        );
+        assert_eq!(player.audio_out(), None);
+        let opened = crate::android_audio::opened_output("ac3\t0\t48000\t6\taudio/ac3");
+        info.set_audio_out(opened.clone());
+        assert!(opened.is_some());
+        assert_eq!(player.audio_out(), opened);
+        info.set_player_error(Some("Source error".into()));
+        assert_eq!(player.player_error().as_deref(), Some("Source error"));
+    }
+
+    #[test]
+    fn the_audio_preference_reaches_the_playing_decoder() {
+        use crate::audio_policy::OutputPreference;
+        let decoder = FakeDecoder::new(None, None);
+        let seen = Arc::clone(&decoder.preference);
+        let mut player = CorePlayer::with_decoder("fake://", Box::new(decoder));
+        player.set_audio_preference(OutputPreference::PreferPcm);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while seen.lock().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*seen.lock(), Some(OutputPreference::PreferPcm));
     }
 
     #[test]

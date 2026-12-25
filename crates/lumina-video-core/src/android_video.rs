@@ -343,7 +343,10 @@ impl AndroidVideoDecoder {
         tracing::info!(
             "audio preference {}: {}",
             preference.label(),
-            audio_orders.payload().replace('\t', " ").replace('\n', "; ")
+            audio_orders
+                .payload()
+                .replace('\t', " ")
+                .replace('\n', "; ")
         );
         // Get JNI environment
         let vm = get_jvm()?;
