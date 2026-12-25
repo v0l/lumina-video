@@ -102,6 +102,7 @@ struct MediaState {
     switches: VariantSwitches,
     #[cfg(not(target_arch = "wasm32"))]
     audio_out: Option<crate::player_api::AudioOut>,
+    player_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -144,6 +145,14 @@ impl MediaInfoHandle {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn audio_out(&self) -> Option<crate::player_api::AudioOut> {
         self.state().audio_out.clone()
+    }
+
+    pub fn set_player_error(&self, error: Option<String>) {
+        self.state().player_error = error;
+    }
+
+    pub fn player_error(&self) -> Option<String> {
+        self.state().player_error.clone()
     }
 
     pub fn push_variant_switch(&self, switch: VariantSwitch) {

@@ -1814,6 +1814,7 @@ pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeOnError(
     tracing::error!("nativeOnError: handle={}, error={}", native_handle, error);
     if let Some(state) = get_native_state(native_handle) {
         let mut state = state.lock();
+        state.media.set_player_error(Some(error.clone()));
         state.last_error = Some(error);
     }
 }

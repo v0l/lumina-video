@@ -1241,6 +1241,10 @@ impl CorePlayer {
             .or_else(|| self.audio_handle.pcm_out())
     }
 
+    pub fn player_error(&self) -> Option<String> {
+        self.media_info.as_ref().and_then(|m| m.player_error())
+    }
+
     pub fn set_audio_preference(&mut self, preference: crate::audio_policy::OutputPreference) {
         self.audio_preference = preference;
         if let Some(ref decode_thread) = self.decode_thread {

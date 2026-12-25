@@ -718,11 +718,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
             return
         }
 
-        releaseHeldImages()
-        imageReader?.close()
-        imageReader = null
-        surface?.release()
-        surface = null
+        val oldReader = imageReader
+        val oldSurface = surface
 
         Log.i(TAG, "Setting up ImageReader: ${width}x${height}")
 
@@ -751,6 +748,9 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
             val newSurface = newReader.surface
             player?.setVideoSurface(newSurface)
+            releaseHeldImages()
+            oldReader?.close()
+            oldSurface?.release()
 
             imageReader = newReader
             surface = newSurface

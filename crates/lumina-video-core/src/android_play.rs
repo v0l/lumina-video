@@ -97,6 +97,7 @@ pub fn check(
     let began = Instant::now();
     let mut started = None;
     let mut frames = 0u64;
+    let mut shown = None;
     let mut outputs: Vec<Value> = Vec::new();
     let mut last = None;
     let mut then = then;
@@ -110,7 +111,12 @@ pub fn check(
             player.play();
             started = Some(Instant::now());
         }
-        frames += u64::from(player.poll_frame().is_some());
+        if let Some(frame) = player.poll_frame() {
+            if shown != Some(frame.pts) {
+                shown = Some(frame.pts);
+                frames += 1;
+            }
+        }
         let out = player.audio_out();
         if started.is_some() && out != last {
             outputs.push(json!({
@@ -130,7 +136,7 @@ pub fn check(
     }
     let error = match player.state() {
         crate::video::VideoState::Error(e) => Some(e.to_string()),
-        _ => None,
+        _ => player.player_error(),
     };
     Ok(Report {
         json: json!({
