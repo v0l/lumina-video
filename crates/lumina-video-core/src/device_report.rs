@@ -168,7 +168,36 @@ fn gpus(unread: &mut Vec<String>) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-native-video")
+    ),
+    ffmpeg_backend
+))]
+fn full_report() -> Option<Report> {
+    Some(crate::probe::caps(&crate::probe::ProbeOptions::default()))
+}
+
+#[cfg(not(all(
+    any(
+        target_os = "linux",
+        target_os = "macos",
+        all(target_os = "windows", feature = "windows-native-video")
+    ),
+    ffmpeg_backend
+)))]
+fn full_report() -> Option<Report> {
+    None
+}
+
 pub fn device_report() -> Report {
+    if let Some(mut full) = full_report() {
+        full.json["os"] = json!(std::env::consts::OS);
+        full.json["arch"] = json!(std::env::consts::ARCH);
+        return full;
+    }
     let mut unread: Vec<String> = Vec::new();
     let gpus = gpus(&mut unread);
     let hardware = hardware_decoders(&mut unread);
@@ -217,12 +246,16 @@ mod tests {
                     .any(|u| u.as_str().is_some_and(|u| u.starts_with("gpu:"))),
             "an empty section is explained in unread"
         );
-        let outputs = report.json["audio"]["outputs"].as_array().expect("a list");
+        let outputs = report.json["audio"]
+            .get("outputs")
+            .or_else(|| report.json["audio"].get("sinks"))
+            .and_then(|o| o.as_array())
+            .expect("a list");
         assert!(
             !outputs.is_empty()
                 || unread
                     .iter()
-                    .any(|u| u.as_str().is_some_and(|u| u.starts_with("audio outputs:"))),
+                    .any(|u| u.as_str().is_some_and(|u| u.starts_with("audio"))),
             "an empty output list is explained in unread"
         );
         assert!(!report.text().is_empty());
