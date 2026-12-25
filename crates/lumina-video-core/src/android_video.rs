@@ -1338,6 +1338,33 @@ static RELEASED_IMAGE_IDS: OnceLock<
 > = OnceLock::new();
 
 const FRAMES_IN_FLIGHT_BEFORE_IMAGE_CLOSE: usize = 3;
+const FRAMES_ON_SCREEN_AND_NEXT: usize = 2;
+const IMAGES_FOR_THE_DECODER: usize = 3;
+
+pub const IMAGE_POOL: crate::frame_order::ImagePool = crate::frame_order::ImagePool {
+    handoff: MAX_QUEUE_SIZE_PER_PLAYER,
+    renderer: crate::frame_queue::DEFAULT_BUFFER_SIZE + FRAMES_ON_SCREEN_AND_NEXT,
+    deferred: FRAMES_IN_FLIGHT_BEFORE_IMAGE_CLOSE,
+    decoder: IMAGES_FOR_THE_DECODER,
+};
+
+static POOL_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[no_mangle]
+pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeImagePoolSize(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jint {
+    IMAGE_POOL.images() as jint
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeImagesHeldAtMost(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jint {
+    IMAGE_POOL.held_at_most() as jint
+}
 
 fn released_image_ids(
 ) -> &'static parking_lot::Mutex<HashMap<u64, crate::frame_order::DeferredRelease>> {
@@ -1853,6 +1880,12 @@ fn submit_hardware_buffer(
             if state.queue.len() >= MAX_QUEUE_SIZE_PER_PLAYER {
                 // Drop oldest frame to make room
                 if let Some(old_frame) = state.queue.pop_front() {
+                    let dropped = POOL_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if dropped.is_power_of_two() {
+                        tracing::warn!(
+                            "android frames: the renderer is behind the decoder, {dropped} decoded frames dropped unseen so far (player {player_id_u64}, queue of {MAX_QUEUE_SIZE_PER_PLAYER})"
+                        );
+                    }
                     tracing::debug!(
                         "Player {} queue full, dropping oldest frame (ts={})",
                         player_id_u64,

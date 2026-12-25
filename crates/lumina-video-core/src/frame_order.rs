@@ -73,9 +73,171 @@ impl DeferredRelease {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePool {
+    pub handoff: usize,
+    pub renderer: usize,
+    pub deferred: usize,
+    pub decoder: usize,
+}
+
+impl ImagePool {
+    pub const ARRIVING: usize = 1;
+
+    pub fn held_at_most(&self) -> usize {
+        self.handoff + self.renderer + self.deferred + Self::ARRIVING
+    }
+
+    pub fn images(&self) -> usize {
+        self.held_at_most() + self.decoder
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PoolTally {
+    pub held: usize,
+    pub most_held: usize,
+    pub dropped_full: u64,
+}
+
+impl PoolTally {
+    pub fn took(&mut self) {
+        self.held += 1;
+        self.most_held = self.most_held.max(self.held);
+    }
+
+    pub fn gave_back(&mut self, images: usize) {
+        self.held = self.held.saturating_sub(images);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn play(pool: ImagePool, bursts: &[(usize, usize)]) -> (usize, usize, u64) {
+        let mut handoff: VecDeque<u64> = VecDeque::new();
+        let mut renderer: VecDeque<u64> = VecDeque::new();
+        let mut release = DeferredRelease::new(pool.deferred);
+        let mut tally = PoolTally::default();
+        let (mut next, mut refused) = (1u64, 0usize);
+        for (decoded, drawn) in bursts {
+            for _ in 0..*decoded {
+                tally.gave_back(release.take_ready().len());
+                if tally.held >= pool.images() {
+                    refused += 1;
+                    continue;
+                }
+                if handoff.len() >= pool.handoff {
+                    if let Some(old) = handoff.pop_front() {
+                        release.frame_dropped(old);
+                        tally.dropped_full += 1;
+                    }
+                }
+                handoff.push_back(next);
+                tally.took();
+                next += 1;
+            }
+            for _ in 0..*drawn {
+                let Some(frame) = handoff.pop_front() else {
+                    break;
+                };
+                renderer.push_back(frame);
+                while renderer.len() > pool.renderer {
+                    if let Some(old) = renderer.pop_front() {
+                        release.frame_dropped(old);
+                    }
+                }
+            }
+            tally.gave_back(release.take_ready().len());
+        }
+        (tally.most_held, refused, tally.dropped_full)
+    }
+
+    #[test]
+    fn the_decoder_always_has_an_image_to_write_whatever_the_app_is_holding() {
+        let pool = ImagePool {
+            handoff: 8,
+            renderer: 6,
+            deferred: 3,
+            decoder: 3,
+        };
+        let worst: Vec<(usize, usize)> = [(40, 0), (1, 1), (30, 2), (0, 9), (60, 1), (5, 5)]
+            .into_iter()
+            .cycle()
+            .take(600)
+            .collect();
+        let (most_held, refused, dropped) = play(pool, &worst);
+        assert!(dropped > 0, "the burst really overran the handoff queue");
+        assert!(
+            most_held <= pool.held_at_most(),
+            "the app held {most_held} images, the pool allows for {}",
+            pool.held_at_most()
+        );
+        assert_eq!(
+            refused,
+            0,
+            "the decoder found no free image {refused} times with {} images in the pool",
+            pool.images()
+        );
+    }
+
+    #[test]
+    fn the_fixed_pool_of_twelve_ran_dry_under_the_same_load() {
+        let fixed = ImagePool {
+            handoff: 8,
+            renderer: 6,
+            deferred: 3,
+            decoder: 0,
+        };
+        assert!(
+            fixed.held_at_most() > 12,
+            "the app could hold {}",
+            fixed.held_at_most()
+        );
+        let load: Vec<(usize, usize)> = [(40, 0), (1, 1), (30, 2), (0, 9), (60, 1), (5, 5)]
+            .into_iter()
+            .cycle()
+            .take(600)
+            .collect();
+        let mut tally = PoolTally::default();
+        let mut handoff: VecDeque<u64> = VecDeque::new();
+        let mut renderer: VecDeque<u64> = VecDeque::new();
+        let mut release = DeferredRelease::new(fixed.deferred);
+        let (mut next, mut stuck) = (1u64, false);
+        'play: for (decoded, drawn) in load {
+            for _ in 0..decoded {
+                if tally.held >= 12 {
+                    stuck = true;
+                    break 'play;
+                }
+                tally.gave_back(release.take_ready().len());
+                if handoff.len() >= fixed.handoff {
+                    if let Some(old) = handoff.pop_front() {
+                        release.frame_dropped(old);
+                    }
+                }
+                handoff.push_back(next);
+                tally.took();
+                next += 1;
+            }
+            for _ in 0..drawn {
+                let Some(frame) = handoff.pop_front() else {
+                    break;
+                };
+                renderer.push_back(frame);
+                while renderer.len() > fixed.renderer {
+                    if let Some(old) = renderer.pop_front() {
+                        release.frame_dropped(old);
+                    }
+                }
+            }
+        }
+        assert!(
+            stuck,
+            "with images given back only when a new frame arrives, twelve images lock"
+        );
+    }
 
     #[test]
     fn frame_older_than_presented_is_dropped() {

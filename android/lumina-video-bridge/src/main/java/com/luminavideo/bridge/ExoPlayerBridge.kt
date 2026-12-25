@@ -63,8 +63,11 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     companion object {
         private const val TAG = "ExoPlayerBridge"
 
-        /** Maximum number of images to hold in the ImageReader buffer */
+        /** Images in the ImageReader pool when the native library has not said how many it holds */
         private const val MAX_IMAGES = 12
+
+        /** How often images the native side has finished with are closed, in ms */
+        private const val IMAGE_RELEASE_INTERVAL_MS = 16L
 
         /** Timeout for ExoPlayer creation on the HandlerThread */
         private const val INIT_TIMEOUT_SECONDS = 5L
@@ -103,7 +106,11 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     // State tracking
     private val isReleased = AtomicBoolean(false)
     private val frameCount = AtomicInteger(0)
-    private val heldImages = HashMap<Long, android.media.Image>()
+    private val heldImages = java.util.LinkedHashMap<Long, android.media.Image>()
+    private var poolImages = MAX_IMAGES
+    private var heldAtMost = MAX_IMAGES - 2
+    private var imagesForcedBack = 0L
+    private var poolRebuilds = 0
     private var nextImageId = 1L
     private var lastImageTimestampNs = Long.MIN_VALUE
     private var imageTimestampRegressions = 0
@@ -547,6 +554,15 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
      * Runs every 250ms while the player is alive.
      */
     private fun startPositionUpdater() {
+        val releaser = object : Runnable {
+            override fun run() {
+                if (!isReleased.get()) {
+                    releaseDroppedImages()
+                    handler?.postDelayed(this, IMAGE_RELEASE_INTERVAL_MS)
+                }
+            }
+        }
+        handler?.postDelayed(releaser, IMAGE_RELEASE_INTERVAL_MS)
         val updater = object : Runnable {
             override fun run() {
                 if (!isReleased.get()) {
@@ -633,11 +649,21 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         Log.i(TAG, "Setting up ImageReader: ${width}x${height}")
 
         try {
+            if (nativeLibraryLoaded) {
+                try {
+                    poolImages = nativeImagePoolSize()
+                    heldAtMost = nativeImagesHeldAtMost()
+                } catch (e: UnsatisfiedLinkError) {
+                    Log.w(TAG, "native library gave no image pool size, using $MAX_IMAGES")
+                }
+            }
+            poolRebuilds++
+            Log.i(TAG, "image pool: $poolImages images, the app holds at most $heldAtMost, rebuild $poolRebuilds")
             val newReader = ImageReader.newInstance(
                 width,
                 height,
                 ImageFormat.PRIVATE,
-                MAX_IMAGES
+                poolImages
             ).apply {
                 setOnImageAvailableListener(
                     { reader -> onImageAvailable(reader) },
@@ -666,6 +692,18 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         if (isReleased.get()) return
         if (!nativeLibraryLoaded) return
 
+        releaseDroppedImages()
+        while (heldImages.size >= heldAtMost) {
+            val oldest = heldImages.entries.iterator()
+            if (!oldest.hasNext()) break
+            val entry = oldest.next()
+            entry.value.close()
+            oldest.remove()
+            imagesForcedBack++
+            if (imagesForcedBack and (imagesForcedBack - 1) == 0L) {
+                Log.w(TAG, "image pool: $imagesForcedBack images taken back early so the decoder can go on (held $heldAtMost of $poolImages)")
+            }
+        }
         val image = try {
             reader.acquireLatestImage()
         } catch (e: Exception) {
@@ -675,7 +713,6 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
 
         var hardwareBuffer: HardwareBuffer? = null
         var submitted = false
-        releaseDroppedImages()
         val imageId = nextImageId++
         try {
             hardwareBuffer = image.hardwareBuffer
@@ -799,6 +836,10 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     )
 
     private external fun nativeTakeReleasedImageIds(playerId: Long): LongArray?
+
+    private external fun nativeImagePoolSize(): Int
+
+    private external fun nativeImagesHeldAtMost(): Int
 
     private external fun nativeOnVideoSizeChanged(nativeHandle: Long, width: Int, height: Int)
 

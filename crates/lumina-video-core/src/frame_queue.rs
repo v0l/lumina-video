@@ -24,7 +24,7 @@ use crate::audio_decoder::AudioDecoder;
 use crate::video::{VideoDecoderBackend, VideoFrame};
 
 /// Default number of frames to buffer ahead.
-const DEFAULT_BUFFER_SIZE: usize = 5;
+pub const DEFAULT_BUFFER_SIZE: usize = 5;
 
 /// Commands sent to the decode thread.
 #[derive(Debug, Clone)]
