@@ -73,6 +73,9 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         /** How often images the native side has finished with are closed, in ms */
         private const val IMAGE_RELEASE_INTERVAL_MS = 16L
 
+        /** How long release waits for the player thread before going on, in ms */
+        private const val RELEASE_WAIT_MS = 2000L
+
         /** Timeout for ExoPlayer creation on the HandlerThread */
         private const val INIT_TIMEOUT_SECONDS = 5L
 
@@ -275,7 +278,7 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                 audioSink = renderers.sink
                 exoPlayer.addAnalyticsListener(audioListener)
                 exoPlayer.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
-                    if (playerId != 0L && nativeLibraryLoaded) {
+                    if (playerId != 0L && nativeLibraryLoaded && !isReleased.get()) {
                         try {
                             nativeOnFrameTime(playerId, releaseTimeNs, presentationTimeUs)
                         } catch (e: UnsatisfiedLinkError) {
@@ -884,9 +887,12 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         val thread = handlerThread
         thread?.quitSafely()
         try {
-            thread?.join(2000) // 2s timeout to avoid blocking indefinitely
+            thread?.join(RELEASE_WAIT_MS)
         } catch (_: InterruptedException) {
             Log.w(TAG, "Interrupted while waiting for HandlerThread to finish")
+        }
+        if (thread?.isAlive == true) {
+            Log.w(TAG, "player thread still busy after $RELEASE_WAIT_MS ms, its late callbacks find a closed handle")
         }
         handlerThread = null
         handler = null

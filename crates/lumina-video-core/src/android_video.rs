@@ -284,44 +284,23 @@ pub struct AndroidVideoDecoder {
     preference: OutputPreference,
 }
 
-/// Converts an Arc<Mutex<SharedState>> into a raw pointer handle for JNI.
-/// The Arc's reference count is incremented, so the caller must call
-/// `release_native_handle` to avoid leaking memory.
+static PLAYER_STATES: std::sync::OnceLock<crate::handle_table::HandleTable<Mutex<SharedState>>> =
+    std::sync::OnceLock::new();
+
+fn player_states() -> &'static crate::handle_table::HandleTable<Mutex<SharedState>> {
+    PLAYER_STATES.get_or_init(Default::default)
+}
+
 fn create_native_handle(state: Arc<Mutex<SharedState>>) -> i64 {
-    // Clone to increment refcount, then convert to raw pointer
-    let ptr = Arc::into_raw(state);
-    ptr as i64
+    player_states().open(state)
 }
 
-/// Releases a native handle, decrementing the Arc's reference count.
-/// # Safety
-/// The handle must have been created by `create_native_handle` and must not
-/// have been released before.
 fn release_native_handle(handle: i64) {
-    if handle == 0 {
-        return;
-    }
-    // Convert back to Arc and let it drop (decrements refcount)
-    let ptr = handle as *const Mutex<SharedState>;
-    unsafe {
-        let _ = Arc::from_raw(ptr);
-    }
+    player_states().close(handle);
 }
 
-/// Gets a clone of the SharedState Arc from a native handle.
-/// Returns None if the handle is null (0).
-/// # Safety
-/// The handle must be valid (created by `create_native_handle` and not yet released).
 fn get_native_state(handle: i64) -> Option<Arc<Mutex<SharedState>>> {
-    if handle == 0 {
-        return None;
-    }
-    let ptr = handle as *const Mutex<SharedState>;
-    // Reconstruct Arc, clone it, then forget the original to avoid double-free
-    let arc = unsafe { Arc::from_raw(ptr) };
-    let cloned = Arc::clone(&arc);
-    std::mem::forget(arc);
-    Some(cloned)
+    player_states().get(handle)
 }
 
 impl AndroidVideoDecoder {
