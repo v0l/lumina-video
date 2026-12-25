@@ -58,6 +58,8 @@ pub mod compositor_output;
 pub mod decode_attempts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_open;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod device_report;
 pub mod decode_path;
 pub mod display_probe;
 pub mod dolby_vision_route;
@@ -130,12 +132,7 @@ pub mod probe;
 ))]
 pub mod ranged_http;
 pub mod read_ahead;
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    target_os = "windows",
-    target_os = "android"
-))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod report;
 #[cfg(any(
     target_os = "macos",
