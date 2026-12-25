@@ -111,9 +111,107 @@ impl PoolTally {
     }
 }
 
+#[derive(Debug, Default)]
+pub struct ReleaseClock {
+    known: VecDeque<(i64, i64)>,
+    last: Option<(i64, i64)>,
+    pub guessed: u64,
+}
+
+impl ReleaseClock {
+    pub const REMEMBERED: usize = 64;
+
+    pub fn note(&mut self, release_ns: i64, media_us: i64) {
+        self.known.push_back((release_ns, media_us));
+        while self.known.len() > Self::REMEMBERED {
+            self.known.pop_front();
+        }
+    }
+
+    pub fn forget(&mut self) {
+        self.known.clear();
+        self.last = None;
+    }
+
+    pub fn media_ns(&mut self, release_ns: i64, position_ns: i64) -> i64 {
+        let found = self.known.iter().position(|(r, _)| *r == release_ns);
+        let media_ns = match found {
+            Some(at) => {
+                let (_, media_us) = self.known[at];
+                self.known.drain(..=at);
+                media_us * 1000
+            }
+            None => {
+                self.guessed += 1;
+                match self.last {
+                    Some((r, m)) if release_ns > r => m + (release_ns - r),
+                    _ => position_ns,
+                }
+            }
+        };
+        self.last = Some((release_ns, media_ns));
+        media_ns
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_frame_is_timed_by_the_film_not_by_how_long_the_device_has_been_on() {
+        let uptime_ns = 52_000_000_000_000i64;
+        let frame_ns = 41_708_333i64;
+        let mut clock = ReleaseClock::default();
+        let mut shown = Vec::new();
+        for n in 0..240i64 {
+            let release = uptime_ns + n * frame_ns;
+            let media_us = 12_000_000 + n * frame_ns / 1000;
+            clock.note(release, media_us);
+            shown.push(clock.media_ns(release, 0));
+        }
+        assert_eq!(shown[0], 12_000_000_000, "the episode was opened at 12 s");
+        let last = *shown.last().unwrap() as f64 / 1e9;
+        assert!(
+            (last - 21.968).abs() < 0.01,
+            "ten seconds of frames end at {last:.3} s of the film, not at the device's uptime"
+        );
+        assert!(shown.windows(2).all(|w| w[1] > w[0]));
+        assert_eq!(clock.guessed, 0);
+    }
+
+    #[test]
+    fn a_frame_the_player_never_announced_follows_on_from_the_last_one() {
+        let mut clock = ReleaseClock::default();
+        let position_ns = 300_000_000_000i64;
+        assert_eq!(
+            clock.media_ns(9_000_000_000_000, position_ns),
+            position_ns,
+            "with nothing known the player's own position is the best reading"
+        );
+        let next = clock.media_ns(9_000_040_000_000, position_ns);
+        assert_eq!(
+            next,
+            position_ns + 40_000_000,
+            "then it advances by the gap between frames"
+        );
+        assert_eq!(clock.guessed, 2);
+        clock.note(9_000_080_000_000, 12_000_000);
+        assert_eq!(
+            clock.media_ns(9_000_080_000_000, position_ns),
+            12_000_000_000
+        );
+        for n in 0..500i64 {
+            clock.note(n, n);
+        }
+        assert!(clock.known.len() <= ReleaseClock::REMEMBERED);
+        clock.forget();
+        assert_eq!(
+            clock.media_ns(5, 77),
+            77,
+            "a seek starts again from the position"
+        );
+    }
 
     fn play(pool: ImagePool, bursts: &[(usize, usize)]) -> (usize, usize, u64) {
         let mut handoff: VecDeque<u64> = VecDeque::new();

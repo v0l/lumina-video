@@ -196,6 +196,14 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                     }
 
                 player = exoPlayer
+                exoPlayer.setVideoFrameMetadataListener { presentationTimeUs, releaseTimeNs, _, _ ->
+                    if (playerId != 0L && nativeLibraryLoaded) {
+                        try {
+                            nativeOnFrameTime(playerId, releaseTimeNs, presentationTimeUs)
+                        } catch (e: UnsatisfiedLinkError) {
+                        }
+                    }
+                }
                 setupListenersAndSurface(exoPlayer)
                 success = true
                 Log.i(TAG, "ExoPlayer created on ${Thread.currentThread().name}")
@@ -731,7 +739,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                     image.height,
                     playerId,
                     fenceFd,
-                    imageId
+                    imageId,
+                    cachedPositionMs
                 )
 
                 frameCount.incrementAndGet()
@@ -832,7 +841,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         height: Int,
         playerId: Long,
         fenceFd: Int,
-        imageId: Long
+        imageId: Long,
+        positionMs: Long
     )
 
     private external fun nativeTakeReleasedImageIds(playerId: Long): LongArray?
@@ -840,6 +850,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private external fun nativeImagePoolSize(): Int
 
     private external fun nativeImagesHeldAtMost(): Int
+
+    private external fun nativeOnFrameTime(playerId: Long, releaseTimeNs: Long, presentationTimeUs: Long)
 
     private external fun nativeOnVideoSizeChanged(nativeHandle: Long, width: Int, height: Int)
 

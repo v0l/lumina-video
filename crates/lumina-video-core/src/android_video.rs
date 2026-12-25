@@ -1381,6 +1381,7 @@ fn register_image_release_player(player_id: u64) {
 }
 
 fn unregister_image_release_player(player_id: u64) {
+    release_clocks().lock().remove(&player_id);
     released_image_ids().lock().remove(&player_id);
 }
 
@@ -1451,6 +1452,9 @@ fn init_hardware_buffer_queue() {
 }
 
 fn reset_player_frame_order(player_id: u64) {
+    if let Some(clock) = release_clocks().lock().get_mut(&player_id) {
+        clock.forget();
+    }
     if let Some(queues) = PLAYER_QUEUES.get() {
         if let Some(state) = queues.write().get_mut(&player_id) {
             state.order.reset();
@@ -1738,17 +1742,56 @@ pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeSubmitHardwa
     player_id: jlong,
     fence_fd: jint,
     image_id: jlong,
+    position_ms: jlong,
 ) {
+    let media_ns = film_time_ns(player_id as u64, timestamp_ns, position_ms);
     submit_hardware_buffer(
         env,
         buffer,
-        timestamp_ns,
+        media_ns,
         width,
         height,
         player_id,
         fence_fd,
         image_id as u64,
     );
+}
+
+static RELEASE_CLOCKS: OnceLock<
+    parking_lot::Mutex<HashMap<u64, crate::frame_order::ReleaseClock>>,
+> = OnceLock::new();
+
+fn release_clocks() -> &'static parking_lot::Mutex<HashMap<u64, crate::frame_order::ReleaseClock>> {
+    RELEASE_CLOCKS.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
+}
+
+fn film_time_ns(player_id: u64, release_ns: i64, position_ms: i64) -> i64 {
+    let mut clocks = release_clocks().lock();
+    let clock = clocks.entry(player_id).or_default();
+    let before = clock.guessed;
+    let media_ns = clock.media_ns(release_ns, position_ms.max(0) * 1_000_000);
+    if clock.guessed != before && clock.guessed.is_power_of_two() {
+        tracing::info!(
+            "android frames: {} frames so far came with no film time from the player and were timed from its position (player {player_id})",
+            clock.guessed
+        );
+    }
+    media_ns
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeOnFrameTime(
+    _env: JNIEnv,
+    _this: JObject,
+    player_id: jlong,
+    release_ns: jlong,
+    presentation_us: jlong,
+) {
+    release_clocks()
+        .lock()
+        .entry(player_id as u64)
+        .or_default()
+        .note(release_ns, presentation_us);
 }
 
 /// Submits a HardwareBuffer without an Image to release later (MoQ bridge).
