@@ -117,14 +117,9 @@ pub mod present_meter;
 ))]
 pub mod presented;
 pub mod presented_pacing;
-#[cfg(all(
-    any(
-        target_os = "linux",
-        target_os = "macos",
-        all(target_os = "windows", feature = "windows-native-video")
-    ),
-    ffmpeg_backend
-))]
+#[cfg(not(target_arch = "wasm32"))]
+pub mod play_report;
+#[cfg(probe_backend)]
 pub mod probe;
 #[cfg(all(
     ffmpeg_backend,

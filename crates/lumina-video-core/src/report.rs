@@ -1,4 +1,48 @@
+use std::sync::Arc;
+
 use serde_json::{json, Value};
+
+use crate::audio_passthrough::AudioOutputCaps;
+use crate::audio_policy::OutputPreference;
+use crate::capabilities::GpuSelection;
+
+#[derive(Clone)]
+pub struct RefreshPolicy(pub Arc<dyn Fn(f32, u32) -> Vec<u32> + Send + Sync>);
+
+impl std::fmt::Debug for RefreshPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RefreshPolicy")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeOptions {
+    pub selection: GpuSelection,
+    pub preference: OutputPreference,
+    pub preferred_language: Option<String>,
+    pub drm_dir: Option<std::path::PathBuf>,
+    pub asound_dir: Option<std::path::PathBuf>,
+    pub audio_history: Option<std::path::PathBuf>,
+    pub refresh_for: Option<RefreshPolicy>,
+    pub sink_max_channels: Option<u32>,
+    pub player_output: AudioOutputCaps,
+    pub start_secs: f64,
+    pub variant_height: Option<u32>,
+    pub output_size: Option<(u32, u32)>,
+    pub field_route: Option<crate::gpu_video::FieldRoute>,
+    pub null_audio_frames: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CheckOptions {
+    pub probe: ProbeOptions,
+    pub seconds: f64,
+    pub null_audio: bool,
+    pub software: bool,
+    pub pause_for: Option<f64>,
+    pub prepared: bool,
+    pub switch_audio: Option<AudioSwitch>,
+}
 
 pub struct Report {
     pub json: Value,

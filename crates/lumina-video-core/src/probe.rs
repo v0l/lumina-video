@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::audio_outlook::{AudioAbility, FrameSink};
-use crate::audio_passthrough::AudioOutputCaps;
-use crate::audio_policy::{AudioCodec, OutputPreference, SinkCaps, TrackDesc};
+use crate::audio_policy::{AudioCodec, SinkCaps, TrackDesc};
 use crate::capabilities::{open_gpu, software_decoders, GpuSelection, UNBOUNDED};
 use crate::colour::{DisplayCaps, DisplayKind};
 use crate::display_probe::{connected_displays, display_caps, ConnectedDisplay, SurfaceHdr};
@@ -17,34 +16,9 @@ use crate::playback_plan::{
     SinkRange, VideoSource,
 };
 use crate::report::route_json;
-pub use crate::report::{options_json, AudioSwitch, Report};
-
-#[derive(Clone)]
-pub struct RefreshPolicy(pub Arc<dyn Fn(f32, u32) -> Vec<u32> + Send + Sync>);
-
-impl std::fmt::Debug for RefreshPolicy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("RefreshPolicy")
-    }
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ProbeOptions {
-    pub selection: GpuSelection,
-    pub preference: OutputPreference,
-    pub preferred_language: Option<String>,
-    pub drm_dir: Option<std::path::PathBuf>,
-    pub asound_dir: Option<std::path::PathBuf>,
-    pub audio_history: Option<std::path::PathBuf>,
-    pub refresh_for: Option<RefreshPolicy>,
-    pub sink_max_channels: Option<u32>,
-    pub player_output: AudioOutputCaps,
-    pub start_secs: f64,
-    pub variant_height: Option<u32>,
-    pub output_size: Option<(u32, u32)>,
-    pub field_route: Option<crate::gpu_video::FieldRoute>,
-    pub null_audio_frames: Option<u32>,
-}
+pub use crate::report::{
+    options_json, AudioSwitch, CheckOptions, ProbeOptions, RefreshPolicy, Report,
+};
 
 fn dec_json(d: &DecoderCaps) -> Value {
     let size = |v: u32| {
@@ -802,17 +776,6 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
             "notes": probed.notes,
         }),
     })
-}
-
-#[derive(Debug, Clone)]
-pub struct CheckOptions {
-    pub probe: ProbeOptions,
-    pub seconds: f64,
-    pub null_audio: bool,
-    pub software: bool,
-    pub pause_for: Option<f64>,
-    pub prepared: bool,
-    pub switch_audio: Option<AudioSwitch>,
 }
 
 pub fn next_audio_track(ids: &[i64], playing: Option<usize>) -> Option<i64> {
