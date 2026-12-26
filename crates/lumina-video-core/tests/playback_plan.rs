@@ -13,9 +13,9 @@ use lumina_video_core::display_probe::SurfaceHdr;
 use lumina_video_core::playback_plan::SurfaceOffer;
 use lumina_video_core::playback_plan::AUDIO_PASSTHROUGH_STAGE;
 use lumina_video_core::playback_plan::{
-    plan, AudioSource, ColourPath, DecoderCaps, Deinterlace, DeinterlaceCaps, DeinterlaceMethod,
-    DisplayModes, FieldOrder, FrameRoute, GpuCaps, PlaneFormat, PlaybackInputs, SinkRange,
-    VideoSource, FIELD_TEXTURES,
+    candidate_cost, options, plan, AudioSource, ColourPath, DecoderCaps, Deinterlace,
+    DeinterlaceCaps, DeinterlaceMethod, DisplayModes, FieldOrder, FrameCost, FrameRoute, GpuCaps,
+    OptionState, PlaneFormat, PlaybackInputs, SinkRange, VideoPlan, VideoSource, FIELD_TEXTURES,
 };
 use sink_support::platform_audio;
 
@@ -86,6 +86,7 @@ fn decoder(name: &str, hardware: bool, codec: &str, depths: &[u8], side: u32) ->
         bit_depths: depths.to_vec(),
         native: vec![],
         pci_bus_id: None,
+        cost: None,
     }
 }
 
@@ -446,6 +447,13 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
                             let want = expected_deinterlace(v.field_order, FIELD_TEXTURES, false).0;
                             assert_eq!(p.deinterlace, want);
                             assert!(v.width <= gpu.max_texture_dimension);
+                            assert_cheapest_chosen(
+                                &inputs,
+                                v,
+                                depth,
+                                &p,
+                                &format!("{} {v:?} {}", dec.0, gpu.name),
+                            );
                         }
                     }
                     for r in &full.rejected {
@@ -457,6 +465,156 @@ fn every_video_cell_has_a_route_or_a_reasoned_refusal_and_never_a_value_not_offe
     }
     assert_eq!(cells, 5 * 8 * 36 * 972);
     assert!(refused > 0);
+}
+
+fn assert_cheapest_chosen(
+    inputs: &PlaybackInputs,
+    v: &VideoSource,
+    depth: u8,
+    video: &VideoPlan,
+    label: &str,
+) {
+    let any_estimate = inputs.gpu.detile_ms_per_megapixel.is_some()
+        || inputs.video_decoders.iter().any(|d| d.cost.is_some());
+    if !any_estimate {
+        assert!(video.decoder_cost.is_none(), "{label}");
+        return;
+    }
+    let playable = |d: &&DecoderCaps| {
+        d.refusal_for(&v.codec, depth, v.width, v.height).is_none()
+    };
+    let is_chosen = |d: &DecoderCaps| d.name == video.decoder.name;
+    assert!(
+        inputs
+            .video_decoders
+            .iter()
+            .filter(playable)
+            .any(|d| is_chosen(d)),
+        "{label}: the chosen decoder is not playable"
+    );
+    match &video.decoder_cost {
+        Some(cost) => {
+            for other in inputs
+                .video_decoders
+                .iter()
+                .filter(playable)
+                .filter(|d| !is_chosen(d))
+            {
+                if let Some(other_cost) = candidate_cost(other, v.width, v.height, &inputs.gpu) {
+                    assert!(
+                        cost.ms_per_frame <= other_cost.ms_per_frame,
+                        "{label}: chose {} at {:.1} ms per frame over {} at {:.1} ms per frame",
+                        video.decoder.name,
+                        cost.ms_per_frame,
+                        other.name,
+                        other_cost.ms_per_frame
+                    );
+                }
+            }
+        }
+        None => assert!(
+            video.decoder.hardware
+                || inputs
+                    .video_decoders
+                    .iter()
+                    .filter(playable)
+                    .filter(|d| !is_chosen(d))
+                    .all(|d| candidate_cost(d, v.width, v.height, &inputs.gpu).is_none()),
+            "{label}: {} has no estimate while another playable route has one",
+            video.decoder.name
+        ),
+    }
+}
+
+#[test]
+fn every_cost_cell_chooses_the_cheapest_playable_route_or_refuses_with_a_reason() {
+    let mut cells = 0usize;
+    for detile in [None, Some(0.05), Some(11.464)] {
+        for software in [None, Some(0.5), Some(30.0), Some(306.6)] {
+            for hardware in [true, false] {
+                for import in [Ok(()), Err("no import".to_string())] {
+                    for &(width, height) in &SIZES {
+                        for &frame_rate in &RATES {
+                            for depth in [8u8, 10] {
+                                for codec in ["h264", "hevc"] {
+                                    cells += 1;
+                                    let colour = colours(depth)
+                                        .into_iter()
+                                        .find(|c| matches!(c.transfer, Transfer::Pq))
+                                        .unwrap();
+                                    let v = VideoSource {
+                                        codec: codec.into(),
+                                        width,
+                                        height,
+                                        frame_rate,
+                                        field_order: FieldOrder::Progressive,
+                                        colour,
+                                    };
+                                    let mut inputs = base(Some(v.clone()));
+                                    inputs.gpu.detile_ms_per_megapixel = detile;
+                                    inputs.gpu.dmabuf_import = import.clone();
+                                    inputs.gpu.max_texture_dimension = 16384;
+                                    inputs.video_decoders.clear();
+                                    if hardware {
+                                        let mut hw = decoder(
+                                            &format!("hw {codec}"),
+                                            true,
+                                            codec,
+                                            &[8, 10],
+                                            8192,
+                                        );
+                                        hw.native = vec!["DmaBuf".into()];
+                                        inputs.video_decoders.push(hw);
+                                    }
+                                    let mut sw =
+                                        decoder("software dec", false, codec, &[8, 10], 16384);
+                                    sw.cost = software.map(|ms| FrameCost {
+                                        ms_per_frame: ms,
+                                        source: "measured on this machine".into(),
+                                    });
+                                    inputs.video_decoders.push(sw);
+                                    let label = format!(
+                                        "detile={detile:?} software={software:?} hardware={hardware} import={import:?} {codec} {depth} bit {width}x{height} at {frame_rate}"
+                                    );
+                                    let planned = plan(&inputs, &[]);
+                                    match planned.video.as_ref().expect(&label) {
+                                        Ok(video) => {
+                                            assert_cheapest_chosen(&inputs, &v, depth, video, &label);
+                                            let listed = options(&planned);
+                                            for o in listed.iter().filter(|o| o.stage == "decoder") {
+                                                if o.state == OptionState::Refused {
+                                                    assert!(!o.reason.is_empty(), "{label}: {o:?}");
+                                                }
+                                            }
+                                            let chosen = listed
+                                                .iter()
+                                                .find(|o| o.stage == "decoder" && o.state == OptionState::Chosen)
+                                                .expect(&label);
+                                            assert_eq!(chosen.cost, video.decoder_cost, "{label}");
+                                            if video.decoder_cost.is_some() {
+                                                assert!(chosen.reason.contains("ms per frame"), "{label}: {}", chosen.reason);
+                                            }
+                                        }
+                                        Err(r) => {
+                                            assert!(!r.reason.is_empty(), "{label}");
+                                            assert!(
+                                                inputs.video_decoders.iter().all(|d| d
+                                                    .refusal_for(&v.codec, depth, v.width, v.height)
+                                                    .is_some()),
+                                                "{label}: refused {}",
+                                                r.reason
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 3 * 4 * 2 * 2 * 3 * 3 * 2 * 2);
 }
 
 #[test]
@@ -1442,24 +1600,107 @@ fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> Playbac
     inputs
 }
 
+const PI_DETILE_MS_PER_MEGAPIXEL: f64 = 11.464;
+const PI_SOFTWARE_MS_PER_FRAME: f64 = 306.6;
+
+fn pi_inputs() -> PlaybackInputs {
+    let mut inputs = slow_detile_inputs(PI_DETILE_MS_PER_MEGAPIXEL, 3840, 2160);
+    inputs.video.as_mut().unwrap().frame_rate = 23.976;
+    inputs.gpu.name = "V3D 7.1.7.0".into();
+    inputs.gpu.dmabuf_import = Ok(());
+    inputs.gpu.max_texture_dimension = 8192;
+    inputs.video_decoders[0].name = "v4l2-stateless hevc".into();
+    inputs.video_decoders[0].native = vec!["DmaBuf".into()];
+    inputs.video_decoders[1].cost = Some(FrameCost {
+        ms_per_frame: PI_SOFTWARE_MS_PER_FRAME,
+        source: "software decode on one core".into(),
+    });
+    inputs
+}
+
 #[test]
-fn a_measured_detile_cost_above_the_frame_interval_plans_software_with_the_numbers() {
-    let planned = plan(&slow_detile_inputs(10.0, 3840, 1604), &[]);
-    let video = planned.video.unwrap().unwrap();
+fn the_pi_5_keeps_the_hardware_decoder_whose_de_tile_is_faster_than_the_measured_software_decode() {
+    let planned = plan(&pi_inputs(), &[]);
+    let video = planned.video.clone().unwrap().unwrap();
+    assert_eq!(video.decoder.name, "v4l2-stateless hevc");
+    assert_eq!(video.frames, FrameRoute::DmaBuf);
+    let cost = video.decoder_cost.clone().expect("chosen cost");
+    assert!((cost.ms_per_frame - 95.1).abs() < 0.1, "{}", cost.ms_per_frame);
+    let over = video.over_frame_interval_ms.expect("over the interval");
+    assert!((over - 53.4).abs() < 0.2, "{over}");
+    let list = options(&planned);
+    let chosen = list
+        .iter()
+        .find(|o| o.stage == "decoder" && o.state == OptionState::Chosen)
+        .expect("chosen decoder");
+    assert!(chosen.reason.contains("over the frame interval by 53.4 ms"), "{}", chosen.reason);
+    assert!(chosen.reason.contains("frames will be dropped"), "{}", chosen.reason);
+    assert!(chosen.reason.contains("V3D 7.1.7.0"), "{}", chosen.reason);
+    let lost = list
+        .iter()
+        .find(|o| o.name == "software hevc")
+        .expect("software option");
+    assert_eq!(lost.state, OptionState::Alternative, "{lost:?}");
+    assert!(lost.reason.contains("306.6"), "{}", lost.reason);
+    assert!(lost.reason.contains("95.1"), "{}", lost.reason);
+    let estimate = lost.cost.as_ref().expect("software estimate");
+    assert_eq!(estimate.ms_per_frame, PI_SOFTWARE_MS_PER_FRAME);
+    assert!(!estimate.source.is_empty());
+}
+
+#[test]
+fn a_software_decoder_measured_faster_than_the_de_tile_is_chosen_and_the_lost_hardware_shows_both_estimates() {
+    let mut inputs = pi_inputs();
+    inputs.video_decoders[1].cost = Some(FrameCost {
+        ms_per_frame: 20.0,
+        source: "software decode on one core".into(),
+    });
+    let planned = plan(&inputs, &[]);
+    let video = planned.video.clone().unwrap().unwrap();
     assert_eq!(video.decoder.name, "software hevc");
+    assert_eq!(video.over_frame_interval_ms, None);
     let why = planned
         .rejected
         .iter()
-        .find(|r| r.option == "hw hevc")
-        .expect("hardware decoder rejection");
-    assert!(why.reason.contains("de-tiling 3840x1604"), "{}", why.reason);
-    assert!(why.reason.contains("frame interval"), "{}", why.reason);
+        .find(|r| r.option == "v4l2-stateless hevc")
+        .expect("hardware rejection");
+    assert!(why.reason.contains("de-tiling 3840x2160"), "{}", why.reason);
+    assert!(why.reason.contains("95.1"), "{}", why.reason);
+    assert!(why.reason.contains("20.0"), "{}", why.reason);
+    let lost = options(&planned)
+        .into_iter()
+        .find(|o| o.name == "v4l2-stateless hevc")
+        .expect("hardware option");
+    assert_eq!(lost.state, OptionState::Alternative, "{lost:?}");
+}
+
+#[test]
+fn a_slow_de_tile_still_plans_the_hardware_decoder_when_the_software_cost_is_unknown() {
+    let planned = plan(&slow_detile_inputs(10.0, 3840, 1604), &[]);
+    let video = planned.video.clone().unwrap().unwrap();
+    assert_eq!(video.decoder.name, "hw hevc");
+    let cost = video.decoder_cost.expect("de-tile cost");
+    assert!(cost.ms_per_frame > 40.0, "{}", cost.ms_per_frame);
+    assert!(video.over_frame_interval_ms.is_some());
+    let chosen = options(&planned)
+        .into_iter()
+        .find(|o| o.stage == "decoder" && o.state == OptionState::Chosen)
+        .expect("chosen decoder");
+    assert!(chosen.reason.contains("frame interval"), "{}", chosen.reason);
+    let lost = options(&planned)
+        .into_iter()
+        .find(|o| o.name == "software hevc")
+        .expect("software option");
+    assert_eq!(lost.cost, None);
+    assert!(lost.reason.contains("unknown"), "{}", lost.reason);
 }
 
 #[test]
 fn a_measured_detile_cost_inside_the_frame_interval_keeps_the_hardware_decoder() {
     let planned = plan(&slow_detile_inputs(10.0, 1920, 804), &[]);
-    assert_eq!(planned.video.unwrap().unwrap().decoder.name, "hw hevc");
+    let video = planned.video.clone().unwrap().unwrap();
+    assert_eq!(video.decoder.name, "hw hevc");
+    assert_eq!(video.over_frame_interval_ms, None);
 }
 
 #[test]

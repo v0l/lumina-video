@@ -541,11 +541,69 @@ pub fn frame_ability(options: &ProbeOptions) -> Result<AudioAbility, String> {
     ))
 }
 
+const PER_CORE_DECODE_THREADS: usize = 1;
+
+fn measure_software_decode(
+    providers: &crate::media_backend::MediaProviders,
+    demuxer: &mut dyn crate::media_backend::Demuxer,
+    stream: &crate::media_backend::StreamInfo,
+    depth: u8,
+) -> Result<crate::playback_plan::FrameCost, String> {
+    use crate::media_backend::{DecoderOptions, Receive};
+    let options = DecoderOptions {
+        threads: PER_CORE_DECODE_THREADS,
+    };
+    let mut decoder = providers
+        .software_video
+        .open(stream, options)
+        .map_err(|e| format!("open software decoder: {e}"))?;
+    demuxer
+        .set_active_streams(&[stream.index])
+        .map_err(|e| format!("select the video stream: {e}"))?;
+    let window_ms = crate::playback_plan::frame_interval_ms(stream.frame_rate.unwrap_or(0.0))
+        .unwrap_or(1000.0);
+    let deadline = Instant::now() + Duration::from_secs_f64(window_ms / 1000.0);
+    let mut decode_time = Duration::ZERO;
+    let mut decoded = 0usize;
+    while Instant::now() < deadline {
+        let packet = match demuxer.read() {
+            Ok(Some(packet)) => packet,
+            _ => break,
+        };
+        if packet.stream != stream.index {
+            continue;
+        }
+        let started = Instant::now();
+        if decoder.send(&packet).is_err() {
+            break;
+        }
+        loop {
+            match decoder.receive() {
+                Ok(Receive::Item(_)) => decoded += 1,
+                Ok(Receive::NeedInput | Receive::Finished) => break,
+                Err(e) => return Err(format!("software decode: {e}")),
+            }
+        }
+        decode_time += started.elapsed();
+    }
+    if decoded == 0 {
+        return Err("the software decoder produced no frame".into());
+    }
+    let ms_per_frame = decode_time.as_secs_f64() * 1000.0 / decoded as f64;
+    Ok(crate::playback_plan::FrameCost {
+        ms_per_frame,
+        source: format!(
+            "software decode of {decoded} frames of {}x{} {} at {depth} bit on one core",
+            stream.width, stream.height, stream.codec
+        ),
+    })
+}
+
 pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, String> {
     let mut notes = Vec::new();
     let providers = default_providers().ok_or("this build has no media backend")?;
     let opened = crate::hls_open::resolve(&url_of(source), options.variant_height);
-    let demuxer = providers
+    let mut demuxer = providers
         .demuxer
         .open(opened.as_ref().map_or(&url_of(source), |r| &r.url))
         .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
@@ -560,6 +618,27 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         field_order: crate::ffmpeg_media::stream_field_order(s),
         colour: colour.clone().unwrap_or_default(),
     });
+    let software_cost = match (video_stream, &video) {
+        (Some(stream), Some(v)) => {
+            match measure_software_decode(&providers, &mut *demuxer, stream, v.colour.bit_depth.max(8)) {
+                Ok(cost) => {
+                    tracing::info!(
+                        "software decode estimate: {:.1} ms per frame ({})",
+                        cost.ms_per_frame,
+                        cost.source
+                    );
+                    Some(cost)
+                }
+                Err(why) => {
+                    tracing::warn!("software decode cost not measured: {why}");
+                    notes.push(format!("software decode cost not measured: {why}"));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    drop(demuxer);
     if let Some(v) = &video {
         if v.field_order == crate::playback_plan::FieldOrder::Unknown {
             notes.push("interlace: the container does not say, planned as progressive".into());
@@ -606,6 +685,15 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             audio_decoders.push(codec);
         }
     }
+    let mut decoders = decoders;
+    if let (Some(cost), Some(v)) = (&software_cost, &video) {
+        for d in decoders
+            .iter_mut()
+            .filter(|d| !d.hardware && d.codec.eq_ignore_ascii_case(&v.codec))
+        {
+            d.cost = Some(cost.clone());
+        }
+    }
     Ok(Probed {
         inputs: PlaybackInputs {
             video,
@@ -650,6 +738,15 @@ fn plan_json(p: &PlaybackPlan) -> Value {
         "video": p.video.as_ref().map(|v| match v {
             Ok(v) => json!({
                 "decoder": dec_json(&v.decoder),
+                "decoder_estimate_ms": match &v.decoder_cost {
+                    Some(cost) => json!(cost.ms_per_frame),
+                    None => json!(crate::playback_plan::COST_UNKNOWN),
+                },
+                "decoder_estimate_source": match &v.decoder_cost {
+                    Some(cost) => json!(cost.source),
+                    None => json!(crate::playback_plan::COST_UNKNOWN),
+                },
+                "over_frame_interval_ms": v.over_frame_interval_ms,
                 "frames": format!("{:?}", v.frames),
                 "deinterlace": deinterlace_json(v.deinterlace),
                 "planes": format!("{:?}", v.planes),
@@ -674,6 +771,14 @@ fn plan_json(p: &PlaybackPlan) -> Value {
             "stage": r.stage,
             "option": r.option,
             "reason": r.reason,
+            "estimate_ms": match &r.cost {
+                Some(cost) => json!(cost.ms_per_frame),
+                None => json!(crate::playback_plan::COST_UNKNOWN),
+            },
+            "estimate_source": match &r.cost {
+                Some(cost) => json!(cost.source),
+                None => json!(crate::playback_plan::COST_UNKNOWN),
+            },
         })).collect::<Vec<_>>(),
         "options": options_json(&crate::playback_plan::options(p)),
     })
@@ -1167,10 +1272,16 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             .unwrap_or_else(|p| p.into_inner())
             .push(e.to_string());
     }));
-    let hardware_disabled =
-        options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware);
+    let hardware_disabled = if options.hardware {
+        false
+    } else {
+        options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware)
+    };
     if hardware_disabled {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
+    } else if options.hardware {
+        std::env::remove_var("LUMINA_VIDEO_BACKEND");
+        crate::decode_open::force_hardware();
     }
     #[cfg(device_audio_backend)]
     crate::audio_output::set_null_output(options.null_audio);

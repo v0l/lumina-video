@@ -137,6 +137,7 @@ fn option(stage: &str, name: String, state: OptionState, reason: String) -> Plan
         name,
         state,
         reason,
+        cost: None,
     }
 }
 

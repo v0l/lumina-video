@@ -39,6 +39,7 @@ pub struct CheckOptions {
     pub seconds: f64,
     pub null_audio: bool,
     pub software: bool,
+    pub hardware: bool,
     pub pause_for: Option<f64>,
     pub prepared: bool,
     pub switch_audio: Option<AudioSwitch>,
@@ -132,6 +133,14 @@ pub fn options_json(options: &[crate::playback_plan::PlanOption]) -> Value {
                 "option": o.name,
                 "state": o.state.label(),
                 "reason": o.reason,
+                "estimate_ms": match &o.cost {
+                    Some(cost) => json!(cost.ms_per_frame),
+                    None => json!(crate::playback_plan::COST_UNKNOWN),
+                },
+                "estimate_source": match &o.cost {
+                    Some(cost) => cost.source.clone(),
+                    None => crate::playback_plan::COST_UNKNOWN.to_string(),
+                },
             })
         })
         .collect()

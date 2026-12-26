@@ -343,6 +343,7 @@ pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
                 .as_ref()
                 .and_then(|d| d.pci_bus_id.as_deref())
                 .and_then(pci_bus_id),
+            cost: None,
         })
         .collect()
 }
@@ -363,11 +364,13 @@ pub fn decoders_not_offered(
                 "hwmedia lists it as {:?}, only verified hardware is offered",
                 e.implementation
             ),
+            cost: None,
         });
     let missing = absent.iter().map(|e| crate::playback_plan::Rejected {
         stage: "decoder",
         option: "hwmedia backend".into(),
         reason: e.message.clone(),
+        cost: None,
     });
     entries.chain(missing).collect()
 }
@@ -436,6 +439,7 @@ pub fn software_decoders() -> Vec<DecoderCaps> {
                 bit_depths: depths,
                 native: Vec::new(),
                 pci_bus_id: None,
+                cost: None,
             })
         })
         .collect()

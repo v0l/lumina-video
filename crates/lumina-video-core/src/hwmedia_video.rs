@@ -405,18 +405,6 @@ impl HwmediaVideoProvider {
             .next()
             .ok_or_else(|| "the entry is not a hardware video decoder".to_string())
     }
-
-    fn too_slow_for(&self, plan: &Plan, frame_rate: Option<f32>) -> Option<String> {
-        let decoder = self.chosen_decoder(plan).ok()?;
-        let gpu = crate::capabilities::opened_gpu()?;
-        crate::playback_plan::detile_refusal(
-            &decoder,
-            plan.config.width,
-            plan.config.height,
-            frame_rate?,
-            &gpu,
-        )
-    }
 }
 
 impl Default for HwmediaVideoProvider {
@@ -432,11 +420,7 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
         let plan = plan_for(stream)?;
-        self.capable(&plan)?;
-        match self.too_slow_for(&plan, stream.frame_rate) {
-            Some(why) => Err(why),
-            None => Ok(()),
-        }
+        self.capable(&plan)
     }
 
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {

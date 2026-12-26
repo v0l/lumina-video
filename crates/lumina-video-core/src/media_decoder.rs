@@ -20,6 +20,14 @@ use crate::media_info::{
 use crate::read_ahead::ReadAhead;
 use crate::video::{HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata};
 
+pub fn decoder_options() -> DecoderOptions {
+    DecoderOptions {
+        threads: std::thread::available_parallelism()
+            .map(|n| n.get().min(8))
+            .unwrap_or(2),
+    }
+}
+
 pub fn open_raw_decoder(
     providers: &MediaProviders,
     spec: &RawVideoSpec,
@@ -619,11 +627,7 @@ impl MediaVideoDecoder {
         video: &StreamInfo,
         hardware_disabled: bool,
     ) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
-        let options = DecoderOptions {
-            threads: std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(2),
-        };
+        let options = decoder_options();
         let mut reason = if hardware_disabled {
             DecodePathReason::HardwareDisabledByHost
         } else if providers.hardware_video.is_empty() {
@@ -1161,11 +1165,7 @@ impl MediaVideoDecoder {
             )));
         }
         tracing::warn!("hardware decoder failed, switching to software: {why}");
-        let options = DecoderOptions {
-            threads: std::thread::available_parallelism()
-                .map(|n| n.get().min(8))
-                .unwrap_or(2),
-        };
+        let options = decoder_options();
         let decoder = self
             .providers
             .software_video
