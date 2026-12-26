@@ -70,7 +70,6 @@ mod device {
     }
 
     pub fn host() -> String {
-        use cpal::traits::HostTrait;
         cpal::default_host().id().name().to_string()
     }
 }
