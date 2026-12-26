@@ -528,8 +528,14 @@ pub fn frame_sink(options: &ProbeOptions, notes: &mut Vec<String>) -> FrameSink 
     FrameSink {
         sink,
         sink_unread,
-        routes: detected_routes(&connected_displays(&drm), &drm, &asound, notes),
-        player: options.player_output.clone(),
+        routes: match &options.bitstream {
+            Some(output) => vec![output.route()],
+            None => detected_routes(&connected_displays(&drm), &drm, &asound, notes),
+        },
+        player: match &options.bitstream {
+            Some(_) => crate::audio_passthrough::player_caps(&options.player_output),
+            None => options.player_output.clone(),
+        },
     }
 }
 
@@ -1176,6 +1182,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     if options.software {
         player.pin_decoder(crate::decode_open::Pin::Software);
     }
+    player.set_audio_preference(options.probe.preference);
+    if let Some(output) = &options.probe.bitstream {
+        player.set_bitstream_output(output.clone());
+    }
     if let Some(frames) = options.probe.null_audio_frames {
         player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
             crate::audio_buffer::BufferChoice::Fixed(frames),
@@ -1389,7 +1399,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let status = handle.status();
     let validation = errors.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let shown = meter.reading(decoded);
-    Ok(Report {
+    let mut report = Report {
         json: json!({
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
@@ -1514,7 +1524,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "failure": failure,
             "notes": probed.notes,
         }),
-    })
+    };
+    report.json["audio"]["played"] = played_json(&player);
+    Ok(report)
 }
 
 #[cfg(all(device_audio_backend, target_os = "linux"))]
@@ -1573,6 +1585,15 @@ fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia")))]
 fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
     Value::Null
+}
+
+fn played_json(player: &crate::player::CorePlayer) -> Value {
+    let handle = player.audio_handle();
+    json!({
+        "output": player.audio_out().map(|o| o.display()),
+        "bitstream_refusal": handle.status().bitstream_refusal,
+        "position_s": handle.position().as_secs_f64(),
+    })
 }
 
 fn variant_switches_json(player: &crate::player::CorePlayer) -> Value {

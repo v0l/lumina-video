@@ -9,15 +9,18 @@ publish = false
 
 [features]
 default = ["alsa", "wasapi"]
-alsa = ["dep:alsa"]
-eld = []
+alsa = ["dep:alsa", "dep:futures", "dep:pulseaudio", "dep:zbus"]
 wasapi = ["dep:windows"]
 
 [dependencies]
 lumina-video-core = { path = "../lumina-video-core" }
+tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 alsa = { version = "0.11", optional = true }
+futures = { version = "0.3", optional = true }
+pulseaudio = { version = "0.3", optional = true }
+zbus = { version = "5", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", optional = true, features = [
@@ -32,8 +35,15 @@ windows = { version = "0.58", optional = true, features = [
 
 [[example]]
 name = "passthrough_play"
-required-features = ["alsa", "eld"]
+required-features = ["alsa"]
 
 [[example]]
 name = "wasapi_caps"
 required-features = ["wasapi"]
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pulseaudio = "0.3"
+zbus = "5"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

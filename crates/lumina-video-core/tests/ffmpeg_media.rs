@@ -195,6 +195,22 @@ fn selecting_a_subtitle_track_produces_cues() {
 }
 
 #[test]
+fn selecting_a_subtitle_track_after_the_read_ahead_reached_the_end_yields_its_cues() {
+    let Some((_dir, mkv)) = fixture() else { return };
+    let mut d = open(&mkv);
+    std::thread::sleep(Duration::from_millis(300));
+    d.select_subtitle_track(Some(1)).unwrap();
+    while d.decode_next().unwrap().is_some() {}
+    let media = d.media_info().unwrap();
+    assert_eq!(
+        media.cue_at(Duration::from_secs(1)).as_deref(),
+        Some("Bonjour"),
+        "the subtitle cues must be read when the track is chosen after the demuxer already reached the end"
+    );
+    assert_eq!(media.snapshot().selected_subtitle, Some(1));
+}
+
+#[test]
 fn seek_lands_on_the_requested_frame_not_the_keyframe() {
     let Some((_dir, mkv)) = fixture() else { return };
     let mut d = open(&mkv);
