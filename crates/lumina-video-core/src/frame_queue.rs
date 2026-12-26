@@ -471,11 +471,53 @@ impl Drop for DecodeThread {
     }
 }
 
+/// Why the decode loop stopped decoding frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PauseReason {
+    Command,
+    EndOfStream,
+    FailedSwitch,
+}
+
+impl PauseReason {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Command => "command",
+            Self::EndOfStream => "end of stream",
+            Self::FailedSwitch => "failed switch",
+        }
+    }
+}
+
+fn set_playing(
+    playing: &mut bool,
+    paused_reason: &mut Option<PauseReason>,
+    new_playing: bool,
+    reason: PauseReason,
+) {
+    if *playing == new_playing {
+        return;
+    }
+    if new_playing {
+        tracing::info!(
+            paused_for = paused_reason.map(PauseReason::label).unwrap_or("unknown"),
+            "decode_loop: playback resumed"
+        );
+        *paused_reason = None;
+    } else {
+        tracing::info!(reason = reason.label(), "decode_loop: playback paused");
+        *paused_reason = Some(reason);
+    }
+    *playing = new_playing;
+}
+
 /// Result of processing a decode command.
 #[allow(dead_code)] // Seeking variant only used with ffmpeg feature
 enum CommandResult {
     /// Continue processing, optionally updating playing state
     Continue(Option<bool>),
+    /// Stop decoding because a switch failed
+    FailedSwitch,
     /// Stop the decode loop
     Stop,
     /// Seek in progress - keep playing but tolerate empty decodes
@@ -544,6 +586,7 @@ fn process_decode_command<D: VideoDecoderBackend>(
             frame_queue.flush();
             if let Err(e) = decoder.select_variant(index) {
                 tracing::warn!("Variant selection failed: {}", e);
+                return CommandResult::FailedSwitch;
             }
         }
         DecodeCommand::SetSpeed(speed) => match decoder.set_speed(speed) {
@@ -569,6 +612,7 @@ fn decode_loop<D: VideoDecoderBackend>(
     accepted_speed: Arc<AtomicU32>,
 ) {
     let mut playing = false;
+    let mut paused_reason: Option<PauseReason> = Some(PauseReason::Command);
     let mut last_metadata_check = std::time::Instant::now();
     let mut last_position_update = std::time::Instant::now();
 
@@ -708,8 +752,23 @@ fn decode_loop<D: VideoDecoderBackend>(
         while let Ok(cmd) = command_rx.try_recv() {
             match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
+                CommandResult::Continue(Some(new_playing)) => {
+                    set_playing(
+                        &mut playing,
+                        &mut paused_reason,
+                        new_playing,
+                        PauseReason::Command,
+                    );
+                }
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
+                CommandResult::FailedSwitch => {
+                    set_playing(
+                        &mut playing,
+                        &mut paused_reason,
+                        false,
+                        PauseReason::FailedSwitch,
+                    );
+                }
             }
         }
 
@@ -746,15 +805,29 @@ fn decode_loop<D: VideoDecoderBackend>(
 
         // When paused, wait for commands
         if !playing {
-            tracing::info!("decode_loop: PAUSED branch (playing=false), waiting on recv_timeout");
             let cmd = match command_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(cmd) => cmd,
                 Err(_) => continue,
             };
             match process_decode_command(cmd, &mut decoder, &frame_queue, &accepted_speed) {
                 CommandResult::Stop => return,
-                CommandResult::Continue(Some(new_playing)) => playing = new_playing,
+                CommandResult::Continue(Some(new_playing)) => {
+                    set_playing(
+                        &mut playing,
+                        &mut paused_reason,
+                        new_playing,
+                        PauseReason::Command,
+                    );
+                }
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
+                CommandResult::FailedSwitch => {
+                    set_playing(
+                        &mut playing,
+                        &mut paused_reason,
+                        false,
+                        PauseReason::FailedSwitch,
+                    );
+                }
             }
             continue;
         }
@@ -774,8 +847,13 @@ fn decode_loop<D: VideoDecoderBackend>(
             Ok(Some(frame)) => frame,
             Ok(None) if decoder.is_eof() => {
                 frame_queue.set_eos();
-                playing = false;
-                tracing::debug!("End of stream confirmed by decoder");
+                tracing::info!("End of stream confirmed by decoder");
+                set_playing(
+                    &mut playing,
+                    &mut paused_reason,
+                    false,
+                    PauseReason::EndOfStream,
+                );
                 continue;
             }
             Ok(None) => {
@@ -1345,6 +1423,9 @@ impl AudioWorkerState {
     fn apply(&mut self, result: CommandResult) -> bool {
         match result {
             CommandResult::Stop => return true,
+            CommandResult::FailedSwitch => {
+                self.playing = false;
+            }
             CommandResult::Continue(Some(playing)) => {
                 self.playing = playing;
                 self.transport_playing = playing;
@@ -2307,7 +2388,144 @@ mod tests {
     }
 
     use super::*;
-    use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
+    use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane, VideoError, VideoMetadata};
+
+    static DECODE_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[derive(Clone, Default)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogSink {
+        fn text(&self) -> String {
+            let buf = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            String::from_utf8_lossy(&buf).to_string()
+        }
+    }
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut buf) = self.0.lock() {
+                buf.extend_from_slice(data);
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> LogSink {
+            self.clone()
+        }
+    }
+
+    struct DecodeFake {
+        meta: crate::video::VideoMetadata,
+        next_ms: u64,
+        eof_after: u32,
+        produced: u32,
+        refuse_switch: bool,
+    }
+
+    impl VideoDecoderBackend for DecodeFake {
+        fn open(_url: &str) -> Result<Self, VideoError> {
+            Err(VideoError::Generic("unused".into()))
+        }
+
+        fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+            self.produced += 1;
+            if self.produced > self.eof_after {
+                return Ok(None);
+            }
+            let frame = make_test_frame(Duration::from_millis(self.next_ms));
+            self.next_ms += 100;
+            Ok(Some(frame))
+        }
+
+        fn seek(&mut self, p: Duration) -> Result<(), VideoError> {
+            self.next_ms = p.as_millis() as u64;
+            Ok(())
+        }
+
+        fn metadata(&self) -> &VideoMetadata {
+            &self.meta
+        }
+
+        fn is_eof(&self) -> bool {
+            self.produced > self.eof_after
+        }
+
+        fn select_variant(&mut self, _index: Option<u32>) -> Result<(), VideoError> {
+            if self.refuse_switch {
+                return Err(VideoError::Generic("no such variant".into()));
+            }
+            Ok(())
+        }
+    }
+
+    fn run_decode_loop_logged(decode: DecodeFake, cmds: Vec<DecodeCommand>) -> String {
+        let sink = LogSink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        let (tx, rx) = crossbeam_channel::unbounded();
+        for cmd in cmds {
+            let _ = tx.send(cmd);
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(FrameQueue::new(4));
+        let stop_watch = Arc::clone(&stop);
+        let sink_watch = sink.clone();
+        let watcher = std::thread::spawn(move || {
+            for _ in 0..400 {
+                std::thread::sleep(Duration::from_millis(5));
+                if sink_watch.text().contains("playback paused") {
+                    stop_watch.store(true, Ordering::Release);
+                    return;
+                }
+            }
+            stop_watch.store(true, Ordering::Release);
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            decode_loop(
+                decode,
+                queue,
+                rx,
+                stop,
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(std::sync::atomic::AtomicI32::new(0)),
+                None,
+                Arc::new(AtomicU32::new(1.0f32.to_bits())),
+            );
+        });
+        let _ = watcher.join();
+        sink.text()
+    }
+
+    fn decode_fake(eof_after: u32) -> DecodeFake {
+        DecodeFake {
+            meta: crate::video::VideoMetadata {
+                width: 10,
+                height: 10,
+                duration: Some(Duration::from_secs(10)),
+                frame_rate: 30.0,
+                codec: "fake".to_string(),
+                pixel_aspect_ratio: 1.0,
+                start_time: None,
+            },
+            next_ms: 0,
+            eof_after,
+            produced: 0,
+            refuse_switch: false,
+        }
+    }
 
     fn make_test_frame(pts: Duration) -> VideoFrame {
         let plane = Plane {
@@ -2351,5 +2569,43 @@ mod tests {
 
         assert!(queue.is_empty());
         assert!(!queue.is_eos());
+    }
+
+    #[test]
+    fn decode_loop_logs_a_pause_once_with_its_reason() {
+        let _serial = DECODE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let logged = run_decode_loop_logged(decode_fake(1), vec![DecodeCommand::Play]);
+        assert_eq!(logged.matches("playback paused").count(), 1, "{logged}");
+        assert!(!logged.contains("PAUSED branch"), "{logged}");
+        assert!(
+            logged.contains("End of stream confirmed by decoder"),
+            "{logged}"
+        );
+        assert!(logged.contains("reason=\"end of stream\""), "{logged}");
+    }
+
+    #[test]
+    fn decode_loop_logs_a_pause_from_a_command_once() {
+        let _serial = DECODE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let logged = run_decode_loop_logged(
+            decode_fake(1000),
+            vec![DecodeCommand::Play, DecodeCommand::Pause],
+        );
+        assert_eq!(logged.matches("playback paused").count(), 1, "{logged}");
+        assert!(logged.contains("reason=\"command\""), "{logged}");
+        assert!(!logged.contains("PAUSED branch"), "{logged}");
+    }
+
+    #[test]
+    fn decode_loop_logs_a_failed_switch_as_the_pause_reason() {
+        let _serial = DECODE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fake = decode_fake(1000);
+        fake.refuse_switch = true;
+        let logged = run_decode_loop_logged(
+            fake,
+            vec![DecodeCommand::Play, DecodeCommand::SelectVariant(Some(9))],
+        );
+        assert_eq!(logged.matches("playback paused").count(), 1, "{logged}");
+        assert!(logged.contains("reason=\"failed switch\""), "{logged}");
     }
 }
