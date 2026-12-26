@@ -199,7 +199,12 @@ fn layer(audio: &[&str], sound: SinkReading, decoders: Builds) -> PresentedLayer
 #[test]
 fn the_c4_passes_the_toy_story_4_dolby_digital_track_and_not_the_truehd_default() {
     let earc = sink_support::hdmi("eARC", &eld(&EARC_AVR_SADS), None);
-    let ability = audio_ability(Some(&layer(&C4_PIPELINE, earc, DECODER_SETS[0])), None, None).unwrap();
+    let ability = audio_ability(
+        Some(&layer(&C4_PIPELINE, earc, DECODER_SETS[0])),
+        None,
+        None,
+    )
+    .unwrap();
     let got = ability
         .outlook(&toy_story(), OutputPreference::Auto)
         .unwrap();

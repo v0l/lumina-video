@@ -1064,8 +1064,7 @@ impl AudioThread {
                             PassthroughExit::Pcm(to) => (Some(to), tracks),
                             PassthroughExit::Refused(why) => {
                                 tracing::info!("Audio is decoded to PCM: {why}");
-                                handle_clone
-                                    .update_status(|s| s.bitstream_refusal = Some(why));
+                                handle_clone.update_status(|s| s.bitstream_refusal = Some(why));
                                 (from, tracks)
                             }
                         }
@@ -1084,8 +1083,8 @@ impl AudioThread {
                         buffer_policy: buffer_policy.clone(),
                         prepared: thread_prepared.clone(),
                     },
-                    resume,
                     PcmSpell {
+                        resume,
                         tracks,
                         back: &mut back,
                     },
@@ -1610,6 +1609,7 @@ fn run_passthrough(
     )
 ))]
 struct PcmSpell<'a> {
+    resume: Option<crate::audio_passthrough::Handover>,
     tracks: Option<crate::audio_passthrough::BitstreamTracks>,
     back: &'a mut Option<crate::audio_passthrough::Handover>,
 }
@@ -1680,9 +1680,9 @@ fn audio_thread_main(
     stop_flag: Arc<AtomicBool>,
     media: Option<crate::media_info::MediaInfoHandle>,
     output: PcmOutput,
-    resume: Option<crate::audio_passthrough::Handover>,
     spell: PcmSpell,
 ) {
+    let resume = spell.resume;
     let PcmOutput {
         caps,
         buffer_policy,

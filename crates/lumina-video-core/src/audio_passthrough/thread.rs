@@ -79,13 +79,9 @@ impl PassthroughThread<'_> {
         if let Some(why) = BitstreamTracks::closed(&route, preference) {
             return Err(why);
         }
-        let mut reader = BitstreamReader::open_cancellable(
-            self.url,
-            self.providers,
-            true,
-            self.stop.clone(),
-        )
-        .map_err(|e| format!("the sound could not be opened for passthrough: {e}"))?;
+        let mut reader =
+            BitstreamReader::open_cancellable(self.url, self.providers, true, self.stop.clone())
+                .map_err(|e| format!("the sound could not be opened for passthrough: {e}"))?;
         if let Some(origin) = self.handle.timeline_origin() {
             reader.adopt_origin(origin);
         }

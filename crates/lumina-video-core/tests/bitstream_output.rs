@@ -32,11 +32,7 @@ const DTS_HD: [u8; 3] = [0x5f, 0x7e, 0x01];
 const TRUEHD: [u8; 3] = [0x67, 0x04, 0x00];
 
 fn route(sads: &[[u8; 3]]) -> PassthroughRoute {
-    hdmi_route(
-        "tv",
-        "test",
-        &Eld::from_sad_bytes("LG TV", sads.concat()),
-    )
+    hdmi_route("tv", "test", &Eld::from_sad_bytes("LG TV", sads.concat()))
 }
 
 fn lg_tv() -> PassthroughRoute {
@@ -116,7 +112,10 @@ fn file(dir: &Path, codecs: &[&str]) -> PathBuf {
         cmd.args([&format!("-c:a:{i}"), *codec, &format!("-ac:a:{i}"), "6"]);
     }
     cmd.args(["-strict", "-2"]).arg(&out);
-    assert!(cmd.status().unwrap().success(), "ffmpeg could not make {out:?}");
+    assert!(
+        cmd.status().unwrap().success(),
+        "ffmpeg could not make {out:?}"
+    );
     out
 }
 

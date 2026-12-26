@@ -1399,7 +1399,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let status = handle.status();
     let validation = errors.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let shown = meter.reading(decoded);
-    Ok(Report {
+    let mut report = Report {
         json: json!({
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
@@ -1524,7 +1524,9 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "failure": failure,
             "notes": probed.notes,
         }),
-    })
+    };
+    report.json["audio"]["played"] = played_json(&player);
+    Ok(report)
 }
 
 #[cfg(all(device_audio_backend, target_os = "linux"))]
@@ -1583,6 +1585,15 @@ fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia")))]
 fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
     Value::Null
+}
+
+fn played_json(player: &crate::player::CorePlayer) -> Value {
+    let handle = player.audio_handle();
+    json!({
+        "output": player.audio_out().map(|o| o.display()),
+        "bitstream_refusal": handle.status().bitstream_refusal,
+        "position_s": handle.position().as_secs_f64(),
+    })
 }
 
 fn variant_switches_json(player: &crate::player::CorePlayer) -> Value {

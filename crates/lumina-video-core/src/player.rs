@@ -151,14 +151,17 @@ pub struct CorePlayer {
     audio_output: crate::audio_passthrough::AudioOutputCaps,
     audio_preference: crate::audio_policy::OutputPreference,
     audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy,
-    #[cfg(all(
-        ffmpeg_backend,
-        any(
-            all(target_os = "linux", feature = "device-audio"),
-            target_os = "macos",
-            target_os = "windows"
-        )
-    ))]
+    #[cfg_attr(
+        not(all(
+            ffmpeg_backend,
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
+        )),
+        allow(dead_code)
+    )]
     bitstream_output: Option<crate::audio_passthrough::BitstreamOutput>,
     /// Whether the player has completed initialization
     initialized: bool,
@@ -216,14 +219,6 @@ impl CorePlayer {
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
-            #[cfg(all(
-                ffmpeg_backend,
-                any(
-                    all(target_os = "linux", feature = "device-audio"),
-                    target_os = "macos",
-                    target_os = "windows"
-                )
-            ))]
             bitstream_output: None,
             initialized: false,
             url: url.into(),
@@ -287,14 +282,6 @@ impl CorePlayer {
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
-            #[cfg(all(
-                ffmpeg_backend,
-                any(
-                    all(target_os = "linux", feature = "device-audio"),
-                    target_os = "macos",
-                    target_os = "windows"
-                )
-            ))]
             bitstream_output: None,
             initialized: true,
             url: url.into(),
@@ -323,14 +310,6 @@ impl CorePlayer {
         self.audio_buffer_policy = policy;
     }
 
-    #[cfg(all(
-        ffmpeg_backend,
-        any(
-            all(target_os = "linux", feature = "device-audio"),
-            target_os = "macos",
-            target_os = "windows"
-        )
-    ))]
     pub fn set_bitstream_output(&mut self, output: crate::audio_passthrough::BitstreamOutput) {
         self.bitstream_output = Some(output);
     }

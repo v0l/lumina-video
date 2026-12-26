@@ -983,8 +983,9 @@ pub(crate) fn bitstream_choice(
         rates: None,
         buffer_frames: None,
     };
-    let player =
-        crate::audio_passthrough::player_caps(&crate::audio_passthrough::AudioOutputCaps::default());
+    let player = crate::audio_passthrough::player_caps(
+        &crate::audio_passthrough::AudioOutputCaps::default(),
+    );
     let stage = AudioStage {
         decoders: &[track.codec],
         sink: &sink,
