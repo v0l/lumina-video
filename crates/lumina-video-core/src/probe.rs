@@ -1169,7 +1169,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     }));
     let hardware_disabled =
         options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware);
-    if hardware_disabled {
+    if options.software {
         std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
     }
     #[cfg(device_audio_backend)]

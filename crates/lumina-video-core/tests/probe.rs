@@ -34,6 +34,37 @@ fn hdr10_clip(tag: &str) -> Option<std::path::PathBuf> {
     ok.then_some(path)
 }
 
+fn ten_bit_av1_clip(tag: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::temp_dir().join(format!(
+        "lumina-probe-av1-10bit-{tag}-{}.mkv",
+        std::process::id()
+    ));
+    let ok = Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("testsrc2=s=320x180:r=25:d=1")
+        .args([
+            "-c:v",
+            "libsvtav1",
+            "-pix_fmt",
+            "yuv420p10le",
+            "-preset",
+            "12",
+        ])
+        .arg(&path)
+        .status()
+        .ok()?
+        .success();
+    ok.then_some(path)
+}
+
 fn av_clip(tag: &str, seconds: u32) -> Option<std::path::PathBuf> {
     let path =
         std::env::temp_dir().join(format!("lumina-probe-av-{tag}-{}.mkv", std::process::id()));
@@ -438,6 +469,40 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
     assert_eq!(j["audio"]["monotonic"]["backward_jumps"], 0);
     assert_eq!(j["decode_path"], "Some(Software)");
     assert_eq!(j["plan"]["video"]["colour_path"], "TenBitInHalfFloat");
+    let _ = std::fs::remove_file(clip);
+}
+
+#[test]
+fn check_of_a_ten_bit_clip_no_hardware_decoder_takes_names_why_hardware_was_passed_over() {
+    lavapipe();
+    let Some(clip) = ten_bit_av1_clip("reason") else {
+        common::fixture_failed("ffmpeg could not make a 10 bit AV1 clip");
+        return;
+    };
+    let report = check(
+        clip.to_str().unwrap(),
+        &CheckOptions {
+            probe: ProbeOptions::default(),
+            seconds: 1.0,
+            null_audio: true,
+            software: false,
+            pause_for: None,
+            prepared: false,
+            switch_audio: None,
+        },
+    )
+    .expect("check");
+    let j = &report.json;
+    assert_eq!(j["decode_path"], "Some(Software)", "{j}");
+    let reason = j["decode_path_reason"].as_str().unwrap_or_default();
+    assert!(
+        !reason.contains("HardwareDisabledByHost"),
+        "the reason says hardware was turned off, not why it was passed over: {reason}"
+    );
+    assert!(
+        reason.contains("hwmedia"),
+        "the reason names no hardware cause: {reason}"
+    );
     let _ = std::fs::remove_file(clip);
 }
 

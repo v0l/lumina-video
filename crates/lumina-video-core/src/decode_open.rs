@@ -980,6 +980,62 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(feature = "hwmedia")]
+    #[test]
+    fn the_candidate_filter_takes_the_bit_depth_from_the_capability_query() {
+        use crate::playback_plan::DecoderCaps;
+        fn caps_of(codec: &hwmedia::Codec, depths: &[u8]) -> hwmedia::Capabilities {
+            let mut caps = hwmedia::Capabilities::empty("vaapi");
+            let mut e = hwmedia::CodecCaps::new(
+                hwmedia::Media::Video,
+                hwmedia::Direction::Decode,
+                codec.clone(),
+                hwmedia::Implementation::Hardware,
+            );
+            e.provider = "vaapi".into();
+            e.bit_depths = depths.to_vec();
+            caps.entries.push(e);
+            caps
+        }
+        for (codec, depths, offered) in [
+            (hwmedia::Codec::Hevc, vec![8, 10], true),
+            (hwmedia::Codec::Hevc, vec![8], false),
+            (hwmedia::Codec::Vp9, vec![8, 10], true),
+            (hwmedia::Codec::Av1, vec![8, 10], true),
+            (hwmedia::Codec::Av1, vec![8], false),
+        ] {
+            let need = |depth: u8| StreamNeed {
+                codec: codec.name().to_string(),
+                profile: None,
+                bit_depth: depth,
+                width: 3840,
+                height: 2160,
+                level: None,
+            };
+            let options = options_from(
+                &need(10),
+                vec![(gpu(0), caps_of(&codec, &depths))],
+                &[] as &[DecoderCaps],
+            );
+            assert_eq!(
+                !options.candidates.is_empty(),
+                offered,
+                "{} offered {depths:?} for a 10 bit stream",
+                codec.name()
+            );
+            let eight = options_from(
+                &need(8),
+                vec![(gpu(0), caps_of(&codec, &depths))],
+                &[] as &[DecoderCaps],
+            );
+            assert!(
+                !eight.candidates.is_empty(),
+                "{} offered {depths:?} for an 8 bit stream",
+                codec.name()
+            );
+        }
+    }
+
     #[test]
     fn memory_reports_follow_the_physical_gpu_not_the_cuda_ordinal() {
         let report = |k: &str| DeviceReport {

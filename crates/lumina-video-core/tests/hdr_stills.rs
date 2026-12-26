@@ -344,6 +344,26 @@ fn code10(plane: &Plane, index: usize) -> u16 {
 }
 
 #[cfg(feature = "ffmpeg")]
+fn sample10(frame: &CpuFrame, plane: usize, index: usize) -> u16 {
+    let raw = code10(&frame.planes[plane], index);
+    match frame.format {
+        PixelFormat::P010 => raw >> 6,
+        _ => raw,
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
+fn chroma_at(frame: &CpuFrame, cx: usize, cy: usize) -> (u16, u16) {
+    let cw = frame.width as usize / 2;
+    let at = cy * cw + cx;
+    if frame.planes.len() >= 3 {
+        (sample10(frame, 1, at), sample10(frame, 2, at))
+    } else {
+        (sample10(frame, 1, at * 2), sample10(frame, 1, at * 2 + 1))
+    }
+}
+
+#[cfg(feature = "ffmpeg")]
 fn flat_chroma_pixels(frame: &CpuFrame) -> Vec<(u32, u32, [u16; 3])> {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let cw = w / 2;
@@ -355,21 +375,17 @@ fn flat_chroma_pixels(frame: &CpuFrame) -> Vec<(u32, u32, [u16; 3])> {
             if cx == 0 || cy == 0 || cx + 1 >= cw || cy + 1 >= ch {
                 continue;
             }
-            let u0 = code10(&frame.planes[1], cy * cw + cx);
-            let v0 = code10(&frame.planes[2], cy * cw + cx);
+            let (u0, v0) = chroma_at(frame, cx, cy);
             let mut flat = true;
             for dy in [-1i32, 0, 1] {
                 for dx in [-1i32, 0, 1] {
-                    let i = ((cy as i32 + dy) as usize) * cw + (cx as i32 + dx) as usize;
-                    flat &= code10(&frame.planes[1], i) == u0 && code10(&frame.planes[2], i) == v0;
+                    let (u, v) =
+                        chroma_at(frame, (cx as i32 + dx) as usize, (cy as i32 + dy) as usize);
+                    flat &= u == u0 && v == v0;
                 }
             }
             if flat {
-                out.push((
-                    x as u32,
-                    y as u32,
-                    [code10(&frame.planes[0], y * w + x), u0, v0],
-                ));
+                out.push((x as u32, y as u32, [sample10(frame, 0, y * w + x), u0, v0]));
             }
         }
     }
@@ -424,7 +440,12 @@ fn dolby_vision_profile_8_4_hlg_renders_like_the_cpu_reference_on_sdr_and_hdr_ta
         return;
     };
     let (frame, colour) = first_cpu_frame(&path);
-    assert_eq!(frame.format, PixelFormat::Yuv420p10);
+    assert_eq!(frame.format.bit_depth(), 10, "{:?}", frame.format);
+    assert!(
+        matches!(frame.format, PixelFormat::Yuv420p10 | PixelFormat::P010),
+        "{:?}",
+        frame.format
+    );
     assert_eq!(colour.transfer, T::Hlg);
     let dv = colour.dolby_vision.expect("profile 8.4");
     assert_eq!(dv.profile, DolbyVisionProfile::P8);
