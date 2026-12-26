@@ -679,7 +679,11 @@ fn measure_software_decode(
         - samples.iter().fold(f64::INFINITY, |m, v| m.min(*v));
     let source = format!(
         "wall time per frame on {} threads, the count playback uses, {} frames over {} passes in {:.0} ms of a {:.0} ms window",
-        threads, frames, DECODE_PROBE_PASSES, elapsed, bound_ms * DECODE_PROBE_PASSES as f64
+        threads,
+        frames,
+        DECODE_PROBE_PASSES,
+        elapsed,
+        bound_ms * DECODE_PROBE_PASSES as f64
     );
     crate::capabilities::remember_decode_rate(
         url,
@@ -705,7 +709,9 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let mut notes = Vec::new();
     let providers = default_providers().ok_or("this build has no media backend")?;
     let opened = crate::hls_open::resolve(&url_of(source), options.variant_height);
-    let url = opened.as_ref().map_or_else(|| url_of(source), |r| r.url.clone());
+    let url = opened
+        .as_ref()
+        .map_or_else(|| url_of(source), |r| r.url.clone());
     let mut demuxer = providers
         .demuxer
         .open(&url)
@@ -721,33 +727,33 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         field_order: crate::ffmpeg_media::stream_field_order(s),
         colour: colour.clone().unwrap_or_default(),
     });
-    let software_decode = match (video_stream, &video) {
-        (Some(stream), Some(_)) =>
-            match measure_software_decode(&providers, &mut *demuxer, stream, &url) {
-            Ok(probe) => {
-                tracing::info!(
-                    frames = probe.frames,
-                    ms_per_frame = probe.ms_per_frame,
-                    spread_ms = probe.spread_ms,
-                    elapsed_ms = probe.elapsed_ms,
-                    bound_ms = probe.bound_ms,
-                    threads = probe.threads,
-                    "software decode measured: {:.1} ms per frame over {} frames in {:.0} ms of the {:.0} ms window bound on {} threads",
-                    probe.ms_per_frame,
-                    probe.frames,
-                    probe.elapsed_ms,
-                    probe.bound_ms,
-                    probe.threads
-                );
-                Some(probe)
-            }
-            Err(why) => {
-                tracing::warn!("software decode cost not measured: {why}");
-                notes.push(format!("software decode cost not measured: {why}"));
-                None
-            }
-        },
-        _ => None,
+    let measured = video_stream
+        .filter(|_| video.is_some())
+        .map(|stream| measure_software_decode(&providers, &mut *demuxer, stream, &url));
+    let software_decode = match measured {
+        Some(Ok(probe)) => {
+            tracing::info!(
+                frames = probe.frames,
+                ms_per_frame = probe.ms_per_frame,
+                spread_ms = probe.spread_ms,
+                elapsed_ms = probe.elapsed_ms,
+                bound_ms = probe.bound_ms,
+                threads = probe.threads,
+                "software decode measured: {:.1} ms per frame over {} frames in {:.0} ms of the {:.0} ms window bound on {} threads",
+                probe.ms_per_frame,
+                probe.frames,
+                probe.elapsed_ms,
+                probe.bound_ms,
+                probe.threads
+            );
+            Some(probe)
+        }
+        Some(Err(why)) => {
+            tracing::warn!("software decode cost not measured: {why}");
+            notes.push(format!("software decode cost not measured: {why}"));
+            None
+        }
+        None => None,
     };
     drop(demuxer);
     if let Some(v) = &video {
@@ -1420,9 +1426,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     }));
     let hardware_disabled = match options.hardware {
         true => false,
-        false => {
-            options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware)
-        }
+        false => options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware),
     };
     if options.software {
         crate::decode_open::force_software(true);

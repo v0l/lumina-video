@@ -426,10 +426,7 @@ fn plan_prints_the_estimate_and_its_source_for_every_decoder_candidate() {
             let ms = option["estimate_ms"].as_f64().expect("software estimate");
             assert!(ms > 0.0, "{option}");
             let stages = option["stages"].as_array().expect("stages");
-            let names: Vec<_> = stages
-                .iter()
-                .filter_map(|s| s["stage"].as_str())
-                .collect();
+            let names: Vec<_> = stages.iter().filter_map(|s| s["stage"].as_str()).collect();
             assert!(names.contains(&"decode"), "{option}");
             assert!(names.contains(&"upload"), "{option}");
             assert!(

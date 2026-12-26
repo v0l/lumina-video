@@ -898,9 +898,7 @@ impl VideoRenderer {
                 .map_err(|e| GpuVideoError::Import(format!("upload measure: {e}")))?;
             let took = started.elapsed();
             drop(tex);
-            Ok::<f64, GpuVideoError>(
-                took.as_secs_f64() * crate::playback_plan::MS_PER_SECOND,
-            )
+            Ok::<f64, GpuVideoError>(took.as_secs_f64() * crate::playback_plan::MS_PER_SECOND)
         };
         run()?;
         run()

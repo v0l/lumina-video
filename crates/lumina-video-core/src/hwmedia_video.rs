@@ -723,7 +723,8 @@ mod tests {
             stream.frame_rate = Some(23.976);
             let result = dmabuf_provider(ms_per_megapixel).supports(&stream);
             assert_eq!(
-                result, Ok(()),
+                result,
+                Ok(()),
                 "de-tile {ms_per_megapixel} ms per megapixel: supports refused"
             );
         }

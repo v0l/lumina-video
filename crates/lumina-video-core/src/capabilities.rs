@@ -215,7 +215,10 @@ fn merge_cached_rates(gpu: &mut crate::playback_plan::GpuCaps) {
         .map(|(_, g)| g.clone());
     let Some(from) = cached else { return };
     let pairs = [
-        (&from.detile_ms_per_megapixel, &mut gpu.detile_ms_per_megapixel),
+        (
+            &from.detile_ms_per_megapixel,
+            &mut gpu.detile_ms_per_megapixel,
+        ),
         (
             &from.detile_spread_ms_per_megapixel,
             &mut gpu.detile_spread_ms_per_megapixel,
@@ -295,11 +298,22 @@ const MEASURE_SIDE_DIVISOR: u32 = 4;
     target_os = "ios"
 ))]
 fn sample_rate(
+    device: &wgpu::Device,
     mut run: impl FnMut() -> Result<f64, crate::gpu_video::GpuVideoError>,
 ) -> Result<(f64, f64), String> {
     let mut samples = Vec::new();
     for _ in 0..MEASURE_REPEATS {
-        samples.push(run().map_err(|e| e.to_string())?);
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let sample = run();
+        let refused = [validation, memory]
+            .into_iter()
+            .filter_map(|scope| pollster::block_on(scope.pop()))
+            .last();
+        if let Some(error) = refused {
+            return Err(format!("the GPU refused the sample: {error}"));
+        }
+        samples.push(sample.map_err(|e| e.to_string())?);
     }
     Ok(rate_and_range(&samples))
 }
@@ -344,21 +358,26 @@ pub fn measure_route_rates(
     if megapixels <= 0.0 {
         return;
     }
-    match sample_rate(|| renderer.measure_upload_ms(device, queue, side, side, PixelFormat::Nv12)) {
+    let upload = |format| {
+        sample_rate(device, || {
+            renderer.measure_upload_ms(device, queue, side, side, format)
+        })
+    };
+    match upload(PixelFormat::Nv12) {
         Ok((ms, range)) => {
             gpu.upload_8bit_ms_per_megapixel = Some(ms / megapixels);
             gpu.upload_8bit_spread_ms_per_megapixel = Some(range / megapixels);
         }
         Err(why) => tracing::warn!("8 bit upload cost not measured: {why}"),
     }
-    match sample_rate(|| renderer.measure_upload_ms(device, queue, side, side, PixelFormat::P010)) {
+    match upload(PixelFormat::P010) {
         Ok((ms, range)) => {
             gpu.upload_10bit_ms_per_megapixel = Some(ms / megapixels);
             gpu.upload_10bit_spread_ms_per_megapixel = Some(range / megapixels);
         }
         Err(why) => tracing::warn!("10 bit upload cost not measured: {why}"),
     }
-    match sample_rate(|| {
+    match sample_rate(device, || {
         renderer.measure_draw_ms(
             device,
             queue,
@@ -1021,6 +1040,36 @@ mod tests {
             }
         }
         assert_eq!(cells, 3 * 2 * 2 * 2 * 2 * 3);
+    }
+
+    fn measured(name: &str, rate: Option<f64>) -> crate::playback_plan::GpuCaps {
+        crate::playback_plan::GpuCaps {
+            name: name.into(),
+            detile_ms_per_megapixel: rate,
+            detile_spread_ms_per_megapixel: rate,
+            upload_8bit_ms_per_megapixel: rate,
+            upload_8bit_spread_ms_per_megapixel: rate,
+            upload_10bit_ms_per_megapixel: rate,
+            upload_10bit_spread_ms_per_megapixel: rate,
+            draw_ms_per_megapixel: rate,
+            draw_spread_ms_per_megapixel: rate,
+            ..crate::playback_plan::GpuCaps::unread()
+        }
+    }
+
+    #[test]
+    fn rates_measured_on_a_gpu_are_reused_for_that_gpu_and_no_other() {
+        let first = measured("cache test gpu one", Some(1.5));
+        remember_rates(&first);
+        let mut again = measured("cache test gpu one", None);
+        merge_cached_rates(&mut again);
+        assert_eq!(again, first);
+        let mut other = measured("cache test gpu two", None);
+        merge_cached_rates(&mut other);
+        assert_eq!(other, measured("cache test gpu two", None));
+        let mut fresher = measured("cache test gpu one", Some(2.5));
+        merge_cached_rates(&mut fresher);
+        assert_eq!(fresher, first);
     }
 
     #[cfg(ffmpeg_backend)]

@@ -510,7 +510,10 @@ pub struct AudioStage<'a> {
 }
 
 impl PlaybackInputs {
-    pub fn decoder_candidates<'a>(&'a self, removed: &'a [String]) -> Option<DecoderCandidates<'a>> {
+    pub fn decoder_candidates<'a>(
+        &'a self,
+        removed: &'a [String],
+    ) -> Option<DecoderCandidates<'a>> {
         let source = self.video.as_ref()?;
         Some(DecoderCandidates {
             need: DecoderNeed::of(source),

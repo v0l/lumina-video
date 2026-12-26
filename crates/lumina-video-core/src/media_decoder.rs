@@ -14,11 +14,11 @@ use crate::media_backend::{
     Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode, VideoDecoderProvider,
     REQUEST_DEADLINE,
 };
-use crate::playback_plan::DecoderCaps;
 use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
     Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant, VariantSwitch,
 };
+use crate::playback_plan::DecoderCaps;
 use crate::read_ahead::ReadAhead;
 use crate::video::{HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata};
 
@@ -666,9 +666,9 @@ impl MediaVideoDecoder {
     ) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
         use crate::playback_plan::{DecoderCandidates, DecoderNeed, DecoderOverride};
         let options = decoder_options();
-        let request = providers.decoder_override.or_else(|| {
-            hardware_disabled.then_some(DecoderOverride::HardwareDisabled)
-        });
+        let request = providers
+            .decoder_override
+            .or_else(|| hardware_disabled.then_some(DecoderOverride::HardwareDisabled));
         let gpu = providers
             .gpu
             .clone()
@@ -714,9 +714,9 @@ impl MediaVideoDecoder {
             _ if providers.hardware_video.is_empty() => {
                 DecodePathReason::CapabilityQuery("no hardware decoder on this platform".into())
             }
-            _ => DecodePathReason::CapabilityQuery(
-                "no hardware decoder supports this stream".into(),
-            ),
+            _ => {
+                DecodePathReason::CapabilityQuery("no hardware decoder supports this stream".into())
+            }
         };
         let hardware_allowed = request.is_none_or(|r| r.keeps(true));
         for (index, (provider, hardware)) in entries.iter().enumerate() {
@@ -3423,9 +3423,16 @@ mod tests {
         }
     }
 
+    fn played_stream() -> StreamInfo {
+        MediaVideoDecoder::open("fake://vod", fake_providers(two_variant_info(), true))
+            .expect("open")
+            .video
+            .clone()
+    }
+
     fn costed_inputs(rates: RouteRates) -> crate::playback_plan::PlaybackInputs {
         use crate::playback_plan::*;
-        let stream = video(0, 360);
+        let stream = played_stream();
         let spread = Some(0.0);
         let mut software = costed_caps(FAKE_SOFTWARE, false, &stream);
         software.decode_ms_per_frame = rates.software_decode;
@@ -3548,7 +3555,10 @@ mod tests {
 
     #[test]
     fn a_plan_that_ranks_software_first_opens_the_software_decoder() {
-        assert_eq!(opened_decoder(BOTH_MEASURED).as_deref(), Some(FAKE_SOFTWARE));
+        assert_eq!(
+            opened_decoder(BOTH_MEASURED).as_deref(),
+            Some(FAKE_SOFTWARE)
+        );
         let providers = costed_providers(&costed_inputs(BOTH_MEASURED));
         let decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
         let DecodePathReason::CapabilityQuery(why) = decoder.decode_path().reason else {
@@ -3577,6 +3587,36 @@ mod tests {
     }
 
     #[test]
+    fn a_decode_rate_measured_for_a_source_ranks_the_next_open_of_that_source_only() {
+        let unmeasured = RouteRates {
+            software_decode: None,
+            ..BOTH_MEASURED
+        };
+        let open = |url: &str| {
+            let providers = costed_providers(&costed_inputs(unmeasured));
+            let decoder = MediaVideoDecoder::open(url, providers).expect("open");
+            decoder.decode_path().decoder
+        };
+        let measured = "fake://measured-source";
+        assert_eq!(open(measured).as_deref(), Some(FAKE_HARDWARE));
+        let rate = crate::capabilities::SoftwareDecodeRate {
+            ms_per_frame: 2.0,
+            spread_ms: 0.0,
+            source: "measured in a test".into(),
+        };
+        let playing = played_stream();
+        let other = video(playing.index + 1, playing.height * 2);
+        crate::capabilities::remember_decode_rate(measured, &other, rate.clone());
+        assert_eq!(open(measured).as_deref(), Some(FAKE_HARDWARE));
+        crate::capabilities::remember_decode_rate(measured, &playing, rate);
+        assert_eq!(open(measured).as_deref(), Some(FAKE_SOFTWARE));
+        assert_eq!(
+            open("fake://another-source").as_deref(),
+            Some(FAKE_HARDWARE)
+        );
+    }
+
+    #[test]
     fn the_opened_decoder_is_the_planned_decoder_in_every_cell_the_plan_opens() {
         use crate::playback_plan::DecoderOverride;
         let rate_cells = [None, Some(1.0), Some(100.0)];
@@ -3602,7 +3642,8 @@ mod tests {
                                     hardware,
                                     request,
                                 };
-                                let planned = crate::playback_plan::plan(&costed_inputs(rates), &[]);
+                                let planned =
+                                    crate::playback_plan::plan(&costed_inputs(rates), &[]);
                                 let Some(Ok(video)) = planned.video else {
                                     assert!(
                                         !hardware && request == Some(DecoderOverride::Hardware),

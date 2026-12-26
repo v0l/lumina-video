@@ -491,14 +491,15 @@ fn assert_cheapest_chosen(
         || gpu.upload_8bit_ms_per_megapixel.is_some()
         || gpu.upload_10bit_ms_per_megapixel.is_some()
         || gpu.draw_ms_per_megapixel.is_some()
-        || inputs.video_decoders.iter().any(|d| d.decode_ms_per_frame.is_some());
+        || inputs
+            .video_decoders
+            .iter()
+            .any(|d| d.decode_ms_per_frame.is_some());
     if !any_estimate {
         assert!(video.decoder_cost.is_none(), "{label}");
         return;
     }
-    let playable = |d: &&DecoderCaps| {
-        d.refusal_for(&v.codec, depth, v.width, v.height).is_none()
-    };
+    let playable = |d: &&DecoderCaps| d.refusal_for(&v.codec, depth, v.width, v.height).is_none();
     let is_chosen = |d: &DecoderCaps| d.name == video.decoder.name;
     let elsewhere: Vec<(&DecoderCaps, Option<RouteCost>)> = inputs
         .video_decoders
@@ -541,8 +542,7 @@ fn assert_cheapest_chosen(
             }
         }
         None => assert!(
-            video.decoder.hardware
-                || elsewhere.iter().all(|(_, cost)| cost.is_none()),
+            video.decoder.hardware || elsewhere.iter().all(|(_, cost)| cost.is_none()),
             "{label}: {} has no estimate while another playable route has one",
             video.decoder.name
         ),
@@ -662,7 +662,12 @@ const COST_SHAPES: [CostShape; 8] = [
     },
 ];
 
-fn cost_cell(v: &VideoSource, shape: CostShape, hardware: bool, import: Result<(), String>) -> PlaybackInputs {
+fn cost_cell(
+    v: &VideoSource,
+    shape: CostShape,
+    hardware: bool,
+    import: Result<(), String>,
+) -> PlaybackInputs {
     let mut inputs = base(Some(v.clone()));
     inputs.gpu.detile_ms_per_megapixel = shape.detile;
     inputs.gpu.detile_spread_ms_per_megapixel = Some(shape.detile_spread);
@@ -683,7 +688,9 @@ fn cost_cell(v: &VideoSource, shape: CostShape, hardware: bool, import: Result<(
     let mut sw = decoder("software dec", false, &v.codec, &[8, 10], 16384);
     sw.decode_ms_per_frame = shape.decode_ms;
     sw.decode_spread_ms = Some(shape.decode_spread);
-    sw.decode_source = shape.decode_ms.map(|_| "measured on this machine".to_string());
+    sw.decode_source = shape
+        .decode_ms
+        .map(|_| "measured on this machine".to_string());
     sw.cpu_share = shape.software_cpu;
     inputs.video_decoders.push(sw);
     inputs
@@ -723,9 +730,10 @@ fn assert_cost_cell(inputs: &PlaybackInputs, v: &VideoSource, depth: u8, label: 
         Err(r) => {
             assert!(!r.reason.is_empty(), "{label}");
             assert!(
-                inputs.video_decoders.iter().all(|d| d
-                    .refusal_for(&v.codec, depth, v.width, v.height)
-                    .is_some()),
+                inputs
+                    .video_decoders
+                    .iter()
+                    .all(|d| d.refusal_for(&v.codec, depth, v.width, v.height).is_some()),
                 "{label}: refused {}",
                 r.reason
             );
@@ -1792,7 +1800,8 @@ fn pi_inputs() -> PlaybackInputs {
 }
 
 #[test]
-fn the_pi_5_keeps_the_hardware_decoder_when_software_decode_plus_its_upload_costs_more_than_the_de_tile() {
+fn the_pi_5_keeps_the_hardware_decoder_when_software_decode_plus_its_upload_costs_more_than_the_de_tile(
+) {
     let planned = plan(&pi_inputs(), &[]);
     let video = planned.video.clone().unwrap().unwrap();
     assert_eq!(video.decoder.name, "v4l2-stateless hevc");
@@ -1807,7 +1816,11 @@ fn the_pi_5_keeps_the_hardware_decoder_when_software_decode_plus_its_upload_cost
         (detile.ms_per_frame - PI_DETILE_MS_PER_MEGAPIXEL * pi_megapixels()).abs() < 0.2,
         "{detile:?}"
     );
-    assert!(cost.ms_per_frame() < PI_SHOWN_MS_PER_FRAME, "{}", cost.text());
+    assert!(
+        cost.ms_per_frame() < PI_SHOWN_MS_PER_FRAME,
+        "{}",
+        cost.text()
+    );
     assert_eq!(cost.cpu_share, Some(0.0));
     let over = video.over_frame_interval_ms.expect("over the interval");
     assert!((over - 53.4).abs() < 0.3, "{over}");
@@ -1821,7 +1834,11 @@ fn the_pi_5_keeps_the_hardware_decoder_when_software_decode_plus_its_upload_cost
         "{}",
         chosen.reason
     );
-    assert!(chosen.reason.contains("frames will be dropped"), "{}", chosen.reason);
+    assert!(
+        chosen.reason.contains("frames will be dropped"),
+        "{}",
+        chosen.reason
+    );
     assert!(chosen.reason.contains("V3D 7.1.7.0"), "{}", chosen.reason);
     assert!(chosen.reason.contains("de-tile"), "{}", chosen.reason);
     let lost = list
@@ -1850,18 +1867,16 @@ fn a_software_route_cheaper_by_decode_alone_loses_to_the_de_tile_once_its_upload
     inputs.video_decoders[1].decode_ms_per_frame = Some(50.0);
     let planned = plan(&inputs, &[]);
     let video = planned.video.clone().unwrap().unwrap();
-    let software = candidate_cost(
-        &inputs.video_decoders[1],
-        3840,
-        2160,
-        10,
-        &inputs.gpu,
-    )
-    .expect("software cost");
+    let software = candidate_cost(&inputs.video_decoders[1], 3840, 2160, 10, &inputs.gpu)
+        .expect("software cost");
     let hard = candidate_cost(&inputs.video_decoders[0], 3840, 2160, 10, &inputs.gpu)
         .expect("hardware cost");
     assert!(50.0 < hard.ms_per_frame(), "{}", hard.text());
-    assert!(software.ms_per_frame() > hard.ms_per_frame(), "{}", software.text());
+    assert!(
+        software.ms_per_frame() > hard.ms_per_frame(),
+        "{}",
+        software.text()
+    );
     assert_eq!(video.decoder.name, "v4l2-stateless hevc");
     let why = planned
         .rejected
@@ -1873,7 +1888,8 @@ fn a_software_route_cheaper_by_decode_alone_loses_to_the_de_tile_once_its_upload
 }
 
 #[test]
-fn a_software_decoder_measured_faster_than_the_de_tile_is_chosen_and_the_lost_hardware_shows_both_estimates() {
+fn a_software_decoder_measured_faster_than_the_de_tile_is_chosen_and_the_lost_hardware_shows_both_estimates(
+) {
     let mut inputs = pi_inputs();
     inputs.video_decoders[1].decode_ms_per_frame = Some(20.0);
     inputs.gpu.upload_10bit_ms_per_megapixel = Some(0.5);
@@ -1935,7 +1951,11 @@ fn a_slow_de_tile_still_plans_the_hardware_decoder_when_the_software_cost_is_unk
         .into_iter()
         .find(|o| o.stage == "decoder" && o.state == OptionState::Chosen)
         .expect("chosen decoder");
-    assert!(chosen.reason.contains("frame interval"), "{}", chosen.reason);
+    assert!(
+        chosen.reason.contains("frame interval"),
+        "{}",
+        chosen.reason
+    );
     let lost = options(&planned)
         .into_iter()
         .find(|o| o.name == "software hevc")
