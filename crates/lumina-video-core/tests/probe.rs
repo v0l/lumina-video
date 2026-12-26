@@ -488,6 +488,11 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
     assert_eq!(j["audio"]["null_output"], true);
     assert_eq!(j["audio"]["monotonic"]["backward_jumps"], 0);
     assert_eq!(j["decode_path"], "Some(Software)");
+    assert_eq!(j["decoder"]["planned"], "software hevc", "{j}");
+    assert_eq!(j["decoder"]["opened"], j["decoder"]["planned"], "{j}");
+    let text = report.text();
+    assert!(text.contains("planned: software hevc"), "{text}");
+    assert!(text.contains("opened: software hevc"), "{text}");
     assert_eq!(j["plan"]["video"]["colour_path"], "TenBitInHalfFloat");
     let _ = std::fs::remove_file(clip);
 }

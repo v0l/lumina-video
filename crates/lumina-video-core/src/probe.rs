@@ -1451,6 +1451,14 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         return Err(format!("open: {e:?}"));
     }
     let path = player.decode_path();
+    let decoder_pair = json!({
+        "planned": planned
+            .video
+            .as_ref()
+            .and_then(|v| v.as_ref().ok())
+            .map(|v| v.decoder.name.clone()),
+        "opened": path.as_ref().and_then(|p| p.decoder.clone()),
+    });
     let hls = player.hls_open();
     let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
     let renderer =
@@ -1646,8 +1654,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let status = handle.status();
     let validation = errors.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let shown = meter.reading(decoded);
-    Ok(Report {
-        json: json!({
+    let mut report = json!({
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
             "adapter": {
@@ -1770,8 +1777,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "gpu_validation_errors": validation,
             "failure": failure,
             "notes": probed.notes,
-        }),
-    })
+    });
+    if let Some(fields) = report.as_object_mut() {
+        fields.insert("decoder".into(), decoder_pair);
+    }
+    Ok(Report { json: report })
 }
 
 #[cfg(all(device_audio_backend, target_os = "linux"))]
