@@ -471,12 +471,10 @@ impl Drop for DecodeThread {
     }
 }
 
-/// Why the decode loop stopped decoding frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PauseReason {
     Command,
     EndOfStream,
-    FailedSwitch,
 }
 
 impl PauseReason {
@@ -484,7 +482,6 @@ impl PauseReason {
         match self {
             Self::Command => "command",
             Self::EndOfStream => "end of stream",
-            Self::FailedSwitch => "failed switch",
         }
     }
 }
@@ -516,8 +513,6 @@ fn set_playing(
 enum CommandResult {
     /// Continue processing, optionally updating playing state
     Continue(Option<bool>),
-    /// Stop decoding because a switch failed
-    FailedSwitch,
     /// Stop the decode loop
     Stop,
     /// Seek in progress - keep playing but tolerate empty decodes
@@ -586,7 +581,6 @@ fn process_decode_command<D: VideoDecoderBackend>(
             frame_queue.flush();
             if let Err(e) = decoder.select_variant(index) {
                 tracing::warn!("Variant selection failed: {}", e);
-                return CommandResult::FailedSwitch;
             }
         }
         DecodeCommand::SetSpeed(speed) => match decoder.set_speed(speed) {
@@ -761,14 +755,6 @@ fn decode_loop<D: VideoDecoderBackend>(
                     );
                 }
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
-                CommandResult::FailedSwitch => {
-                    set_playing(
-                        &mut playing,
-                        &mut paused_reason,
-                        false,
-                        PauseReason::FailedSwitch,
-                    );
-                }
             }
         }
 
@@ -820,14 +806,6 @@ fn decode_loop<D: VideoDecoderBackend>(
                     );
                 }
                 CommandResult::Continue(None) | CommandResult::Seeking => {}
-                CommandResult::FailedSwitch => {
-                    set_playing(
-                        &mut playing,
-                        &mut paused_reason,
-                        false,
-                        PauseReason::FailedSwitch,
-                    );
-                }
             }
             continue;
         }
@@ -1423,9 +1401,6 @@ impl AudioWorkerState {
     fn apply(&mut self, result: CommandResult) -> bool {
         match result {
             CommandResult::Stop => return true,
-            CommandResult::FailedSwitch => {
-                self.playing = false;
-            }
             CommandResult::Continue(Some(playing)) => {
                 self.playing = playing;
                 self.transport_playing = playing;
@@ -2483,7 +2458,8 @@ mod tests {
         let watcher = std::thread::spawn(move || {
             for _ in 0..400 {
                 std::thread::sleep(Duration::from_millis(5));
-                if sink_watch.text().contains("playback paused") {
+                let seen = sink_watch.text();
+                if seen.contains("playback paused") || seen.contains("Variant selection failed") {
                     stop_watch.store(true, Ordering::Release);
                     return;
                 }
@@ -2597,7 +2573,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_loop_logs_a_failed_switch_as_the_pause_reason() {
+    fn a_refused_switch_keeps_playing_and_logs_no_pause() {
         let _serial = DECODE_LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut fake = decode_fake(1000);
         fake.refuse_switch = true;
@@ -2605,7 +2581,8 @@ mod tests {
             fake,
             vec![DecodeCommand::Play, DecodeCommand::SelectVariant(Some(9))],
         );
-        assert_eq!(logged.matches("playback paused").count(), 1, "{logged}");
-        assert!(logged.contains("reason=\"failed switch\""), "{logged}");
+        assert!(logged.contains("Variant selection failed"), "{logged}");
+        assert!(logged.contains("playback resumed"), "{logged}");
+        assert_eq!(logged.matches("playback paused").count(), 0, "{logged}");
     }
 }
