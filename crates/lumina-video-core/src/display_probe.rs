@@ -1,4 +1,4 @@
-use crate::colour::{plan, ColourInfo, DisplayCaps, OutputEncoding, PlanStatus, ToneMap, Transfer};
+use crate::colour::{ColourInfo, DisplayCaps, OutputEncoding, PlanStatus, ToneMap, Transfer, plan};
 
 const CTA_EXTENSION: u8 = 0x02;
 const EXTENDED_TAG: u8 = 7;
@@ -102,6 +102,31 @@ impl OutputNow {
     }
 }
 
+pub fn connector_output_name(connector: &str) -> String {
+    match connector.split_once('-') {
+        Some((card, rest)) if card.starts_with("card") => rest.to_string(),
+        _ => connector.to_string(),
+    }
+}
+
+pub fn window_output_name(outputs: &[OutputNow], monitor: Option<&str>) -> Option<String> {
+    monitor
+        .map(str::to_string)
+        .or_else(|| output_of_window(outputs, None).and_then(|o| o.name.clone()))
+}
+
+pub fn read_window_display_for(
+    drm_dir: &std::path::Path,
+    monitor: Option<&str>,
+    outputs: &[OutputNow],
+) -> Option<(String, Option<EdidHdr>)> {
+    let name = window_output_name(outputs, monitor);
+    read_window_display(drm_dir, name.as_deref()).or_else(|| {
+        let picked = output_of_window(outputs, monitor)?.name.clone()?;
+        read_window_display(drm_dir, Some(&picked))
+    })
+}
+
 pub fn output_of_window<'a>(
     outputs: &'a [OutputNow],
     monitor: Option<&str>,
@@ -115,6 +140,29 @@ pub fn output_of_window<'a>(
     }
 }
 
+pub fn read_window_display(
+    drm_dir: &std::path::Path,
+    monitor: Option<&str>,
+) -> Option<(String, Option<EdidHdr>)> {
+    let mut edids: Vec<(String, Vec<u8>)> = std::fs::read_dir(drm_dir)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+            let bytes = std::fs::read(e.path().join("edid")).ok()?;
+            (status.trim() == "connected" && !bytes.is_empty())
+                .then(|| (e.file_name().to_string_lossy().into_owned(), bytes))
+        })
+        .collect();
+    edids.sort();
+    let pick = monitor.and_then(|m| edids.iter().find(|(c, _)| connector_output_name(c) == m));
+    let (connector, edid) = match (pick, edids.as_slice()) {
+        (Some(p), _) => p,
+        (None, [only]) => only,
+        _ => return None,
+    };
+    Some((connector.clone(), parse_edid_hdr(edid)))
+}
 pub fn display_caps(edid: Option<&EdidHdr>, surface: SurfaceHdr) -> DisplayCaps {
     let Some(edid) = edid else {
         return DisplayCaps::sdr();
@@ -288,34 +336,6 @@ pub fn connected_displays(drm_dir: &std::path::Path) -> Vec<ConnectedDisplay> {
         .collect();
     out.sort_by(|a, b| a.connector.cmp(&b.connector));
     out
-}
-
-pub fn read_window_display(
-    drm_dir: &std::path::Path,
-    monitor: Option<&str>,
-) -> Option<(String, Option<EdidHdr>)> {
-    let mut edids: Vec<(String, Vec<u8>)> = std::fs::read_dir(drm_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let status = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
-            let bytes = std::fs::read(e.path().join("edid")).ok()?;
-            (status.trim() == "connected" && !bytes.is_empty())
-                .then(|| (e.file_name().to_string_lossy().into_owned(), bytes))
-        })
-        .collect();
-    edids.sort();
-    let output_name = |c: &str| match c.split_once('-') {
-        Some((card, rest)) if card.starts_with("card") => rest.to_string(),
-        _ => c.to_string(),
-    };
-    let pick = monitor.and_then(|m| edids.iter().find(|(c, _)| output_name(c) == m));
-    let (connector, edid) = match (pick, edids.as_slice()) {
-        (Some(p), _) => p,
-        (None, [only]) => only,
-        _ => return None,
-    };
-    Some((connector.clone(), parse_edid_hdr(edid)))
 }
 
 #[cfg(target_os = "linux")]
@@ -630,6 +650,38 @@ mod tests {
         assert!((other.unwrap().max_nits.unwrap() - 800.0).abs() < 1.0);
         assert_eq!(read_window_display(&dir, None), None);
         assert_eq!(read_window_display(&dir, Some("DP-9")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_window_on_a_second_screen_reads_its_display_once_the_monitor_name_arrives() {
+        let dir = std::env::temp_dir().join(format!("lumina-late-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        connector(&dir, "card0-eDP-1", "connected", &parse_hex(ODYSSEY));
+        connector(&dir, "card1-HDMI-A-1", "connected", &parse_hex(MONITOR));
+        let outputs = [
+            OutputNow {
+                name: Some("eDP-1".into()),
+                mode: OutputMode::Sdr,
+                transfer: "sRGB".into(),
+                max_nits: Some(80),
+                reference_nits: Some(80),
+            },
+            OutputNow {
+                name: Some("HDMI-A-1".into()),
+                mode: OutputMode::Pq,
+                transfer: "BT2100_PQ".into(),
+                max_nits: Some(400),
+                reference_nits: Some(203),
+            },
+        ];
+        assert_eq!(read_window_display_for(&dir, None, &outputs), None);
+        assert_eq!(window_output_name(&outputs, None), None);
+        let named = read_window_display_for(&dir, Some("HDMI-A-1"), &outputs).unwrap();
+        assert_eq!(named.0, "card1-HDMI-A-1");
+        assert!(named.1.unwrap().eotf_pq);
+        let guessed = read_window_display_for(&dir, Some("HDMI-A-1"), &outputs[1..]).unwrap();
+        assert_eq!(guessed.0, "card1-HDMI-A-1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
