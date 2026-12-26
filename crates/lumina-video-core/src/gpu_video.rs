@@ -898,7 +898,9 @@ impl VideoRenderer {
                 .map_err(|e| GpuVideoError::Import(format!("upload measure: {e}")))?;
             let took = started.elapsed();
             drop(tex);
-            Ok::<f64, GpuVideoError>(took.as_secs_f64() * 1000.0)
+            Ok::<f64, GpuVideoError>(
+                took.as_secs_f64() * crate::playback_plan::MS_PER_SECOND,
+            )
         };
         run()?;
         run()
@@ -956,7 +958,9 @@ impl VideoRenderer {
             device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| GpuVideoError::Import(format!("draw measure: {e}")))?;
-            Ok::<f64, GpuVideoError>(started.elapsed().as_secs_f64() * 1000.0)
+            Ok::<f64, GpuVideoError>(
+                started.elapsed().as_secs_f64() * crate::playback_plan::MS_PER_SECOND,
+            )
         };
         run()?;
         run()
