@@ -1,10 +1,14 @@
 #[cfg(target_os = "linux")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use lumina_video_core::audio_passthrough::BitstreamOutput;
+    use lumina_video_core::audio_passthrough::{BitstreamOutput, Carrier, PassthroughSink};
     use lumina_video_core::audio_policy::OutputPreference;
     use lumina_video_core::play_report::{check, plan};
     use lumina_video_core::report::{CheckOptions, ProbeOptions};
-    use lumina_video_passthrough::{read_hdmi_ports, AlsaBitstream};
+    use lumina_video_passthrough::{
+        read_hdmi_ports, AlsaBitstream, AlsaPassthroughSink, CardReservation,
+    };
+
+    const USAGE: &str = "usage: passthrough_play <media> [seconds, 0 plans only] [passthrough|pcm|auto]\n       passthrough_play --open-card <card> <alsa device>";
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -12,11 +16,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_writer(std::io::stderr)
         .init();
-    let mut args = std::env::args().skip(1);
-    let media = args
-        .next()
-        .filter(|a| !a.starts_with('-'))
-        .ok_or("usage: passthrough_play <media> [seconds, 0 plans only] [passthrough|pcm|auto]")?;
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|a| a == "--open-card").is_some() {
+        let card = args.next().ok_or(USAGE)?.parse()?;
+        let device = args.next().ok_or(USAGE)?;
+        let held = CardReservation::acquire(card)?;
+        println!(
+            "card {card} reserved, taken from another program: {}",
+            held.taken_from_another()
+        );
+        let mut sink = AlsaPassthroughSink::new(device);
+        let carrier = Carrier {
+            sample_rate: 192_000,
+            channels: 8,
+        };
+        let asked = std::time::Instant::now();
+        let opened = loop {
+            match sink.open(carrier) {
+                Err(e) if asked.elapsed().as_secs() < 2 && e.to_string().contains("busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => break result,
+            }
+        };
+        println!(
+            "{:?} {carrier:?} after {} ms: {opened:?}, nothing written",
+            sink.opened_device(),
+            asked.elapsed().as_millis()
+        );
+        sink.close();
+        return Ok(opened?);
+    }
+    let media = args.next().filter(|a| !a.starts_with('-')).ok_or(USAGE)?;
     let seconds: f64 = args.next().map(|s| s.parse()).transpose()?.unwrap_or(10.0);
     let preference = match args.next().as_deref() {
         Some("pcm") => OutputPreference::PreferPcm,

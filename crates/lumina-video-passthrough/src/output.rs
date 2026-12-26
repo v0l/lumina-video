@@ -108,10 +108,21 @@ pub fn default_output(sink: &SinkInfo) -> DefaultOutput {
     }
 }
 
-fn read_default_output() -> Result<Option<DefaultOutput>, String> {
-    let Ok(client) = pulseaudio::Client::from_env(c"lumina-video") else {
-        return Ok(None);
-    };
+#[derive(Clone, Default)]
+struct SoundServer(Arc<Mutex<Option<pulseaudio::Client>>>);
+
+impl SoundServer {
+    fn default_output(&self) -> Result<Option<DefaultOutput>, String> {
+        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(Ok(read)) = held.as_ref().map(ask_default_output) {
+            return Ok(Some(read));
+        }
+        *held = pulseaudio::Client::from_env(c"lumina-video").ok();
+        held.as_ref().map(ask_default_output).transpose()
+    }
+}
+
+fn ask_default_output(client: &pulseaudio::Client) -> Result<DefaultOutput, String> {
     futures::executor::block_on(async {
         let server = client
             .server_info()
@@ -124,7 +135,7 @@ fn read_default_output() -> Result<Option<DefaultOutput>, String> {
             .sink_info_by_name(name)
             .await
             .map_err(|e| format!("the sound server did not describe its default output: {e}"))?;
-        Ok(Some(default_output(&sink)))
+        Ok(default_output(&sink))
     })
 }
 
@@ -189,10 +200,11 @@ impl HeldTarget {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct AlsaBitstream {
     lip_sync_offset: Duration,
     held: HeldTarget,
+    server: SoundServer,
 }
 
 impl AlsaBitstream {
@@ -207,7 +219,7 @@ impl AlsaBitstream {
 
     pub fn target(&self) -> Result<Target, String> {
         self.held
-            .or_read(|| choose_output(read_default_output(), &read_hdmi_ports()))
+            .or_read(|| choose_output(self.server.default_output(), &read_hdmi_ports()))
     }
 }
 
@@ -240,6 +252,7 @@ impl BitstreamDevice for AlsaBitstream {
         Ok(Box::new(ReservedSink {
             sink: AlsaPassthroughSink::new(target.alsa.clone()),
             target: self.held.hold(target),
+            server: self.server.clone(),
             reservation,
         }))
     }
@@ -252,6 +265,7 @@ impl BitstreamDevice for AlsaBitstream {
 struct ReservedSink {
     sink: AlsaPassthroughSink,
     target: Arc<Target>,
+    server: SoundServer,
     reservation: Option<CardReservation>,
 }
 
@@ -294,7 +308,7 @@ impl Drop for ReservedSink {
         let released = Instant::now();
         while returns
             && released.elapsed() < RETURN_TIMEOUT
-            && !matches!(read_default_output(), Ok(Some(o)) if o.card == Some(self.target.card))
+            && !matches!(self.server.default_output(), Ok(Some(o)) if o.card == Some(self.target.card))
         {
             std::thread::sleep(RETRY);
         }
