@@ -528,8 +528,14 @@ pub fn frame_sink(options: &ProbeOptions, notes: &mut Vec<String>) -> FrameSink 
     FrameSink {
         sink,
         sink_unread,
-        routes: detected_routes(&connected_displays(&drm), &drm, &asound, notes),
-        player: options.player_output.clone(),
+        routes: match &options.bitstream {
+            Some(output) => vec![output.route()],
+            None => detected_routes(&connected_displays(&drm), &drm, &asound, notes),
+        },
+        player: match &options.bitstream {
+            Some(_) => crate::audio_passthrough::player_caps(&options.player_output),
+            None => options.player_output.clone(),
+        },
     }
 }
 
@@ -1176,6 +1182,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    player.set_audio_preference(options.probe.preference);
+    if let Some(output) = &options.probe.bitstream {
+        player.set_bitstream_output(output.clone());
+    }
     if let Some(frames) = options.probe.null_audio_frames {
         player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
             crate::audio_buffer::BufferChoice::Fixed(frames),

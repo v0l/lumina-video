@@ -159,7 +159,7 @@ pub struct CorePlayer {
             target_os = "windows"
         )
     ))]
-    passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+    bitstream_output: Option<crate::audio_passthrough::BitstreamOutput>,
     /// Whether the player has completed initialization
     initialized: bool,
     /// The URL being played
@@ -224,7 +224,7 @@ impl CorePlayer {
                     target_os = "windows"
                 )
             ))]
-            passthrough: None,
+            bitstream_output: None,
             initialized: false,
             url: url.into(),
             variant_height: None,
@@ -295,7 +295,7 @@ impl CorePlayer {
                     target_os = "windows"
                 )
             ))]
-            passthrough: None,
+            bitstream_output: None,
             initialized: true,
             url: url.into(),
             variant_height: None,
@@ -331,13 +331,25 @@ impl CorePlayer {
             target_os = "windows"
         )
     ))]
-    pub fn set_passthrough_output(
-        &mut self,
-        caps: crate::audio_passthrough::AudioOutputCaps,
-        output: crate::audio_passthrough::PassthroughOutput,
-    ) {
-        self.audio_output = caps;
-        self.passthrough = Some(output);
+    pub fn set_bitstream_output(&mut self, output: crate::audio_passthrough::BitstreamOutput) {
+        self.bitstream_output = Some(output);
+    }
+
+    #[cfg(all(
+        ffmpeg_backend,
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    fn bitstreaming(&self) -> Option<crate::audio_passthrough::Bitstreaming> {
+        self.bitstream_output
+            .clone()
+            .map(|output| crate::audio_passthrough::Bitstreaming {
+                output,
+                preference: self.audio_preference,
+            })
     }
 
     pub fn audio_output(&self) -> &crate::audio_passthrough::AudioOutputCaps {
@@ -365,7 +377,7 @@ impl CorePlayer {
             },
             self.media_info.clone(),
             self.audio_output.clone(),
-            self.passthrough.take(),
+            self.bitstreaming(),
             self.audio_buffer_policy.clone(),
         ) else {
             return false;
@@ -642,7 +654,7 @@ impl CorePlayer {
                         },
                         self.media_info.clone(),
                         self.audio_output.clone(),
-                        self.passthrough.take(),
+                        self.bitstreaming(),
                         self.audio_buffer_policy.clone(),
                     ) {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());

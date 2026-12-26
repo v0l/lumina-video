@@ -116,14 +116,11 @@ The app builds the sink for the device it chose and hands it to lumina with the 
 ```rust
 let mut player = CorePlayer::new(url);
 player.set_audio_output(caps.clone());
-player.set_passthrough_output(caps, PassthroughOutput {
-    sink: Box::new(AlsaPassthroughSink::new("hdmi:CARD=1,DEV=0")),
-    lip_sync_offset: Duration::from_millis(40),
-});
+player.set_bitstream_output(BitstreamOutput::new(device));
 player.init_decoder();
 ```
 
-`set_audio_output` alone gives multichannel PCM through the default device. `set_passthrough_output` also hands over a sink: the audio thread makes the plan for the stream, and when it says passthrough it packs bursts into the sink and drives the audio clock from them. When the plan says PCM, when the sink refuses to open, or when a track change or a speed other than 1 needs PCM, the same thread falls back to the PCM decoder at the current position. `PassthroughPlayer` is the same machinery without a video player, for apps that want only the audio.
+`set_audio_output` alone gives multichannel PCM through the default device. `set_bitstream_output` (or `PlayerBuilder::bitstream_output`) hands over a `BitstreamDevice`, which reads its passthrough route and makes sinks: the audio thread plans the stream against that route and the output preference, and when it says passthrough it packs bursts into the sink and drives the audio clock from them. When the plan says PCM, when the sink refuses to open or fails, or when a track change or a speed other than 1 needs PCM, the same thread falls back to the PCM decoder at the current position and puts the reason in `AudioStatus::bitstream_refusal`. `PassthroughPlayer` is the same machinery without a video player, for apps that want only the audio.
 
 The decision tables above are pinned by the unit tests in `crates/lumina-video-core/src/audio_passthrough/tests.rs` (`plan_decision_table`, the ELD cases and `pcm_output_channels_follow_the_plan_and_the_device`).
 

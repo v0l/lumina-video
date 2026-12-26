@@ -78,7 +78,7 @@ pub fn plan(
             }),
         },
     };
-    let ability = audio_ability(layer.as_ref(), speaker_limit)?;
+    let ability = audio_ability(layer.as_ref(), speaker_limit, options.bitstream.as_ref())?;
     report.json["route"] = config.route().name().into();
     Ok(Planned {
         report,
@@ -98,7 +98,7 @@ pub fn plan(
     Ok(Planned {
         report,
         tracks,
-        ability: crate::player_builder::audio_ability(None, speaker_limit)?,
+        ability: crate::player_builder::audio_ability(None, speaker_limit, None)?,
     })
 }
 
