@@ -1,3 +1,4 @@
+use crate::colour::DisplayCaps;
 use crate::tonemap::{pq_eotf, pq_inverse_eotf};
 
 const LINK_MAX_CODE: u16 = 1023;
@@ -111,6 +112,18 @@ impl ColourPipeline {
 pub struct OutputPipeline {
     pub connector: String,
     pub pipeline: ColourPipeline,
+}
+
+pub fn pq_warning(outputs: &[OutputPipeline], connector: &str) -> Option<String> {
+    let pipeline = &outputs
+        .iter()
+        .find(|o| o.connector == connector && o.pipeline.alters_signal())?
+        .pipeline;
+    let white = DisplayCaps::sdr().sdr_white_nits;
+    let [r, g, b] = pipeline.pq_light([white; 3]);
+    Some(format!(
+        "{connector} changes the HDR signal after the app (night light or gamma ramp): {white:.0} nit grey is shown as R {r:.0} G {g:.0} B {b:.0} nits"
+    ))
 }
 
 #[cfg(target_os = "linux")]
@@ -238,6 +251,25 @@ mod tests {
         assert!((r - 203.0).abs() < 1.0, "{r}");
         assert!(g / r < 0.25, "{g}");
         assert!(b / r < 0.04, "{b}");
+    }
+
+    #[test]
+    fn hdr_output_through_a_night_light_ramp_is_warned_about() {
+        let outputs = [
+            OutputPipeline {
+                connector: "DP-5".into(),
+                pipeline: ColourPipeline::from_blobs(None, None, Some(&lut_blob(NIGHT_3000K))),
+            },
+            OutputPipeline {
+                connector: "HDMI-A-1".into(),
+                pipeline: ColourPipeline::default(),
+            },
+        ];
+        let warning = pq_warning(&outputs, "DP-5").expect("warning");
+        assert!(warning.contains("DP-5"), "{warning}");
+        assert!(warning.contains("R 203 G 39 B 5"), "{warning}");
+        assert_eq!(pq_warning(&outputs, "HDMI-A-1"), None);
+        assert_eq!(pq_warning(&outputs, "DP-1"), None);
     }
 
     #[test]
