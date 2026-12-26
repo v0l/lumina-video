@@ -420,6 +420,18 @@ impl HwmediaVideoProvider {
             .next()
             .ok_or_else(|| "the entry is not a hardware video decoder".to_string())
     }
+
+    fn offer_for(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        if let Ok(plan) = plan_for(stream) {
+            if let Ok(caps) = self.chosen_decoder(&plan) {
+                return Some(caps);
+            }
+        }
+        crate::capabilities::hardware_decoders(&self.backend().capabilities())
+            .into_iter()
+            .filter(|d| d.hardware)
+            .find(|d| d.codec.eq_ignore_ascii_case(&stream.codec))
+    }
 }
 
 impl Default for HwmediaVideoProvider {
@@ -442,6 +454,10 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         let plan = plan_for(stream).ok()?;
         let (_, provider) = self.chosen_entry(&plan)?;
         Some(format!("hwmedia:{provider}"))
+    }
+
+    fn decoder_caps(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        self.offer_for(stream)
     }
 
     fn frame_route_note(&self, stream: &StreamInfo) -> Option<String> {

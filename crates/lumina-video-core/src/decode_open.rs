@@ -218,6 +218,10 @@ impl VideoDecoderProvider for Recording {
             .map(|l| format!("{l} on {}", self.candidate.device.label()))
     }
 
+    fn decoder_caps(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        self.inner().decoder_caps(stream)
+    }
+
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
         let key = attempt_key(&self.candidate.device, stream);
         let result = if self
@@ -498,6 +502,22 @@ pub fn force_hardware() {
     FORCE.store(FORCE_HARD, std::sync::atomic::Ordering::SeqCst);
 }
 
+pub fn hardware_forced() -> bool {
+    FORCE.load(std::sync::atomic::Ordering::SeqCst) == FORCE_HARD
+}
+
+pub fn decoder_override(hardware_disabled: bool) -> Option<crate::playback_plan::DecoderOverride> {
+    if software_forced() {
+        Some(crate::playback_plan::DecoderOverride::Software)
+    } else if hardware_forced() {
+        Some(crate::playback_plan::DecoderOverride::Hardware)
+    } else if hardware_disabled {
+        Some(crate::playback_plan::DecoderOverride::HardwareDisabled)
+    } else {
+        None
+    }
+}
+
 pub fn software_forced() -> bool {
     match FORCE.load(std::sync::atomic::Ordering::SeqCst) {
         FORCE_SOFT => true,
@@ -637,10 +657,10 @@ fn open_with(
 ) -> Result<Opened, String> {
     let attempts = Arc::new(Attempts::default());
     let offered: Vec<Device> = candidates.iter().map(|c| c.device.clone()).collect();
-    let providers = Arc::new(
-        providers(candidates, attempts.clone())
-            .ok_or("no media backend is built, enable the ffmpeg feature")?,
-    );
+    let mut providers_with_override = providers(candidates, attempts.clone())
+        .ok_or("no media backend is built, enable the ffmpeg feature")?;
+    providers_with_override.decoder_override = decoder_override(hardware_disabled);
+    let providers = Arc::new(providers_with_override);
     let mut decoder = crate::media_decoder::MediaVideoDecoder::open_with_cancel(
         url,
         providers,
@@ -682,8 +702,10 @@ pub fn reason_text(reason: &DecodePathReason) -> String {
         DecodePathReason::HardwareFailedDuringPlayback(why) => {
             format!("hardware failed while playing: {why}")
         }
-        DecodePathReason::HardwareDisabledByHost => "hardware decode is off for this play".into(),
-        DecodePathReason::Requested => "software requested".into(),
+        DecodePathReason::HardwareDisabledByHost => {
+            crate::playback_plan::HARDWARE_DECODE_OFF.into()
+        }
+        DecodePathReason::Requested => crate::playback_plan::SOFTWARE_REQUESTED.into(),
     }
 }
 

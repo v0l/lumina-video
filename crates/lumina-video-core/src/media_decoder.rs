@@ -11,8 +11,10 @@ use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
     ticks_to_duration, ticks_to_us, AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo,
     DecoderOptions, Demuxer, MediaError, MediaProviders, Packet, RawVideoDecoder, RawVideoSpec,
-    Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode, REQUEST_DEADLINE,
+    Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode, VideoDecoderProvider,
+    REQUEST_DEADLINE,
 };
+use crate::playback_plan::DecoderCaps;
 use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
     Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant, VariantSwitch,
@@ -90,6 +92,35 @@ pub fn stream_params(stream: &StreamInfo) -> StreamParams {
         width: stream.width,
         height: stream.height,
     }
+}
+
+fn provider_caps(
+    provider: &dyn VideoDecoderProvider,
+    stream: &StreamInfo,
+    hardware: bool,
+) -> crate::playback_plan::DecoderCaps {
+    provider
+        .decoder_caps(stream)
+        .unwrap_or_else(|| crate::playback_plan::DecoderCaps {
+            name: provider
+                .hardware_label(stream)
+                .unwrap_or_else(|| provider.name().to_string()),
+            hardware,
+            codec: stream.codec.clone(),
+            max_width: crate::capabilities::UNBOUNDED,
+            max_height: crate::capabilities::UNBOUNDED,
+            bit_depths: Vec::new(),
+            native: Vec::new(),
+            pci_bus_id: None,
+            decode_ms_per_frame: None,
+            decode_spread_ms: None,
+            decode_source: None,
+            cpu_share: if hardware {
+                Some(crate::playback_plan::HARDWARE_DECODE_CPU_SHARE)
+            } else {
+                decoder_cpu_share()
+            },
+        })
 }
 
 fn reference_program(info: &ContainerInfo) -> Option<usize> {
@@ -556,7 +587,7 @@ impl MediaVideoDecoder {
         let video = opening_video_stream(&info)
             .cloned()
             .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
-        let (decoder, path) = Self::pick_decoder(&providers, &video, hardware_disabled)?;
+        let (decoder, path) = Self::pick_decoder(&providers, &video, url, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
         let variants = adaptive
@@ -630,44 +661,121 @@ impl MediaVideoDecoder {
     fn pick_decoder(
         providers: &MediaProviders,
         video: &StreamInfo,
+        url: &str,
         hardware_disabled: bool,
     ) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
+        use crate::playback_plan::{DecoderCandidates, DecoderNeed, DecoderOverride};
         let options = decoder_options();
-        let mut reason = if hardware_disabled {
-            DecodePathReason::HardwareDisabledByHost
-        } else if providers.hardware_video.is_empty() {
-            DecodePathReason::CapabilityQuery("no hardware decoder on this platform".into())
-        } else {
-            DecodePathReason::CapabilityQuery("no hardware decoder supports this stream".into())
+        let request = providers.decoder_override.or_else(|| {
+            hardware_disabled.then_some(DecoderOverride::HardwareDisabled)
+        });
+        let gpu = providers
+            .gpu
+            .clone()
+            .or_else(crate::capabilities::opened_gpu)
+            .unwrap_or_else(crate::playback_plan::GpuCaps::unread);
+        let mut entries: Vec<(&dyn VideoDecoderProvider, bool)> = providers
+            .hardware_video
+            .iter()
+            .map(|hw| (hw.as_ref(), true))
+            .collect();
+        entries.push((providers.software_video.as_ref(), false));
+        let decoders: Vec<DecoderCaps> = entries
+            .iter()
+            .map(|(provider, hardware)| {
+                let mut caps = provider_caps(*provider, video, *hardware);
+                if !*hardware {
+                    if let Some(rate) = crate::capabilities::decode_rate(url, video) {
+                        caps.decode_ms_per_frame = Some(rate.ms_per_frame);
+                        caps.decode_spread_ms = Some(rate.spread_ms);
+                        caps.decode_source = Some(rate.source);
+                    }
+                }
+                caps
+            })
+            .collect();
+        let candidates = DecoderCandidates {
+            need: DecoderNeed {
+                codec: video.codec.clone(),
+                width: video.width,
+                height: video.height,
+                depth: video.bit_depth.unwrap_or(8).max(8),
+            },
+            gpu: &gpu,
+            decoders: &decoders,
+            request,
+            removed: &[],
         };
-        if !hardware_disabled {
-            for hw in &providers.hardware_video {
-                match hw.supports(video) {
-                    Ok(()) => match hw.open(video, options) {
+        let mut rejected = Vec::new();
+        let ranked = crate::playback_plan::rank_decoders(&candidates, &mut rejected);
+        let mut reason = match request {
+            Some(DecoderOverride::Software) => DecodePathReason::Requested,
+            Some(DecoderOverride::HardwareDisabled) => DecodePathReason::HardwareDisabledByHost,
+            _ if providers.hardware_video.is_empty() => {
+                DecodePathReason::CapabilityQuery("no hardware decoder on this platform".into())
+            }
+            _ => DecodePathReason::CapabilityQuery(
+                "no hardware decoder supports this stream".into(),
+            ),
+        };
+        let hardware_allowed = request.is_none_or(|r| r.keeps(true));
+        for (index, (provider, hardware)) in entries.iter().enumerate() {
+            let unranked = ranked.iter().all(|r| r.index != index);
+            if *hardware && hardware_allowed && unranked {
+                if let Err(why) = provider.supports(video) {
+                    reason = DecodePathReason::CapabilityQuery(why);
+                }
+            }
+        }
+        let software_outranks_hardware = request.is_none()
+            && ranked.first().is_some_and(|first| !first.decoder.hardware)
+            && ranked.iter().any(|r| r.decoder.hardware);
+        for choice in &ranked {
+            let Some((provider, hardware)) = entries.get(choice.index).copied() else {
+                continue;
+            };
+            if hardware {
+                match provider.supports(video) {
+                    Ok(()) => match provider.open(video, options) {
                         Ok(decoder) => {
-                            let label =
-                                hw.hardware_label(video).unwrap_or_else(|| hw.name().into());
-                            let mut info = DecodePathInfo::hardware(label);
-                            if let Some(note) = hw.frame_route_note(video) {
+                            let label = provider
+                                .hardware_label(video)
+                                .unwrap_or_else(|| provider.name().into());
+                            let mut info =
+                                DecodePathInfo::hardware(label).named(&choice.decoder.name);
+                            if let Some(note) = provider.frame_route_note(video) {
                                 info.reason = DecodePathReason::CapabilityQuery(note);
                             }
                             return Ok((decoder, info));
                         }
                         Err(e) => {
-                            tracing::warn!("{} failed to open: {e}", hw.name());
+                            tracing::warn!("{} failed to open: {e}", provider.name());
                             reason = DecodePathReason::HardwareOpenFailed(e.to_string());
                         }
                     },
                     Err(why) => reason = DecodePathReason::CapabilityQuery(why),
                 }
+                continue;
             }
+            if software_outranks_hardware {
+                reason = DecodePathReason::CapabilityQuery(crate::playback_plan::decoder_reason(
+                    &choice.decoder,
+                    choice.cost.as_ref(),
+                    request,
+                ));
+            }
+            tracing::info!("software decode path: {reason:?}");
+            let decoder = provider.open(video, options).map_err(video_error)?;
+            return Ok((
+                decoder,
+                DecodePathInfo::software(reason).named(&choice.decoder.name),
+            ));
         }
         tracing::info!("software decode path: {reason:?}");
-        let decoder = providers
-            .software_video
-            .open(video, options)
-            .map_err(video_error)?;
-        Ok((decoder, DecodePathInfo::software(reason)))
+        let software = providers.software_video.as_ref();
+        let decoder = software.open(video, options).map_err(video_error)?;
+        let name = provider_caps(software, video, false).name;
+        Ok((decoder, DecodePathInfo::software(reason).named(name)))
     }
 
     fn selected_subtitle_stream(&self) -> Option<usize> {
@@ -834,7 +942,7 @@ impl MediaVideoDecoder {
                         }
                     }
                     let (decoder, path) =
-                        Self::pick_decoder(&providers, &video, hardware_disabled)?;
+                        Self::pick_decoder(&providers, &video, &url, hardware_disabled)?;
                     if !software_fallback && path.is_software() {
                         return Err(software_not_allowed(target));
                     }
@@ -1034,7 +1142,8 @@ impl MediaVideoDecoder {
             .and_then(|i| self.info.streams.get(i))
             .cloned()
             .ok_or_else(|| VideoError::Generic(format!("no variant {variant}")))?;
-        let (decoder, path) = Self::pick_decoder(&self.providers, &stream, self.hardware_disabled)?;
+        let (decoder, path) =
+            Self::pick_decoder(&self.providers, &stream, &self.url, self.hardware_disabled)?;
         if !self.software_fallback && path.is_software() {
             return Err(software_not_allowed(variant));
         }
@@ -1196,6 +1305,9 @@ impl MediaVideoDecoder {
             path: crate::decode_path::DecodePath::Software,
             reason: DecodePathReason::HardwareFailedDuringPlayback(why),
             switched_at: resume,
+            decoder: Some(
+                provider_caps(self.providers.software_video.as_ref(), &self.video, false).name,
+            ),
         };
         self.path_handle.set(self.path.clone());
         Ok(())
@@ -2627,6 +2739,8 @@ mod tests {
             software_video: Arc::new(FakeVideoProvider),
             audio: Arc::new(FakeAudioProvider),
             subtitle: Arc::new(FakeSubtitleProvider),
+            decoder_override: None,
+            gpu: None,
         })
     }
 
@@ -2784,6 +2898,8 @@ mod tests {
             software_video: Arc::new(FakeVideoProvider),
             audio: Arc::new(FakeAudioProvider),
             subtitle: Arc::new(FakeSubtitleProvider),
+            decoder_override: None,
+            gpu: None,
         })
     }
 
@@ -2927,6 +3043,8 @@ mod tests {
             software_video: Arc::new(FakeVideoProvider),
             audio: Arc::new(FakeAudioProvider),
             subtitle: Arc::new(FakeSubtitleProvider),
+            decoder_override: None,
+            gpu: None,
         });
         let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
         let pts = pull_pts(&mut decoder, 5);
@@ -3235,5 +3353,276 @@ mod tests {
             p.bit_rate = 0;
         }
         assert!(variant_map(&info).variants.is_empty());
+    }
+
+    struct Costed<P> {
+        inner: P,
+        caps: DecoderCaps,
+    }
+
+    impl<P: VideoDecoderProvider> VideoDecoderProvider for Costed<P> {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn decoder_caps(&self, _: &StreamInfo) -> Option<DecoderCaps> {
+            Some(self.caps.clone())
+        }
+        fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
+            self.inner.supports(stream)
+        }
+        fn supports_raw(&self, codec: crate::media_backend::RawCodec) -> Result<(), String> {
+            self.inner.supports_raw(codec)
+        }
+        fn open_raw(
+            &self,
+            spec: &crate::media_backend::RawVideoSpec,
+        ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
+        {
+            self.inner.open_raw(spec)
+        }
+        fn open(
+            &self,
+            stream: &StreamInfo,
+            options: crate::media_backend::DecoderOptions,
+        ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
+            self.inner.open(stream, options)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct RouteRates {
+        detile: Option<f64>,
+        upload: Option<f64>,
+        software_decode: Option<f64>,
+        import: bool,
+        hardware: bool,
+        request: Option<crate::playback_plan::DecoderOverride>,
+    }
+
+    const FAKE_HARDWARE: &str = "fake hardware";
+    const FAKE_SOFTWARE: &str = "fake software";
+
+    fn costed_caps(name: &str, hardware: bool, stream: &StreamInfo) -> DecoderCaps {
+        DecoderCaps {
+            name: name.into(),
+            hardware,
+            codec: stream.codec.clone(),
+            max_width: crate::capabilities::UNBOUNDED,
+            max_height: crate::capabilities::UNBOUNDED,
+            bit_depths: vec![8],
+            native: if hardware {
+                vec![crate::playback_plan::DMABUF.into()]
+            } else {
+                Vec::new()
+            },
+            pci_bus_id: None,
+            decode_ms_per_frame: None,
+            decode_spread_ms: None,
+            decode_source: None,
+            cpu_share: Some(if hardware { 0.0 } else { 1.0 }),
+        }
+    }
+
+    fn costed_inputs(rates: RouteRates) -> crate::playback_plan::PlaybackInputs {
+        use crate::playback_plan::*;
+        let stream = video(0, 360);
+        let spread = Some(0.0);
+        let mut software = costed_caps(FAKE_SOFTWARE, false, &stream);
+        software.decode_ms_per_frame = rates.software_decode;
+        software.decode_spread_ms = spread;
+        let mut video_decoders = Vec::new();
+        if rates.hardware {
+            video_decoders.push(costed_caps(FAKE_HARDWARE, true, &stream));
+        }
+        video_decoders.push(software);
+        PlaybackInputs {
+            video: Some(VideoSource {
+                codec: stream.codec.clone(),
+                width: stream.width,
+                height: stream.height,
+                frame_rate: 25.0,
+                field_order: FieldOrder::Progressive,
+                colour: crate::colour::ColourInfo {
+                    bit_depth: 8,
+                    ..Default::default()
+                },
+            }),
+            audio: None,
+            video_decoders,
+            audio_decoders: vec![],
+            gpu: GpuCaps {
+                name: "fake gpu".into(),
+                max_texture_dimension: crate::capabilities::UNBOUNDED,
+                dmabuf_import: if rates.import {
+                    Ok(())
+                } else {
+                    Err("scripted refusal".into())
+                },
+                detile_ms_per_megapixel: rates.detile,
+                detile_spread_ms_per_megapixel: spread,
+                upload_8bit_ms_per_megapixel: rates.upload,
+                upload_8bit_spread_ms_per_megapixel: spread,
+                upload_10bit_ms_per_megapixel: rates.upload,
+                upload_10bit_spread_ms_per_megapixel: spread,
+                ..GpuCaps::unread()
+            },
+            display: DisplayModes {
+                caps: crate::colour::DisplayCaps::sdr(),
+                surface: Some(Default::default()),
+                refresh_mhz: vec![],
+                link_bit_depths: vec![8],
+            },
+            sink: SinkRange {
+                name: "fake sink".into(),
+                caps: crate::audio_policy::SinkCaps::pcm(2),
+                rates: None,
+                buffer_frames: None,
+            },
+            sink_unread: None,
+            preference: Default::default(),
+            preferred_language: None,
+            buffer_history: Default::default(),
+            decoders_not_offered: vec![],
+            deinterlacer: Default::default(),
+            passthrough_routes: vec![],
+            player_output: None,
+            decoder_override: rates.request,
+        }
+    }
+
+    fn costed_providers(inputs: &crate::playback_plan::PlaybackInputs) -> Arc<MediaProviders> {
+        let caps_named = |name: &str| {
+            inputs
+                .video_decoders
+                .iter()
+                .find(|d| d.name == name)
+                .cloned()
+        };
+        let hardware_video: Vec<Arc<dyn VideoDecoderProvider>> = caps_named(FAKE_HARDWARE)
+            .map(|caps| {
+                Arc::new(Costed {
+                    inner: FlakyHardwareProvider {
+                        warmup_packets: 0,
+                        frames_before_failure: None,
+                        stall_after: None,
+                    },
+                    caps,
+                }) as Arc<dyn VideoDecoderProvider>
+            })
+            .into_iter()
+            .collect();
+        Arc::new(MediaProviders {
+            demuxer: Arc::new(FakeDemuxerProvider {
+                info: two_variant_info(),
+                seek_works: true,
+                first_key_at: 0,
+                key_every: 1,
+            }),
+            hardware_video,
+            software_video: Arc::new(Costed {
+                inner: FakeVideoProvider,
+                caps: caps_named(FAKE_SOFTWARE).expect("software caps"),
+            }),
+            audio: Arc::new(FakeAudioProvider),
+            subtitle: Arc::new(FakeSubtitleProvider),
+            decoder_override: inputs.decoder_override,
+            gpu: Some(inputs.gpu.clone()),
+        })
+    }
+
+    fn opened_decoder(rates: RouteRates) -> Option<String> {
+        let providers = costed_providers(&costed_inputs(rates));
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        pull_pts(&mut decoder, 2);
+        decoder.decode_path().decoder
+    }
+
+    const BOTH_MEASURED: RouteRates = RouteRates {
+        detile: Some(100.0),
+        upload: Some(1.0),
+        software_decode: Some(2.0),
+        import: true,
+        hardware: true,
+        request: None,
+    };
+
+    #[test]
+    fn a_plan_that_ranks_software_first_opens_the_software_decoder() {
+        assert_eq!(opened_decoder(BOTH_MEASURED).as_deref(), Some(FAKE_SOFTWARE));
+        let providers = costed_providers(&costed_inputs(BOTH_MEASURED));
+        let decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        let DecodePathReason::CapabilityQuery(why) = decoder.decode_path().reason else {
+            panic!("{:?}", decoder.decode_path());
+        };
+        assert!(why.contains("ms per frame"), "{why}");
+    }
+
+    #[test]
+    fn a_plan_that_ranks_hardware_first_opens_the_hardware_decoder() {
+        let rates = RouteRates {
+            detile: Some(1.0),
+            software_decode: Some(60.0),
+            ..BOTH_MEASURED
+        };
+        assert_eq!(opened_decoder(rates).as_deref(), Some(FAKE_HARDWARE));
+    }
+
+    #[test]
+    fn a_software_route_with_no_measured_decode_rate_opens_hardware_first() {
+        let rates = RouteRates {
+            software_decode: None,
+            ..BOTH_MEASURED
+        };
+        assert_eq!(opened_decoder(rates).as_deref(), Some(FAKE_HARDWARE));
+    }
+
+    #[test]
+    fn the_opened_decoder_is_the_planned_decoder_in_every_cell_the_plan_opens() {
+        use crate::playback_plan::DecoderOverride;
+        let rate_cells = [None, Some(1.0), Some(100.0)];
+        let requests = [
+            None,
+            Some(DecoderOverride::Software),
+            Some(DecoderOverride::Hardware),
+            Some(DecoderOverride::HardwareDisabled),
+        ];
+        let (mut cells, mut opened) = (0usize, 0usize);
+        for detile in rate_cells {
+            for upload in rate_cells {
+                for software_decode in rate_cells {
+                    for import in [true, false] {
+                        for hardware in [true, false] {
+                            for request in requests {
+                                cells += 1;
+                                let rates = RouteRates {
+                                    detile,
+                                    upload,
+                                    software_decode,
+                                    import,
+                                    hardware,
+                                    request,
+                                };
+                                let planned = crate::playback_plan::plan(&costed_inputs(rates), &[]);
+                                let Some(Ok(video)) = planned.video else {
+                                    assert!(
+                                        !hardware && request == Some(DecoderOverride::Hardware),
+                                        "{rates:?} has no planned decoder"
+                                    );
+                                    continue;
+                                };
+                                opened += 1;
+                                assert_eq!(
+                                    opened_decoder(rates),
+                                    Some(video.decoder.name),
+                                    "{rates:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, rate_cells.len().pow(3) * 2 * 2 * requests.len());
+        assert!(opened > cells / 2, "{opened} of {cells}");
     }
 }

@@ -36,6 +36,27 @@ pub struct GpuCaps {
     pub pci_bus_id: Option<String>,
 }
 
+impl GpuCaps {
+    pub fn unread() -> GpuCaps {
+        GpuCaps {
+            name: String::new(),
+            texture_format_16bit_norm: false,
+            rgb10a2_surface: false,
+            max_texture_dimension: 0,
+            dmabuf_import: Err("no GPU has been opened yet".into()),
+            detile_ms_per_megapixel: None,
+            detile_spread_ms_per_megapixel: None,
+            upload_8bit_ms_per_megapixel: None,
+            upload_8bit_spread_ms_per_megapixel: None,
+            upload_10bit_ms_per_megapixel: None,
+            upload_10bit_spread_ms_per_megapixel: None,
+            draw_ms_per_megapixel: None,
+            draw_spread_ms_per_megapixel: None,
+            pci_bus_id: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StageName {
     Decode,
@@ -131,6 +152,7 @@ pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
 
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 pub const MS_PER_SECOND: f64 = 1000.0;
+pub const HARDWARE_DECODE_CPU_SHARE: f64 = 0.0;
 
 fn megapixels(width: u32, height: u32) -> f64 {
     f64::from(width) * f64::from(height) / PIXELS_PER_MEGAPIXEL
@@ -675,20 +697,29 @@ fn chosen(stage: &str, name: String, reason: String) -> PlanOption {
 }
 
 fn decoder_option_reason(v: &VideoPlan) -> String {
-    let mut reason = if v.decoder.hardware {
+    let mut reason = decoder_reason(&v.decoder, v.decoder_cost.as_ref(), v.decoder_request);
+    if let Some(over) = v.over_frame_interval_ms {
+        reason =
+            format!("{reason}, over the frame interval by {over:.1} ms, frames will be dropped");
+    }
+    reason
+}
+
+pub fn decoder_reason(
+    decoder: &DecoderCaps,
+    cost: Option<&RouteCost>,
+    request: Option<DecoderOverride>,
+) -> String {
+    let mut reason = if decoder.hardware {
         "hardware decoder".to_string()
     } else {
         "software decoder".to_string()
     };
-    if let Some(request) = v.decoder_request {
+    if let Some(request) = request {
         reason = format!("{reason}, {}", request.reason());
     }
-    if let Some(cost) = &v.decoder_cost {
+    if let Some(cost) = cost {
         reason = format!("{reason}, {}", cost.text());
-    }
-    if let Some(over) = v.over_frame_interval_ms {
-        reason =
-            format!("{reason}, over the frame interval by {over:.1} ms, frames will be dropped");
     }
     reason
 }

@@ -23,6 +23,8 @@ pub fn providers() -> MediaProviders {
         software_video: Arc::new(FfmpegVideoProvider::default()),
         audio: Arc::new(FfmpegAudioProvider),
         subtitle: Arc::new(FfmpegSubtitleProvider),
+        decoder_override: None,
+        gpu: None,
     }
 }
 
@@ -622,6 +624,10 @@ pub struct FfmpegVideoProvider {
 impl VideoDecoderProvider for FfmpegVideoProvider {
     fn name(&self) -> &str {
         "ffmpeg-software"
+    }
+
+    fn decoder_caps(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        crate::capabilities::software_decoder_caps(&stream.codec)
     }
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {

@@ -253,6 +253,11 @@ fn run(p: Parsed) -> ExitCode {
         drm_dir: Some(p.drm_dir.clone()),
         asound_dir: Some(p.asound_dir.clone()),
         preference: p.preference,
+        decoder_override: match (p.software, p.hardware) {
+            (true, false) => Some(lumina_video_core::playback_plan::DecoderOverride::Software),
+            (false, true) => Some(lumina_video_core::playback_plan::DecoderOverride::Hardware),
+            _ => None,
+        },
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();

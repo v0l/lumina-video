@@ -546,6 +546,7 @@ const DECODE_PROBE_PASSES: usize = 2;
 struct SoftwareDecode {
     ms_per_frame: f64,
     spread_ms: f64,
+    source: String,
     frames: usize,
     elapsed_ms: f64,
     bound_ms: f64,
@@ -645,6 +646,7 @@ fn measure_software_decode(
     providers: &crate::media_backend::MediaProviders,
     demuxer: &mut dyn crate::media_backend::Demuxer,
     stream: &crate::media_backend::StreamInfo,
+    url: &str,
 ) -> Result<SoftwareDecode, String> {
     let threads = crate::media_decoder::decoder_options().threads;
     if !demuxer.can_seek() {
@@ -675,9 +677,23 @@ fn measure_software_decode(
     let ms_per_frame = samples.iter().sum::<f64>() / samples.len() as f64;
     let spread_ms = samples.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v))
         - samples.iter().fold(f64::INFINITY, |m, v| m.min(*v));
+    let source = format!(
+        "wall time per frame on {} threads, the count playback uses, {} frames over {} passes in {:.0} ms of a {:.0} ms window",
+        threads, frames, DECODE_PROBE_PASSES, elapsed, bound_ms * DECODE_PROBE_PASSES as f64
+    );
+    crate::capabilities::remember_decode_rate(
+        url,
+        stream,
+        crate::capabilities::SoftwareDecodeRate {
+            ms_per_frame,
+            spread_ms,
+            source: source.clone(),
+        },
+    );
     Ok(SoftwareDecode {
         ms_per_frame,
         spread_ms,
+        source,
         frames,
         elapsed_ms: elapsed,
         bound_ms: bound_ms * DECODE_PROBE_PASSES as f64,
@@ -689,9 +705,10 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let mut notes = Vec::new();
     let providers = default_providers().ok_or("this build has no media backend")?;
     let opened = crate::hls_open::resolve(&url_of(source), options.variant_height);
+    let url = opened.as_ref().map_or_else(|| url_of(source), |r| r.url.clone());
     let mut demuxer = providers
         .demuxer
-        .open(opened.as_ref().map_or(&url_of(source), |r| &r.url))
+        .open(&url)
         .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
     let info = demuxer.info().clone();
     let video_stream = crate::media_decoder::opening_video_stream(&info);
@@ -705,8 +722,8 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         colour: colour.clone().unwrap_or_default(),
     });
     let software_decode = match (video_stream, &video) {
-        (Some(stream), Some(_)) => match measure_software_decode(&providers, &mut *demuxer, stream)
-        {
+        (Some(stream), Some(_)) =>
+            match measure_software_decode(&providers, &mut *demuxer, stream, &url) {
             Ok(probe) => {
                 tracing::info!(
                     frames = probe.frames,
@@ -794,10 +811,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         {
             d.decode_ms_per_frame = Some(probe.ms_per_frame);
             d.decode_spread_ms = Some(probe.spread_ms);
-            d.decode_source = Some(format!(
-                "wall time per frame on {} threads, the count playback uses, {} frames over {} passes in {:.0} ms of a {:.0} ms window",
-                probe.threads, probe.frames, DECODE_PROBE_PASSES, probe.elapsed_ms, probe.bound_ms
-            ));
+            d.decode_source = Some(probe.source.clone());
         }
     }
     Ok(Probed {
@@ -1357,6 +1371,16 @@ fn play_audio_only(_source: &str, _seconds: f64, _null_audio: bool) -> Value {
 const TAP_WINDOW_FRAMES: usize = 2048;
 const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
 
+fn check_probe_options(options: &CheckOptions) -> ProbeOptions {
+    let mut probe = options.probe.clone();
+    if options.software {
+        probe.decoder_override = Some(crate::playback_plan::DecoderOverride::Software);
+    } else if options.hardware {
+        probe.decoder_override = Some(crate::playback_plan::DecoderOverride::Hardware);
+    }
+    probe
+}
+
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let first = first_sound(source, options.probe.variant_height).unwrap_or(None);
     let prepared = options
@@ -1365,7 +1389,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         .transpose()?;
     use crate::gpu_video::{ColorParams, VideoRenderer};
     use crate::present_meter::VideoPresentMeter;
-    let probed = probe_source(source, &options.probe)?;
+    let probe_options = check_probe_options(options);
+    let probed = probe_source(source, &probe_options)?;
     let planned = negotiate(&probed.inputs, &[]);
     if probed.inputs.video.is_none() {
         let audio = play_audio_only(source, options.seconds, options.null_audio);
@@ -1393,15 +1418,15 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             .unwrap_or_else(|p| p.into_inner())
             .push(e.to_string());
     }));
-    let hardware_disabled = if options.hardware {
-        false
-    } else {
-        options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware)
+    let hardware_disabled = match options.hardware {
+        true => false,
+        false => {
+            options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware)
+        }
     };
-    if hardware_disabled {
-        std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
+    if options.software {
+        crate::decode_open::force_software(true);
     } else if options.hardware {
-        std::env::remove_var("LUMINA_VIDEO_BACKEND");
         crate::decode_open::force_hardware();
     }
     #[cfg(device_audio_backend)]
