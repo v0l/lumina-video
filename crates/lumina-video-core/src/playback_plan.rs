@@ -26,18 +26,86 @@ pub struct GpuCaps {
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
     pub detile_ms_per_megapixel: Option<f64>,
+    pub detile_spread_ms_per_megapixel: Option<f64>,
+    pub upload_8bit_ms_per_megapixel: Option<f64>,
+    pub upload_8bit_spread_ms_per_megapixel: Option<f64>,
+    pub upload_10bit_ms_per_megapixel: Option<f64>,
+    pub upload_10bit_spread_ms_per_megapixel: Option<f64>,
+    pub draw_ms_per_megapixel: Option<f64>,
+    pub draw_spread_ms_per_megapixel: Option<f64>,
     pub pci_bus_id: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageName {
+    Decode,
+    Upload,
+    Detile,
+    Draw,
+}
+
+impl StageName {
+    pub fn label(self) -> &'static str {
+        match self {
+            StageName::Decode => "decode",
+            StageName::Upload => "upload",
+            StageName::Detile => "de-tile",
+            StageName::Draw => "draw",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub struct FrameCost {
+pub struct StageCost {
+    pub name: StageName,
     pub ms_per_frame: f64,
+    pub spread_ms: f64,
     pub source: String,
 }
 
-impl FrameCost {
+impl StageCost {
     pub fn text(&self) -> String {
-        format!("{:.1} ms per frame, {}", self.ms_per_frame, self.source)
+        format!(
+            "{} {:.1} ms per frame (\u{00b1}{:.1}), {}",
+            self.name.label(),
+            self.ms_per_frame,
+            self.spread_ms,
+            self.source
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteCost {
+    pub stages: Vec<StageCost>,
+    pub cpu_share: Option<f64>,
+}
+
+impl RouteCost {
+    pub fn ms_per_frame(&self) -> f64 {
+        self.stages.iter().map(|s| s.ms_per_frame).sum()
+    }
+
+    pub fn spread_ms(&self) -> f64 {
+        self.stages.iter().map(|s| s.spread_ms).sum()
+    }
+
+    pub fn text(&self) -> String {
+        let stages: Vec<String> = self.stages.iter().map(|s| s.text()).collect();
+        format!(
+            "{:.1} ms per frame (\u{00b1}{:.1}): {}{}",
+            self.ms_per_frame(),
+            self.spread_ms(),
+            stages.join(" + "),
+            self.cpu_text()
+        )
+    }
+
+    pub fn cpu_text(&self) -> String {
+        match self.cpu_share {
+            Some(share) => format!(", holds {:.0}% of the cores", share * 100.0),
+            None => String::new(),
+        }
     }
 }
 
@@ -51,7 +119,10 @@ pub struct DecoderCaps {
     pub bit_depths: Vec<u8>,
     pub native: Vec<String>,
     pub pci_bus_id: Option<String>,
-    pub cost: Option<FrameCost>,
+    pub decode_ms_per_frame: Option<f64>,
+    pub decode_spread_ms: Option<f64>,
+    pub decode_source: Option<String>,
+    pub cpu_share: Option<f64>,
 }
 
 pub const DMABUF: &str = "DmaBuf";
@@ -61,37 +132,128 @@ pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 pub const MS_PER_SECOND: f64 = 1000.0;
 
-pub fn detile_cost(
-    decoder: &DecoderCaps,
+fn megapixels(width: u32, height: u32) -> f64 {
+    f64::from(width) * f64::from(height) / PIXELS_PER_MEGAPIXEL
+}
+
+fn stage(
+    name: StageName,
+    rate: Option<f64>,
+    spread: Option<f64>,
     width: u32,
     height: u32,
-    gpu: &GpuCaps,
-) -> Option<FrameCost> {
+    source: impl FnOnce() -> String,
+) -> Option<StageCost> {
+    let rate = rate?;
+    let mp = megapixels(width, height);
+    Some(StageCost {
+        name,
+        ms_per_frame: rate * mp,
+        spread_ms: spread.unwrap_or(0.0) * mp,
+        source: source(),
+    })
+}
+
+fn decode_stage(decoder: &DecoderCaps) -> Option<StageCost> {
+    let ms_per_frame = decoder.decode_ms_per_frame?;
+    Some(StageCost {
+        name: StageName::Decode,
+        ms_per_frame,
+        spread_ms: decoder.decode_spread_ms.unwrap_or(0.0),
+        source: decoder
+            .decode_source
+            .clone()
+            .unwrap_or_else(|| format!("{} decode", decoder.name)),
+    })
+}
+
+fn gpu_upload_stage(gpu: &GpuCaps, width: u32, height: u32, depth: u8) -> Option<StageCost> {
+    let (rate, spread, bits) = if depth <= 8 {
+        (
+            gpu.upload_8bit_ms_per_megapixel,
+            gpu.upload_8bit_spread_ms_per_megapixel,
+            "8 bit",
+        )
+    } else {
+        (
+            gpu.upload_10bit_ms_per_megapixel,
+            gpu.upload_10bit_spread_ms_per_megapixel,
+            "10 bit",
+        )
+    };
+    stage(StageName::Upload, rate, spread, width, height, || {
+        format!(
+            "uploading {width}x{height} {bits} planes at {:.3} ms per megapixel on {}, measured on this GPU",
+            rate.unwrap_or_default(),
+            gpu.name
+        )
+    })
+}
+
+fn gpu_detile_stage(decoder: &DecoderCaps, gpu: &GpuCaps, width: u32, height: u32) -> Option<StageCost> {
     if !decoder.native.iter().any(|k| k == DMABUF) || gpu.dmabuf_import.is_err() {
         return None;
     }
-    let rate = gpu.detile_ms_per_megapixel?;
-    let ms_per_frame = rate * f64::from(width) * f64::from(height) / PIXELS_PER_MEGAPIXEL;
-    Some(FrameCost {
-        ms_per_frame,
-        source: format!(
-            "de-tiling {width}x{height} frames at {rate:.3} ms per megapixel on {}, measured on this GPU",
-            gpu.name
-        ),
-    })
+    stage(
+        StageName::Detile,
+        gpu.detile_ms_per_megapixel,
+        gpu.detile_spread_ms_per_megapixel,
+        width,
+        height,
+        || {
+            format!(
+                "de-tiling {width}x{height} frames at {:.3} ms per megapixel on {}, measured on this GPU",
+                gpu.detile_ms_per_megapixel.unwrap_or_default(),
+                gpu.name
+            )
+        },
+    )
+}
+
+fn gpu_draw_stage(gpu: &GpuCaps, width: u32, height: u32) -> Option<StageCost> {
+    stage(
+        StageName::Draw,
+        gpu.draw_ms_per_megapixel,
+        gpu.draw_spread_ms_per_megapixel,
+        width,
+        height,
+        || {
+            format!(
+                "drawing {width}x{height} frames at {:.3} ms per megapixel on {}, measured on this GPU",
+                gpu.draw_ms_per_megapixel.unwrap_or_default(),
+                gpu.name
+            )
+        },
+    )
 }
 
 pub fn candidate_cost(
     decoder: &DecoderCaps,
     width: u32,
     height: u32,
+    depth: u8,
     gpu: &GpuCaps,
-) -> Option<FrameCost> {
+) -> Option<RouteCost> {
+    let mut stages = Vec::new();
     if decoder.hardware {
-        detile_cost(decoder, width, height, gpu)
+        let detile = gpu_detile_stage(decoder, gpu, width, height);
+        let cuda_bridge = decoder.native.iter().any(|k| k == CUDA_DEVICE);
+        if detile.is_none() && !cuda_bridge {
+            return None;
+        }
+        stages.extend(detile);
     } else {
-        decoder.cost.clone()
+        stages.extend(decode_stage(decoder));
+        stages.extend(gpu_upload_stage(gpu, width, height, depth));
     }
+    stages.extend(gpu_draw_stage(gpu, width, height));
+    if stages.is_empty() {
+        return None;
+    }
+    Some(RouteCost {
+        stages,
+        cpu_share: decoder.cpu_share,
+    })
 }
 
 pub fn frame_interval_ms(frame_rate: f32) -> Option<f64> {
@@ -352,7 +514,7 @@ pub struct Rejected {
     pub stage: &'static str,
     pub option: String,
     pub reason: String,
-    pub cost: Option<FrameCost>,
+    pub cost: Option<RouteCost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,7 +526,7 @@ pub struct Refusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPlan {
     pub decoder: DecoderCaps,
-    pub decoder_cost: Option<FrameCost>,
+    pub decoder_cost: Option<RouteCost>,
     pub over_frame_interval_ms: Option<f64>,
     pub frames: FrameRoute,
     pub deinterlace: Deinterlace,
@@ -414,19 +576,12 @@ pub struct PlanOption {
     pub name: String,
     pub state: OptionState,
     pub reason: String,
-    pub cost: Option<FrameCost>,
+    pub cost: Option<RouteCost>,
 }
 
 pub const RANKED_BELOW: &str = "ranked below the chosen route";
 pub const BETTER_DECODER: &str = "a better ranked decoder was chosen";
 pub const COST_UNKNOWN: &str = "unknown";
-
-pub fn cost_or_unknown(cost: Option<&FrameCost>) -> String {
-    match cost {
-        Some(c) => c.text(),
-        None => COST_UNKNOWN.into(),
-    }
-}
 
 pub fn audio_route_name(c: &Candidate) -> String {
     format!(
@@ -713,7 +868,8 @@ fn plan_video(
         .as_ref()
         .zip(frame_interval_ms(v.frame_rate))
         .and_then(|(cost, interval)| {
-            (cost.ms_per_frame > interval).then_some(cost.ms_per_frame - interval)
+            let ms = cost.ms_per_frame();
+            (ms > interval).then_some(ms - interval)
         });
     let frames = match frame_route(&decoder, &inputs.gpu, depth) {
         Ok(route) => route,
@@ -834,13 +990,24 @@ pub fn plan_deinterlace(
     fields(DeinterlaceMethod::MotionAdaptive)
 }
 
+fn outranks(candidate: &RouteCost, incumbent: &RouteCost) -> bool {
+    let (a, b) = (candidate.ms_per_frame(), incumbent.ms_per_frame());
+    if (a - b).abs() > candidate.spread_ms() + incumbent.spread_ms() {
+        return a < b;
+    }
+    match (candidate.cpu_share, incumbent.cpu_share) {
+        (Some(ca), Some(cb)) if ca != cb => ca < cb,
+        _ => false,
+    }
+}
+
 fn pick_decoder(
     v: &VideoSource,
     depth: u8,
     inputs: &PlaybackInputs,
     removed: &[String],
     rejected: &mut Vec<Rejected>,
-) -> Result<(DecoderCaps, Option<FrameCost>), Refusal> {
+) -> Result<(DecoderCaps, Option<RouteCost>), Refusal> {
     let renderer = inputs.gpu.pci_bus_id.as_deref();
     let mut ranked: Vec<&DecoderCaps> = inputs.video_decoders.iter().collect();
     ranked.sort_by_key(|d| {
@@ -856,7 +1023,7 @@ fn pick_decoder(
             None => d.name.clone(),
         }
     };
-    let mut playable: Vec<(&DecoderCaps, Option<FrameCost>)> = Vec::new();
+    let mut playable: Vec<(&DecoderCaps, Option<RouteCost>)> = Vec::new();
     for d in ranked {
         let refusal = if removed.contains(&d.name) {
             Some("failed at open, removed from the plan".to_string())
@@ -870,17 +1037,20 @@ fn pick_decoder(
                 reason,
                 cost: None,
             }),
-            None => playable.push((d, candidate_cost(d, v.width, v.height, &inputs.gpu))),
+            None => playable.push((
+                d,
+                candidate_cost(d, v.width, v.height, depth, &inputs.gpu),
+            )),
         }
     }
     let mut winner = 0usize;
     for (index, (_, cost)) in playable.iter().enumerate().skip(1) {
         let best = playable.get(winner).and_then(|(_, best)| best.as_ref());
-        let lower = match (best, cost.as_ref()) {
-            (Some(best), Some(cost)) => cost.ms_per_frame < best.ms_per_frame,
+        let higher = match (best, cost.as_ref()) {
+            (Some(best), Some(cost)) => outranks(cost, best),
             _ => false,
         };
-        if lower {
+        if higher {
             winner = index;
         }
     }

@@ -956,7 +956,10 @@ mod tests {
                 bit_depths: vec![],
                 native: Vec::new(),
                 pci_bus_id: None,
-                cost: None,
+                decode_ms_per_frame: None,
+                decode_spread_ms: None,
+                decode_source: None,
+                cpu_share: None,
             })
             .collect();
         let need = |codec: &str| StreamNeed {

@@ -75,6 +75,13 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
         detile_ms_per_megapixel: None,
+        detile_spread_ms_per_megapixel: None,
+        upload_8bit_ms_per_megapixel: None,
+        upload_8bit_spread_ms_per_megapixel: None,
+        upload_10bit_ms_per_megapixel: None,
+        upload_10bit_spread_ms_per_megapixel: None,
+        draw_ms_per_megapixel: None,
+        draw_spread_ms_per_megapixel: None,
         pci_bus_id: pci_bus_id(&adapter.get_info().device_pci_bus_id),
     }
 }
@@ -91,7 +98,7 @@ pub fn pci_bus_id(text: &str) -> Option<String> {
 }
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
-pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64, String> {
+pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(f64, f64), String> {
     use hwmedia::sand::SandLayout;
     use hwmedia::wgpu_import::sand::{SandDetile, WideSamples};
     let side = device.limits().max_texture_dimension_2d / MEASURE_SIDE_DIVISOR;
@@ -100,18 +107,36 @@ pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64,
         col_height: side as usize,
     };
     let pass = SandDetile::new(device).map_err(|e| e.to_string())?;
-    let took = pass
-        .measure(
-            device,
-            queue,
-            layout,
-            side,
-            side,
-            WideSamples::for_device(device),
-        )
-        .map_err(|e| e.to_string())?;
     let megapixels = f64::from(side) * f64::from(side) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
-    Ok(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels)
+    let mut samples = Vec::new();
+    for _ in 0..MEASURE_REPEATS {
+        let took = pass
+            .measure(
+                device,
+                queue,
+                layout,
+                side,
+                side,
+                WideSamples::for_device(device),
+            )
+            .map_err(|e| e.to_string())?;
+        samples.push(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels);
+    }
+    Ok(rate_and_range(&samples))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn rate_and_range(samples: &[f64]) -> (f64, f64) {
+    let rate = samples.iter().sum::<f64>() / samples.len() as f64;
+    let high = samples.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
+    let low = samples.iter().fold(f64::INFINITY, |m, v| m.min(*v));
+    (rate, high - low)
 }
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
@@ -123,7 +148,10 @@ pub fn gpu_caps_measured(
     let mut caps = gpu_caps(adapter, device);
     if caps.dmabuf_import.is_ok() {
         match measure_detile(device, queue) {
-            Ok(rate) => caps.detile_ms_per_megapixel = Some(rate),
+            Ok((rate, spread)) => {
+                caps.detile_ms_per_megapixel = Some(rate);
+                caps.detile_spread_ms_per_megapixel = Some(spread);
+            }
             Err(why) => tracing::warn!("de-tile cost not measured: {why}"),
         }
     }
@@ -146,11 +174,108 @@ pub fn gpu_caps_measured(
 }
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
-const MEASURE_SIDE_DIVISOR: u32 = 4;
-#[cfg(all(target_os = "linux", feature = "hwmedia"))]
 const MEASURE_BIT_DEPTH: u8 = 10;
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 const MEASURE_MS_PER_SECOND: f64 = 1000.0;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+const MEASURE_REPEATS: usize = 3;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+const MEASURE_SIDE_DIVISOR: u32 = 4;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn sample_rate(
+    mut run: impl FnMut() -> Result<f64, crate::gpu_video::GpuVideoError>,
+) -> Result<(f64, f64), String> {
+    let mut samples = Vec::new();
+    for _ in 0..MEASURE_REPEATS {
+        samples.push(run().map_err(|e| e.to_string())?);
+    }
+    Ok(rate_and_range(&samples))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn measure_route_rates(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    gpu: &mut crate::playback_plan::GpuCaps,
+    colour: Option<&crate::colour::ColourInfo>,
+    display: &crate::colour::DisplayCaps,
+) {
+    use crate::gpu_video::VideoRenderer;
+    use crate::video::PixelFormat;
+    let renderer = match VideoRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("route stage costs not measured: {e}");
+            return;
+        }
+    };
+    if let Some(params) =
+        colour.and_then(|c| crate::gpu_video::ColorParams::from_colour(c, display).ok())
+    {
+        renderer.set_color_params(queue, params);
+    }
+    let side = device.limits().max_texture_dimension_2d / MEASURE_SIDE_DIVISOR;
+    let megapixels = f64::from(side) * f64::from(side) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
+    if megapixels <= 0.0 {
+        return;
+    }
+    match sample_rate(|| renderer.measure_upload_ms(device, queue, side, side, PixelFormat::Nv12)) {
+        Ok((ms, range)) => {
+            gpu.upload_8bit_ms_per_megapixel = Some(ms / megapixels);
+            gpu.upload_8bit_spread_ms_per_megapixel = Some(range / megapixels);
+        }
+        Err(why) => tracing::warn!("8 bit upload cost not measured: {why}"),
+    }
+    match sample_rate(|| renderer.measure_upload_ms(device, queue, side, side, PixelFormat::P010)) {
+        Ok((ms, range)) => {
+            gpu.upload_10bit_ms_per_megapixel = Some(ms / megapixels);
+            gpu.upload_10bit_spread_ms_per_megapixel = Some(range / megapixels);
+        }
+        Err(why) => tracing::warn!("10 bit upload cost not measured: {why}"),
+    }
+    match sample_rate(|| {
+        renderer.measure_draw_ms(
+            device,
+            queue,
+            side,
+            side,
+            PixelFormat::P010,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }) {
+        Ok((ms, range)) => {
+            gpu.draw_ms_per_megapixel = Some(ms / megapixels);
+            gpu.draw_spread_ms_per_megapixel = Some(range / megapixels);
+        }
+        Err(why) => tracing::warn!("draw cost not measured: {why}"),
+    }
+}
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
@@ -343,7 +468,10 @@ pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
                 .as_ref()
                 .and_then(|d| d.pci_bus_id.as_deref())
                 .and_then(pci_bus_id),
-            cost: None,
+            decode_ms_per_frame: None,
+            decode_spread_ms: None,
+            decode_source: None,
+            cpu_share: Some(0.0),
         })
         .collect()
 }
@@ -439,7 +567,10 @@ pub fn software_decoders() -> Vec<DecoderCaps> {
                 bit_depths: depths,
                 native: Vec::new(),
                 pci_bus_id: None,
-                cost: None,
+                decode_ms_per_frame: None,
+                decode_spread_ms: None,
+                decode_source: None,
+                cpu_share: crate::media_decoder::decoder_cpu_share(),
             })
         })
         .collect()
@@ -573,6 +704,13 @@ mod tests {
                     Err("scripted refusal".into())
                 },
                 detile_ms_per_megapixel: None,
+                detile_spread_ms_per_megapixel: None,
+                upload_8bit_ms_per_megapixel: None,
+                upload_8bit_spread_ms_per_megapixel: None,
+                upload_10bit_ms_per_megapixel: None,
+                upload_10bit_spread_ms_per_megapixel: None,
+                draw_ms_per_megapixel: None,
+                draw_spread_ms_per_megapixel: None,
                 pci_bus_id: None,
             },
             display: DisplayModes {

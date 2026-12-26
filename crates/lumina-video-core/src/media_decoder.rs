@@ -28,6 +28,11 @@ pub fn decoder_options() -> DecoderOptions {
     }
 }
 
+pub fn decoder_cpu_share() -> Option<f64> {
+    let cores = std::thread::available_parallelism().ok()?.get();
+    Some(decoder_options().threads as f64 / cores as f64)
+}
+
 pub fn open_raw_decoder(
     providers: &MediaProviders,
     spec: &RawVideoSpec,
@@ -2497,7 +2502,8 @@ mod tests {
     const MOVES_A_CLOCK_NOT_A_STREAM: [&str; 1] = ["frame_scheduler::seek_at"];
     const SEEKS_THE_PLATFORMS_OWN_PLAYER: [&str; 1] = ["macos_video::select_subtitle_track"];
     const ASKED_FOR_BY_THE_CLI: [&str; 2] = ["probe::read_rate", "probe::check"];
-    const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 1] = ["ffmpeg_media::seek"];
+    const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 2] =
+        ["ffmpeg_media::seek", "probe::measure_software_decode"];
 
     #[test]
     fn no_action_on_a_live_stream_seeks_it() {

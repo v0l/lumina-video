@@ -416,17 +416,30 @@ fn plan_prints_the_estimate_and_its_source_for_every_decoder_candidate() {
     };
     let report = plan(clip.to_str().unwrap(), &masked()).expect("plan");
     let options = report.json["plan"]["options"].as_array().unwrap();
+    let threads = lumina_video_core::media_decoder::decoder_options().threads;
     let mut estimated = 0usize;
     for option in options {
         assert!(option.get("estimate_ms").is_some(), "{option}");
         assert!(option.get("estimate_source").is_some(), "{option}");
+        assert!(option.get("cpu_share").is_some(), "{option}");
         if option["stage"] == "decoder" && option["option"] == "software hevc" {
             let ms = option["estimate_ms"].as_f64().expect("software estimate");
             assert!(ms > 0.0, "{option}");
+            let stages = option["stages"].as_array().expect("stages");
+            let names: Vec<_> = stages
+                .iter()
+                .filter_map(|s| s["stage"].as_str())
+                .collect();
+            assert!(names.contains(&"decode"), "{option}");
+            assert!(names.contains(&"upload"), "{option}");
             assert!(
                 option["estimate_source"]
                     .as_str()
-                    .is_some_and(|s| s.contains("software decode")),
+                    .is_some_and(|s| s.contains(&format!("on {threads} threads"))),
+                "{option}"
+            );
+            assert!(
+                option["cpu_share"].as_f64().is_some_and(|s| s > 0.0),
                 "{option}"
             );
             estimated += 1;
@@ -435,7 +448,8 @@ fn plan_prints_the_estimate_and_its_source_for_every_decoder_candidate() {
     assert_eq!(estimated, 1, "{options:?}");
     let text = report.text();
     assert!(text.contains("estimate_ms: "), "{text}");
-    assert!(text.contains("software decode of "), "{text}");
+    assert!(text.contains("decode "), "{text}");
+    assert!(text.contains("upload "), "{text}");
     let _ = std::fs::remove_file(clip);
 }
 

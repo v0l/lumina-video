@@ -541,32 +541,26 @@ pub fn frame_ability(options: &ProbeOptions) -> Result<AudioAbility, String> {
     ))
 }
 
-const PER_CORE_DECODE_THREADS: usize = 1;
+const DECODE_PROBE_PASSES: usize = 2;
 
-fn measure_software_decode(
-    providers: &crate::media_backend::MediaProviders,
+struct SoftwareDecode {
+    ms_per_frame: f64,
+    spread_ms: f64,
+    frames: usize,
+    elapsed_ms: f64,
+    bound_ms: f64,
+    threads: usize,
+}
+
+fn keyframe_span(
     demuxer: &mut dyn crate::media_backend::Demuxer,
     stream: &crate::media_backend::StreamInfo,
-    depth: u8,
-) -> Result<crate::playback_plan::FrameCost, String> {
-    use crate::media_backend::{DecoderOptions, Receive};
-    let options = DecoderOptions {
-        threads: PER_CORE_DECODE_THREADS,
-    };
-    let mut decoder = providers
-        .software_video
-        .open(stream, options)
-        .map_err(|e| format!("open software decoder: {e}"))?;
-    demuxer
-        .set_active_streams(&[stream.index])
-        .map_err(|e| format!("select the video stream: {e}"))?;
-    let window_ms = crate::playback_plan::frame_interval_ms(stream.frame_rate.unwrap_or(0.0))
-        .unwrap_or(crate::playback_plan::MS_PER_SECOND);
-    let deadline = Instant::now()
-        + Duration::from_secs_f64(window_ms / crate::playback_plan::MS_PER_SECOND);
-    let mut decode_time = Duration::ZERO;
-    let mut decoded = 0usize;
-    while Instant::now() < deadline {
+    frame_interval_ms: Option<f64>,
+) -> Result<usize, String> {
+    let started = Instant::now();
+    let mut frames = 0usize;
+    let mut keyframes = 0usize;
+    loop {
         let packet = match demuxer.read() {
             Ok(Some(packet)) => packet,
             _ => break,
@@ -574,7 +568,59 @@ fn measure_software_decode(
         if packet.stream != stream.index {
             continue;
         }
-        let started = Instant::now();
+        frames += 1;
+        if packet.keyframe {
+            keyframes += 1;
+            if keyframes == 2 {
+                return Ok(frames - 1);
+            }
+        }
+        if let Some(interval) = frame_interval_ms {
+            let media_ms = frames as f64 * interval;
+            if started.elapsed().as_secs_f64() * crate::playback_plan::MS_PER_SECOND > media_ms {
+                return Ok(frames);
+            }
+        }
+    }
+    if frames == 0 {
+        return Err("the stream gave no video packet".into());
+    }
+    Ok(frames)
+}
+
+fn decode_pass(
+    providers: &crate::media_backend::MediaProviders,
+    demuxer: &mut dyn crate::media_backend::Demuxer,
+    stream: &crate::media_backend::StreamInfo,
+    threads: usize,
+    window_frames: usize,
+    bound_ms: f64,
+) -> Result<(f64, usize), String> {
+    use crate::media_backend::{DecoderOptions, Receive};
+    let mut decoder = providers
+        .software_video
+        .open(stream, DecoderOptions { threads })
+        .map_err(|e| format!("open software decoder: {e}"))?;
+    demuxer
+        .set_active_streams(&[stream.index])
+        .map_err(|e| format!("select the video stream: {e}"))?;
+    let started = Instant::now();
+    let mut decoded = 0usize;
+    let mut sent = 0usize;
+    while decoded < window_frames {
+        if started.elapsed().as_secs_f64() * crate::playback_plan::MS_PER_SECOND >= bound_ms
+            && decoded > 0
+        {
+            break;
+        }
+        let packet = match demuxer.read() {
+            Ok(Some(packet)) => packet,
+            _ => break,
+        };
+        if packet.stream != stream.index {
+            continue;
+        }
+        sent += 1;
         if decoder.send(&packet).is_err() {
             break;
         }
@@ -585,19 +631,57 @@ fn measure_software_decode(
                 Err(e) => return Err(format!("software decode: {e}")),
             }
         }
-        decode_time += started.elapsed();
     }
     if decoded == 0 {
-        return Err("the software decoder produced no frame".into());
+        return Err(format!(
+            "the software decoder produced no frame from {sent} packets in {bound_ms:.0} ms"
+        ));
     }
-    let ms_per_frame =
-        decode_time.as_secs_f64() * crate::playback_plan::MS_PER_SECOND / decoded as f64;
-    Ok(crate::playback_plan::FrameCost {
+    let elapsed_ms = started.elapsed().as_secs_f64() * crate::playback_plan::MS_PER_SECOND;
+    Ok((elapsed_ms, decoded))
+}
+
+fn measure_software_decode(
+    providers: &crate::media_backend::MediaProviders,
+    demuxer: &mut dyn crate::media_backend::Demuxer,
+    stream: &crate::media_backend::StreamInfo,
+) -> Result<SoftwareDecode, String> {
+    let threads = crate::media_decoder::decoder_options().threads;
+    if !demuxer.can_seek() {
+        return Err("the stream cannot seek, the probe does not read it ahead".into());
+    }
+    let interval = crate::playback_plan::frame_interval_ms(stream.frame_rate.unwrap_or(0.0));
+    let window_frames = keyframe_span(demuxer, stream, interval)?;
+    let bound_ms = match interval {
+        Some(interval) => window_frames as f64 * interval,
+        None => crate::playback_plan::MS_PER_SECOND,
+    };
+    let mut samples = Vec::new();
+    let mut frames = 0usize;
+    let mut elapsed = 0f64;
+    for pass in 0..DECODE_PROBE_PASSES {
+        demuxer
+            .seek(Duration::ZERO)
+            .map_err(|e| format!("rewind for pass {pass}: {e}"))?;
+        let (took_ms, decoded) =
+            decode_pass(providers, demuxer, stream, threads, window_frames, bound_ms)?;
+        samples.push(took_ms / decoded as f64);
+        frames += decoded;
+        elapsed += took_ms;
+    }
+    demuxer
+        .seek(Duration::ZERO)
+        .map_err(|e| format!("rewind after the probe: {e}"))?;
+    let ms_per_frame = samples.iter().sum::<f64>() / samples.len() as f64;
+    let spread_ms = samples.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v))
+        - samples.iter().fold(f64::INFINITY, |m, v| m.min(*v));
+    Ok(SoftwareDecode {
         ms_per_frame,
-        source: format!(
-            "software decode of {decoded} frames of {}x{} {} at {depth} bit on one core",
-            stream.width, stream.height, stream.codec
-        ),
+        spread_ms,
+        frames,
+        elapsed_ms: elapsed,
+        bound_ms: bound_ms * DECODE_PROBE_PASSES as f64,
+        threads,
     })
 }
 
@@ -620,24 +704,32 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         field_order: crate::ffmpeg_media::stream_field_order(s),
         colour: colour.clone().unwrap_or_default(),
     });
-    let software_cost = match (video_stream, &video) {
-        (Some(stream), Some(v)) => {
-            match measure_software_decode(&providers, &mut *demuxer, stream, v.colour.bit_depth.max(8)) {
-                Ok(cost) => {
-                    tracing::info!(
-                        "software decode estimate: {:.1} ms per frame ({})",
-                        cost.ms_per_frame,
-                        cost.source
-                    );
-                    Some(cost)
-                }
-                Err(why) => {
-                    tracing::warn!("software decode cost not measured: {why}");
-                    notes.push(format!("software decode cost not measured: {why}"));
-                    None
-                }
+    let software_decode = match (video_stream, &video) {
+        (Some(stream), Some(_)) => match measure_software_decode(&providers, &mut *demuxer, stream)
+        {
+            Ok(probe) => {
+                tracing::info!(
+                    frames = probe.frames,
+                    ms_per_frame = probe.ms_per_frame,
+                    spread_ms = probe.spread_ms,
+                    elapsed_ms = probe.elapsed_ms,
+                    bound_ms = probe.bound_ms,
+                    threads = probe.threads,
+                    "software decode measured: {:.1} ms per frame over {} frames in {:.0} ms of the {:.0} ms window bound on {} threads",
+                    probe.ms_per_frame,
+                    probe.frames,
+                    probe.elapsed_ms,
+                    probe.bound_ms,
+                    probe.threads
+                );
+                Some(probe)
             }
-        }
+            Err(why) => {
+                tracing::warn!("software decode cost not measured: {why}");
+                notes.push(format!("software decode cost not measured: {why}"));
+                None
+            }
+        },
         _ => None,
     };
     drop(demuxer);
@@ -658,12 +750,19 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let instance = wgpu::Instance::default();
     let (adapter, device, queue) =
         open_gpu(&instance, None, &options.selection).map_err(|e| format!("gpu: {e}"))?;
-    let gpu = crate::capabilities::gpu_caps_measured(&adapter, &device, &queue);
+    let mut gpu = crate::capabilities::gpu_caps_measured(&adapter, &device, &queue);
     let deinterlacer = match video.as_ref().filter(|v| v.field_order.interlaced()) {
         Some(v) => crate::capabilities::deinterlace_caps(&device, &queue, v.width, v.height),
         None => crate::capabilities::deinterlace_caps_unmeasured(&device),
     };
     let display = pick_display(options, video.as_ref(), &mut notes);
+    crate::capabilities::measure_route_rates(
+        &device,
+        &queue,
+        &mut gpu,
+        colour.as_ref(),
+        &display.caps,
+    );
     let FrameSink {
         sink,
         sink_unread,
@@ -688,12 +787,17 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
         }
     }
     let mut decoders = decoders;
-    if let (Some(cost), Some(v)) = (&software_cost, &video) {
+    if let (Some(probe), Some(v)) = (&software_decode, &video) {
         for d in decoders
             .iter_mut()
             .filter(|d| !d.hardware && d.codec.eq_ignore_ascii_case(&v.codec))
         {
-            d.cost = Some(cost.clone());
+            d.decode_ms_per_frame = Some(probe.ms_per_frame);
+            d.decode_spread_ms = Some(probe.spread_ms);
+            d.decode_source = Some(format!(
+                "wall time per frame on {} threads, the count playback uses, {} frames over {} passes in {:.0} ms of a {:.0} ms window",
+                probe.threads, probe.frames, DECODE_PROBE_PASSES, probe.elapsed_ms, probe.bound_ms
+            ));
         }
     }
     Ok(Probed {
@@ -738,25 +842,27 @@ fn deinterlace_json(d: crate::playback_plan::Deinterlace) -> Value {
 fn plan_json(p: &PlaybackPlan) -> Value {
     json!({
         "video": p.video.as_ref().map(|v| match v {
-            Ok(v) => json!({
-                "decoder": dec_json(&v.decoder),
-                "decoder_estimate_ms": match &v.decoder_cost {
-                    Some(cost) => json!(cost.ms_per_frame),
-                    None => json!(crate::playback_plan::COST_UNKNOWN),
-                },
-                "decoder_estimate_source": match &v.decoder_cost {
-                    Some(cost) => json!(cost.source),
-                    None => json!(crate::playback_plan::COST_UNKNOWN),
-                },
-                "over_frame_interval_ms": v.over_frame_interval_ms,
-                "frames": format!("{:?}", v.frames),
-                "deinterlace": deinterlace_json(v.deinterlace),
-                "planes": format!("{:?}", v.planes),
-                "texture_bit_depth": v.texture_bit_depth,
-                "colour_path": format!("{:?}", v.colour_path),
-                "render": format!("{:?}", v.render),
-                "refresh_mhz": v.refresh_mhz,
-            }),
+            Ok(v) => {
+                let mut video = json!({
+                    "decoder": dec_json(&v.decoder),
+                    "over_frame_interval_ms": v.over_frame_interval_ms,
+                    "frames": format!("{:?}", v.frames),
+                    "deinterlace": deinterlace_json(v.deinterlace),
+                    "planes": format!("{:?}", v.planes),
+                    "texture_bit_depth": v.texture_bit_depth,
+                    "colour_path": format!("{:?}", v.colour_path),
+                    "render": format!("{:?}", v.render),
+                    "refresh_mhz": v.refresh_mhz,
+                });
+                if let (Some(map), Value::Object(cost)) =
+                    (video.as_object_mut(), crate::report::cost_json(v.decoder_cost.as_ref()))
+                {
+                    for (k, value) in cost {
+                        map.insert(format!("decoder_{k}"), value);
+                    }
+                }
+                video
+            }
             Err(r) => json!({ "refused": { "stage": r.stage, "reason": r.reason } }),
         }),
         "audio": p.audio.as_ref().map(|a| match a {
@@ -769,19 +875,21 @@ fn plan_json(p: &PlaybackPlan) -> Value {
             }),
             Err(r) => json!({ "refused": { "stage": r.stage, "reason": r.reason } }),
         }),
-        "rejected": p.rejected.iter().map(|r| json!({
-            "stage": r.stage,
-            "option": r.option,
-            "reason": r.reason,
-            "estimate_ms": match &r.cost {
-                Some(cost) => json!(cost.ms_per_frame),
-                None => json!(crate::playback_plan::COST_UNKNOWN),
-            },
-            "estimate_source": match &r.cost {
-                Some(cost) => json!(cost.source),
-                None => json!(crate::playback_plan::COST_UNKNOWN),
-            },
-        })).collect::<Vec<_>>(),
+        "rejected": p.rejected.iter().map(|r| {
+            let mut entry = json!({
+                "stage": r.stage,
+                "option": r.option,
+                "reason": r.reason,
+            });
+            if let (Some(map), Value::Object(cost)) =
+                (entry.as_object_mut(), crate::report::cost_json(r.cost.as_ref()))
+            {
+                for (k, value) in cost {
+                    map.insert(k, value);
+                }
+            }
+            entry
+        }).collect::<Vec<_>>(),
         "options": options_json(&crate::playback_plan::options(p)),
     })
 }
@@ -876,9 +984,19 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
             "source": redact_credentials(source),
             "gpu": probed.inputs.gpu.name,
             "dmabuf_import": match &probed.inputs.gpu.dmabuf_import {
-                Ok(()) => json!({ "ok": true, "detile_ms_per_megapixel": probed.inputs.gpu.detile_ms_per_megapixel }),
+                Ok(()) => json!({
+                    "ok": true,
+                    "detile_ms_per_megapixel": probed.inputs.gpu.detile_ms_per_megapixel,
+                    "detile_spread_ms_per_megapixel": probed.inputs.gpu.detile_spread_ms_per_megapixel,
+                }),
                 Err(why) => json!({ "ok": false, "refusal": why }),
             },
+            "upload_8bit_ms_per_megapixel": probed.inputs.gpu.upload_8bit_ms_per_megapixel,
+            "upload_8bit_spread_ms_per_megapixel": probed.inputs.gpu.upload_8bit_spread_ms_per_megapixel,
+            "upload_10bit_ms_per_megapixel": probed.inputs.gpu.upload_10bit_ms_per_megapixel,
+            "upload_10bit_spread_ms_per_megapixel": probed.inputs.gpu.upload_10bit_spread_ms_per_megapixel,
+            "draw_ms_per_megapixel": probed.inputs.gpu.draw_ms_per_megapixel,
+            "draw_spread_ms_per_megapixel": probed.inputs.gpu.draw_spread_ms_per_megapixel,
             "plan": plan_json(&result),
             "notes": probed.notes,
         }),

@@ -305,6 +305,13 @@ fn frame_inputs(
             max_texture_dimension: 0,
             dmabuf_import: Ok(()),
             detile_ms_per_megapixel: None,
+            detile_spread_ms_per_megapixel: None,
+            upload_8bit_ms_per_megapixel: None,
+            upload_8bit_spread_ms_per_megapixel: None,
+            upload_10bit_ms_per_megapixel: None,
+            upload_10bit_spread_ms_per_megapixel: None,
+            draw_ms_per_megapixel: None,
+            draw_spread_ms_per_megapixel: None,
             pci_bus_id: None,
         },
         display: DisplayModes {
