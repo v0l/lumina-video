@@ -1,4 +1,4 @@
-use crate::colour::{ColourInfo, DisplayCaps, OutputEncoding, PlanStatus, ToneMap, Transfer, plan};
+use crate::colour::{plan, ColourInfo, DisplayCaps, OutputEncoding, PlanStatus, ToneMap, Transfer};
 
 const CTA_EXTENSION: u8 = 0x02;
 const EXTENDED_TAG: u8 = 7;
@@ -110,9 +110,11 @@ pub fn connector_output_name(connector: &str) -> String {
 }
 
 pub fn window_output_name(outputs: &[OutputNow], monitor: Option<&str>) -> Option<String> {
-    monitor
-        .map(str::to_string)
-        .or_else(|| output_of_window(outputs, None).and_then(|o| o.name.clone()))
+    match (monitor, outputs) {
+        (Some(m), _) => Some(m.to_string()),
+        (None, [only]) => only.name.clone(),
+        _ => None,
+    }
 }
 
 pub fn read_window_display_for(
@@ -120,11 +122,7 @@ pub fn read_window_display_for(
     monitor: Option<&str>,
     outputs: &[OutputNow],
 ) -> Option<(String, Option<EdidHdr>)> {
-    let name = window_output_name(outputs, monitor);
-    read_window_display(drm_dir, name.as_deref()).or_else(|| {
-        let picked = output_of_window(outputs, monitor)?.name.clone()?;
-        read_window_display(drm_dir, Some(&picked))
-    })
+    read_window_display(drm_dir, window_output_name(outputs, monitor).as_deref())
 }
 
 pub fn output_of_window<'a>(
@@ -677,6 +675,13 @@ mod tests {
         ];
         assert_eq!(read_window_display_for(&dir, None, &outputs), None);
         assert_eq!(window_output_name(&outputs, None), None);
+        let both_sdr = [outputs[0].clone(), {
+            let mut tv = outputs[1].clone();
+            tv.mode = OutputMode::Sdr;
+            tv
+        }];
+        assert_eq!(read_window_display_for(&dir, None, &both_sdr), None);
+        assert_eq!(window_output_name(&both_sdr, None), None);
         let named = read_window_display_for(&dir, Some("HDMI-A-1"), &outputs).unwrap();
         assert_eq!(named.0, "card1-HDMI-A-1");
         assert!(named.1.unwrap().eotf_pq);

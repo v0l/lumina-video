@@ -190,15 +190,27 @@ fn check_layer(
     Err(not_here("play check on a platform video layer"))
 }
 
-#[cfg(not(all(target_os = "linux", ffmpeg_backend, feature = "tv-pipeline")))]
+#[cfg(not(all(
+    target_os = "linux",
+    ffmpeg_backend,
+    any(feature = "hwmedia", feature = "tv-pipeline")
+)))]
 pub fn tv() -> Result<Report, String> {
     Err("play tv reads an LG TV's decoders and sound output, and this build is not for one".into())
 }
 
-#[cfg(all(target_os = "linux", ffmpeg_backend, feature = "tv-pipeline"))]
+#[cfg(all(
+    target_os = "linux",
+    ffmpeg_backend,
+    any(feature = "hwmedia", feature = "tv-pipeline")
+))]
 pub use tv_set::{tv, tv_report_of};
 
-#[cfg(all(target_os = "linux", ffmpeg_backend, feature = "tv-pipeline"))]
+#[cfg(all(
+    target_os = "linux",
+    ffmpeg_backend,
+    any(feature = "hwmedia", feature = "tv-pipeline")
+))]
 mod tv_set {
     use hwmedia::webos::device::{read_device, read_sound, sink_from};
     use hwmedia::webos::device::{DeviceReading, SoundReading};
