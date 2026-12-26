@@ -931,7 +931,7 @@ impl AudioThread {
         video_start_time: Option<Duration>,
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
-        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        passthrough: Option<crate::audio_passthrough::Bitstreaming>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     ) -> Option<Self> {
         Self::on_timeline(
@@ -952,7 +952,7 @@ impl AudioThread {
         video: VideoTimeline,
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
-        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        passthrough: Option<crate::audio_passthrough::Bitstreaming>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     ) -> Option<Self> {
         Self::spawn(url, video, media, caps, passthrough, buffer_policy, None)
@@ -1017,7 +1017,7 @@ impl AudioThread {
         video: VideoTimeline,
         media: Option<crate::media_info::MediaInfoHandle>,
         caps: crate::audio_passthrough::AudioOutputCaps,
-        passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+        passthrough: Option<crate::audio_passthrough::Bitstreaming>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
         prepared: Option<(Arc<AtomicBool>, Option<u32>)>,
     ) -> Option<Self> {
@@ -1045,43 +1045,55 @@ impl AudioThread {
                     .map_or(url_owned, |resolved| resolved.url),
                 None => url_owned,
             };
-            let resume = match passthrough {
-                Some(output) => match run_passthrough(
-                    &url_owned,
-                    &handle_clone,
-                    &command_rx,
-                    &stop,
-                    &caps,
-                    output,
-                ) {
-                    crate::audio_passthrough::PassthroughExit::Stop => return,
-                    crate::audio_passthrough::PassthroughExit::Pcm {
-                        track,
-                        position,
-                        speed,
-                        playing,
-                    } => Some(PcmResume {
-                        track,
-                        position,
-                        speed,
-                        playing,
-                    }),
-                },
-                None => None,
-            };
-            audio_thread_main(
-                url_owned,
-                handle_clone,
-                command_rx,
-                stop,
-                media,
-                PcmOutput {
-                    caps,
-                    buffer_policy,
-                    prepared: thread_prepared,
-                },
-                resume,
-            );
+            let mut from = None;
+            loop {
+                let (resume, tracks) = match &passthrough {
+                    Some(bitstream) => {
+                        use crate::audio_passthrough::PassthroughExit;
+                        let (exit, tracks) = run_passthrough(
+                            &url_owned,
+                            &handle_clone,
+                            &command_rx,
+                            &stop,
+                            media.as_ref(),
+                            bitstream,
+                            from,
+                        );
+                        match exit {
+                            PassthroughExit::Stop => return,
+                            PassthroughExit::Pcm(to) => (Some(to), tracks),
+                            PassthroughExit::Refused(why) => {
+                                tracing::info!("Audio is decoded to PCM: {why}");
+                                handle_clone.update_status(|s| s.bitstream_refusal = Some(why));
+                                (from, tracks)
+                            }
+                        }
+                    }
+                    None => (None, None),
+                };
+                let mut back = None;
+                audio_thread_main(
+                    url_owned.clone(),
+                    handle_clone.clone(),
+                    command_rx.clone(),
+                    stop.clone(),
+                    media.clone(),
+                    PcmOutput {
+                        caps: caps.clone(),
+                        buffer_policy: buffer_policy.clone(),
+                        prepared: thread_prepared.clone(),
+                    },
+                    PcmSpell {
+                        resume,
+                        tracks,
+                        back: &mut back,
+                    },
+                );
+                if back.is_none() {
+                    return;
+                }
+                from = back;
+            }
         });
 
         Some(Self {
@@ -1550,11 +1562,42 @@ fn publish_accepted_audio_track(
         target_os = "windows"
     )
 ))]
-struct PcmResume {
-    track: Option<u32>,
-    position: Duration,
-    speed: f32,
-    playing: bool,
+fn run_passthrough(
+    url: &str,
+    handle: &crate::audio::AudioHandle,
+    commands: &crossbeam_channel::Receiver<DecodeCommand>,
+    stop: &Arc<AtomicBool>,
+    media: Option<&crate::media_info::MediaInfoHandle>,
+    bitstream: &crate::audio_passthrough::Bitstreaming,
+    from: Option<crate::audio_passthrough::Handover>,
+) -> (
+    crate::audio_passthrough::PassthroughExit,
+    Option<crate::audio_passthrough::BitstreamTracks>,
+) {
+    let Some(providers) = crate::media_backend::default_providers() else {
+        return (
+            crate::audio_passthrough::PassthroughExit::Refused(
+                "this build has no media backend".into(),
+            ),
+            None,
+        );
+    };
+    let pcm_channels = if crate::audio_output::null_output() {
+        crate::packet_audio::OUTPUT_CHANNELS
+    } else {
+        crate::audio::AudioPlayer::device_max_channels().unwrap_or(2)
+    };
+    crate::audio_passthrough::PassthroughThread {
+        url,
+        providers: &providers,
+        bitstream,
+        pcm_channels: u32::from(pcm_channels),
+        handle,
+        commands,
+        stop,
+        media,
+    }
+    .run(from)
 }
 
 #[cfg(all(
@@ -1565,31 +1608,10 @@ struct PcmResume {
         target_os = "windows"
     )
 ))]
-fn run_passthrough(
-    url: &str,
-    handle: &crate::audio::AudioHandle,
-    commands: &crossbeam_channel::Receiver<DecodeCommand>,
-    stop: &Arc<AtomicBool>,
-    caps: &crate::audio_passthrough::AudioOutputCaps,
-    output: crate::audio_passthrough::PassthroughOutput,
-) -> crate::audio_passthrough::PassthroughExit {
-    let Some(providers) = crate::media_backend::default_providers() else {
-        return crate::audio_passthrough::PassthroughExit::Pcm {
-            track: None,
-            position: Duration::ZERO,
-            speed: 1.0,
-            playing: false,
-        };
-    };
-    crate::audio_passthrough::PassthroughThread {
-        url,
-        providers: &providers,
-        caps,
-        handle,
-        commands,
-        stop,
-    }
-    .run(output)
+struct PcmSpell<'a> {
+    resume: Option<crate::audio_passthrough::Handover>,
+    tracks: Option<crate::audio_passthrough::BitstreamTracks>,
+    back: &'a mut Option<crate::audio_passthrough::Handover>,
 }
 
 #[cfg(all(
@@ -1658,8 +1680,9 @@ fn audio_thread_main(
     stop_flag: Arc<AtomicBool>,
     media: Option<crate::media_info::MediaInfoHandle>,
     output: PcmOutput,
-    resume: Option<PcmResume>,
+    spell: PcmSpell,
 ) {
+    let resume = spell.resume;
     let PcmOutput {
         caps,
         buffer_policy,
@@ -1798,6 +1821,33 @@ fn audio_thread_main(
         ready.store(true, Ordering::Release);
     }
 
+    let mut track = resume
+        .and_then(|r| r.track)
+        .or(spell.tracks.as_ref().map(|t| t.opening))
+        .unwrap_or(0);
+    let mut speed = resume.map_or(1.0, |r| r.speed);
+    let mut back_to_bitstream = |cmd: &DecodeCommand, playing: bool| {
+        match cmd {
+            DecodeCommand::SelectAudio(t) => track = *t,
+            DecodeCommand::SetSpeed(s) => speed = *s,
+            _ => return false,
+        }
+        let passes = (speed - 1.0).abs() <= f32::EPSILON
+            && spell
+                .tracks
+                .as_ref()
+                .is_some_and(|t| t.refusal(track as usize).is_none());
+        if passes {
+            *spell.back = Some(crate::audio_passthrough::Handover {
+                track: Some(track),
+                position: handle.position_for_sync(),
+                speed,
+                playing,
+            });
+        }
+        passes
+    };
+
     loop {
         if stop_flag.load(Ordering::Acquire) {
             break;
@@ -1805,6 +1855,9 @@ fn audio_thread_main(
 
         // Process commands (non-blocking)
         while let Ok(cmd) = command_rx.try_recv() {
+            if back_to_bitstream(&cmd, state.playing) {
+                return;
+            }
             let result = process_audio_command(
                 cmd,
                 &mut player,
@@ -1830,6 +1883,9 @@ fn audio_thread_main(
                 Ok(cmd) => cmd,
                 Err(_) => continue,
             };
+            if back_to_bitstream(&cmd, state.playing) {
+                return;
+            }
             let result = process_audio_command(
                 cmd,
                 &mut player,

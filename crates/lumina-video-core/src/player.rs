@@ -151,15 +151,18 @@ pub struct CorePlayer {
     audio_output: crate::audio_passthrough::AudioOutputCaps,
     audio_preference: crate::audio_policy::OutputPreference,
     audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy,
-    #[cfg(all(
-        ffmpeg_backend,
-        any(
-            all(target_os = "linux", feature = "device-audio"),
-            target_os = "macos",
-            target_os = "windows"
-        )
-    ))]
-    passthrough: Option<crate::audio_passthrough::PassthroughOutput>,
+    #[cfg_attr(
+        not(all(
+            ffmpeg_backend,
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
+        )),
+        allow(dead_code)
+    )]
+    bitstream_output: Option<crate::audio_passthrough::BitstreamOutput>,
     /// Whether the player has completed initialization
     initialized: bool,
     /// The URL being played
@@ -216,15 +219,7 @@ impl CorePlayer {
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
-            #[cfg(all(
-                ffmpeg_backend,
-                any(
-                    all(target_os = "linux", feature = "device-audio"),
-                    target_os = "macos",
-                    target_os = "windows"
-                )
-            ))]
-            passthrough: None,
+            bitstream_output: None,
             initialized: false,
             url: url.into(),
             variant_height: None,
@@ -287,15 +282,7 @@ impl CorePlayer {
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
-            #[cfg(all(
-                ffmpeg_backend,
-                any(
-                    all(target_os = "linux", feature = "device-audio"),
-                    target_os = "macos",
-                    target_os = "windows"
-                )
-            ))]
-            passthrough: None,
+            bitstream_output: None,
             initialized: true,
             url: url.into(),
             variant_height: None,
@@ -323,6 +310,10 @@ impl CorePlayer {
         self.audio_buffer_policy = policy;
     }
 
+    pub fn set_bitstream_output(&mut self, output: crate::audio_passthrough::BitstreamOutput) {
+        self.bitstream_output = Some(output);
+    }
+
     #[cfg(all(
         ffmpeg_backend,
         any(
@@ -331,13 +322,13 @@ impl CorePlayer {
             target_os = "windows"
         )
     ))]
-    pub fn set_passthrough_output(
-        &mut self,
-        caps: crate::audio_passthrough::AudioOutputCaps,
-        output: crate::audio_passthrough::PassthroughOutput,
-    ) {
-        self.audio_output = caps;
-        self.passthrough = Some(output);
+    fn bitstreaming(&self) -> Option<crate::audio_passthrough::Bitstreaming> {
+        self.bitstream_output
+            .clone()
+            .map(|output| crate::audio_passthrough::Bitstreaming {
+                output,
+                preference: self.audio_preference,
+            })
     }
 
     pub fn audio_output(&self) -> &crate::audio_passthrough::AudioOutputCaps {
@@ -365,7 +356,7 @@ impl CorePlayer {
             },
             self.media_info.clone(),
             self.audio_output.clone(),
-            self.passthrough.take(),
+            self.bitstreaming(),
             self.audio_buffer_policy.clone(),
         ) else {
             return false;
@@ -642,7 +633,7 @@ impl CorePlayer {
                         },
                         self.media_info.clone(),
                         self.audio_output.clone(),
-                        self.passthrough.take(),
+                        self.bitstreaming(),
                         self.audio_buffer_policy.clone(),
                     ) {
                         transfer_gain(&self.audio_handle, &audio_thread.handle());

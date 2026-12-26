@@ -159,6 +159,7 @@ pub struct AudioStatus {
     pub source_channels: u32,
     pub bitrate: Option<u32>,
     pub stream_end: Option<AudioStreamEnd>,
+    pub bitstream_refusal: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

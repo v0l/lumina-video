@@ -1,5 +1,7 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod bitstream;
+#[cfg(not(target_arch = "wasm32"))]
+mod device;
 pub mod framing;
 mod iec61937;
 mod sink_report;
@@ -13,12 +15,16 @@ mod thread;
     ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
-pub use thread::{PassthroughExit, PassthroughOutput, PassthroughThread};
+pub use thread::{Handover, PassthroughExit, PassthroughThread};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use bitstream::{
     source_of, BitstreamReader, CompressedFrame, PassthroughError, PassthroughPlayer,
     PassthroughSink, Pump, SinkError, CODEC_CHANGE_PAUSE, SEEK_PAUSE,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use device::{
+    player_caps, BitstreamDevice, BitstreamOutput, BitstreamTracks, Bitstreaming, PREFERS_PCM,
 };
 pub use framing::FramingError;
 pub use hwmedia::sink::{

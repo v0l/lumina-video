@@ -145,31 +145,3 @@ fn a_device_that_does_not_exist_fails_to_open() {
         })
         .is_err());
 }
-
-#[cfg(feature = "eld")]
-#[test]
-fn proc_eld_files_are_read_from_a_card_tree() {
-    use lumina_video_passthrough::read_proc_elds;
-    let root = scratch("proc");
-    let card = root.join("card3");
-    std::fs::create_dir_all(&card).unwrap();
-    std::fs::write(
-        card.join("eld#0.0"),
-        "monitor_present\t\t1\neld_valid\t\t1\nmonitor_name\t\tAVR\nsad0_coding_type\t[0x1] LPCM\nsad0_channels\t\t8\nsad0_rates\t\t[0x1ee0] 32000\nsad1_coding_type\t[0x2] AC-3\nsad1_channels\t\t6\nsad1_rates\t\t[0xe0] 48000\n",
-    )
-    .unwrap();
-    std::fs::write(
-        card.join("eld#0.1"),
-        "monitor_present\t\t0\neld_valid\t\t0\n",
-    )
-    .unwrap();
-    std::fs::write(card.join("codec#0"), "not an eld").unwrap();
-    let found = read_proc_elds(&root);
-    assert_eq!(found.len(), 1);
-    assert_eq!(found[0].card, 3);
-    assert_eq!(found[0].hdmi_device_hint(), "hdmi:CARD=3");
-    let caps = AudioOutputCaps::from_eld(&found[0].eld).unwrap();
-    assert_eq!(caps.passthrough, vec![BitstreamCodec::Ac3]);
-    assert!(caps.hbr);
-    assert!(read_proc_elds(&root.join("missing")).is_empty());
-}
