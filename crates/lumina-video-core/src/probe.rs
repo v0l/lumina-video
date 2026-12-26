@@ -1169,13 +1169,13 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     }));
     let hardware_disabled =
         options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware);
-    if options.software {
-        std::env::set_var("LUMINA_VIDEO_BACKEND", "ffmpeg");
-    }
     #[cfg(device_audio_backend)]
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    if options.software {
+        player.pin_decoder(crate::decode_open::Pin::Software);
+    }
     if let Some(frames) = options.probe.null_audio_frames {
         player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
             crate::audio_buffer::BufferChoice::Fixed(frames),
