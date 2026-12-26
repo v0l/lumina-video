@@ -59,7 +59,7 @@ pub const CUDA_DEVICE: &str = "CudaDevice";
 pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
 
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
-const MS_PER_SECOND: f64 = 1000.0;
+pub const MS_PER_SECOND: f64 = 1000.0;
 
 pub fn detile_cost(
     decoder: &DecoderCaps,
@@ -457,9 +457,8 @@ fn decoder_option_reason(v: &VideoPlan) -> String {
         reason = format!("{reason}, {}", cost.text());
     }
     if let Some(over) = v.over_frame_interval_ms {
-        reason = format!(
-            "{reason}, over the frame interval by {over:.1} ms, frames will be dropped"
-        );
+        reason =
+            format!("{reason}, over the frame interval by {over:.1} ms, frames will be dropped");
     }
     reason
 }
@@ -468,11 +467,7 @@ pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
     let mut out = Vec::new();
     match &plan.video {
         Some(Ok(v)) => {
-            let mut option = chosen(
-                "decoder",
-                v.decoder.name.clone(),
-                decoder_option_reason(v),
-            );
+            let mut option = chosen("decoder", v.decoder.name.clone(), decoder_option_reason(v));
             option.cost = v.decoder_cost.clone();
             out.push(option);
             out.push(chosen(

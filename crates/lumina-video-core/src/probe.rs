@@ -561,8 +561,9 @@ fn measure_software_decode(
         .set_active_streams(&[stream.index])
         .map_err(|e| format!("select the video stream: {e}"))?;
     let window_ms = crate::playback_plan::frame_interval_ms(stream.frame_rate.unwrap_or(0.0))
-        .unwrap_or(1000.0);
-    let deadline = Instant::now() + Duration::from_secs_f64(window_ms / 1000.0);
+        .unwrap_or(crate::playback_plan::MS_PER_SECOND);
+    let deadline = Instant::now()
+        + Duration::from_secs_f64(window_ms / crate::playback_plan::MS_PER_SECOND);
     let mut decode_time = Duration::ZERO;
     let mut decoded = 0usize;
     while Instant::now() < deadline {
@@ -589,7 +590,8 @@ fn measure_software_decode(
     if decoded == 0 {
         return Err("the software decoder produced no frame".into());
     }
-    let ms_per_frame = decode_time.as_secs_f64() * 1000.0 / decoded as f64;
+    let ms_per_frame =
+        decode_time.as_secs_f64() * crate::playback_plan::MS_PER_SECOND / decoded as f64;
     Ok(crate::playback_plan::FrameCost {
         ms_per_frame,
         source: format!(

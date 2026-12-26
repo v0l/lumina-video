@@ -489,7 +489,7 @@ fn assert_cheapest_chosen(
             .video_decoders
             .iter()
             .filter(playable)
-            .any(|d| is_chosen(d)),
+            .any(is_chosen),
         "{label}: the chosen decoder is not playable"
     );
     match &video.decoder_cost {
@@ -526,6 +526,70 @@ fn assert_cheapest_chosen(
     }
 }
 
+fn cost_cell(
+    v: &VideoSource,
+    detile: Option<f64>,
+    software: Option<f64>,
+    hardware: bool,
+    import: Result<(), String>,
+) -> PlaybackInputs {
+    let mut inputs = base(Some(v.clone()));
+    inputs.gpu.detile_ms_per_megapixel = detile;
+    inputs.gpu.dmabuf_import = import;
+    inputs.gpu.max_texture_dimension = 16384;
+    inputs.video_decoders.clear();
+    if hardware {
+        let mut hw = decoder(&format!("hw {}", v.codec), true, &v.codec, &[8, 10], 8192);
+        hw.native = vec!["DmaBuf".into()];
+        inputs.video_decoders.push(hw);
+    }
+    let mut sw = decoder("software dec", false, &v.codec, &[8, 10], 16384);
+    sw.cost = software.map(|ms| FrameCost {
+        ms_per_frame: ms,
+        source: "measured on this machine".into(),
+    });
+    inputs.video_decoders.push(sw);
+    inputs
+}
+
+fn assert_cost_cell(inputs: &PlaybackInputs, v: &VideoSource, depth: u8, label: &str) {
+    let planned = plan(inputs, &[]);
+    match planned.video.as_ref().expect(label) {
+        Ok(video) => {
+            assert_cheapest_chosen(inputs, v, depth, video, label);
+            let listed = options(&planned);
+            let decoders: Vec<_> = listed.iter().filter(|o| o.stage == "decoder").collect();
+            for o in &decoders {
+                if o.state == OptionState::Refused {
+                    assert!(!o.reason.is_empty(), "{label}: {o:?}");
+                }
+            }
+            let chosen = decoders
+                .iter()
+                .find(|o| o.state == OptionState::Chosen)
+                .expect(label);
+            assert_eq!(chosen.cost, video.decoder_cost, "{label}");
+            if video.decoder_cost.is_some() {
+                assert!(
+                    chosen.reason.contains("ms per frame"),
+                    "{label}: {}",
+                    chosen.reason
+                );
+            }
+        }
+        Err(r) => {
+            assert!(!r.reason.is_empty(), "{label}");
+            assert!(
+                inputs.video_decoders.iter().all(|d| d
+                    .refusal_for(&v.codec, depth, v.width, v.height)
+                    .is_some()),
+                "{label}: refused {}",
+                r.reason
+            );
+        }
+    }
+}
+
 #[test]
 fn every_cost_cell_chooses_the_cheapest_playable_route_or_refuses_with_a_reason() {
     let mut cells = 0usize;
@@ -550,62 +614,12 @@ fn every_cost_cell_chooses_the_cheapest_playable_route_or_refuses_with_a_reason(
                                         field_order: FieldOrder::Progressive,
                                         colour,
                                     };
-                                    let mut inputs = base(Some(v.clone()));
-                                    inputs.gpu.detile_ms_per_megapixel = detile;
-                                    inputs.gpu.dmabuf_import = import.clone();
-                                    inputs.gpu.max_texture_dimension = 16384;
-                                    inputs.video_decoders.clear();
-                                    if hardware {
-                                        let mut hw = decoder(
-                                            &format!("hw {codec}"),
-                                            true,
-                                            codec,
-                                            &[8, 10],
-                                            8192,
-                                        );
-                                        hw.native = vec!["DmaBuf".into()];
-                                        inputs.video_decoders.push(hw);
-                                    }
-                                    let mut sw =
-                                        decoder("software dec", false, codec, &[8, 10], 16384);
-                                    sw.cost = software.map(|ms| FrameCost {
-                                        ms_per_frame: ms,
-                                        source: "measured on this machine".into(),
-                                    });
-                                    inputs.video_decoders.push(sw);
                                     let label = format!(
                                         "detile={detile:?} software={software:?} hardware={hardware} import={import:?} {codec} {depth} bit {width}x{height} at {frame_rate}"
                                     );
-                                    let planned = plan(&inputs, &[]);
-                                    match planned.video.as_ref().expect(&label) {
-                                        Ok(video) => {
-                                            assert_cheapest_chosen(&inputs, &v, depth, video, &label);
-                                            let listed = options(&planned);
-                                            for o in listed.iter().filter(|o| o.stage == "decoder") {
-                                                if o.state == OptionState::Refused {
-                                                    assert!(!o.reason.is_empty(), "{label}: {o:?}");
-                                                }
-                                            }
-                                            let chosen = listed
-                                                .iter()
-                                                .find(|o| o.stage == "decoder" && o.state == OptionState::Chosen)
-                                                .expect(&label);
-                                            assert_eq!(chosen.cost, video.decoder_cost, "{label}");
-                                            if video.decoder_cost.is_some() {
-                                                assert!(chosen.reason.contains("ms per frame"), "{label}: {}", chosen.reason);
-                                            }
-                                        }
-                                        Err(r) => {
-                                            assert!(!r.reason.is_empty(), "{label}");
-                                            assert!(
-                                                inputs.video_decoders.iter().all(|d| d
-                                                    .refusal_for(&v.codec, depth, v.width, v.height)
-                                                    .is_some()),
-                                                "{label}: refused {}",
-                                                r.reason
-                                            );
-                                        }
-                                    }
+                                    let inputs =
+                                        cost_cell(&v, detile, software, hardware, import.clone());
+                                    assert_cost_cell(&inputs, &v, depth, &label);
                                 }
                             }
                         }
