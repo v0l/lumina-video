@@ -473,6 +473,7 @@ pub struct PlaybackInputs {
     pub deinterlacer: DeinterlaceCaps,
     pub passthrough_routes: Vec<PassthroughRoute>,
     pub player_output: Option<AudioOutputCaps>,
+    pub decoder_override: Option<DecoderOverride>,
 }
 
 pub struct AudioStage<'a> {
@@ -487,6 +488,17 @@ pub struct AudioStage<'a> {
 }
 
 impl PlaybackInputs {
+    pub fn decoder_candidates<'a>(&'a self, removed: &'a [String]) -> Option<DecoderCandidates<'a>> {
+        let source = self.video.as_ref()?;
+        Some(DecoderCandidates {
+            need: DecoderNeed::of(source),
+            gpu: &self.gpu,
+            decoders: &self.video_decoders,
+            request: self.decoder_override,
+            removed,
+        })
+    }
+
     fn audio_stage(&self) -> AudioStage<'_> {
         AudioStage {
             decoders: &self.audio_decoders,
@@ -525,6 +537,7 @@ pub struct Refusal {
 pub struct VideoPlan {
     pub decoder: DecoderCaps,
     pub decoder_cost: Option<RouteCost>,
+    pub decoder_request: Option<DecoderOverride>,
     pub over_frame_interval_ms: Option<f64>,
     pub frames: FrameRoute,
     pub deinterlace: Deinterlace,
@@ -580,6 +593,67 @@ pub struct PlanOption {
 pub const RANKED_BELOW: &str = "ranked below the chosen route";
 pub const BETTER_DECODER: &str = "a better ranked decoder was chosen";
 pub const COST_UNKNOWN: &str = "unknown";
+pub const SOFTWARE_REQUESTED: &str = "software requested";
+pub const HARDWARE_REQUESTED: &str = "hardware requested";
+pub const HARDWARE_DECODE_OFF: &str = "hardware decode is off for this play";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderOverride {
+    Software,
+    Hardware,
+    HardwareDisabled,
+}
+
+impl DecoderOverride {
+    pub fn reason(self) -> &'static str {
+        match self {
+            DecoderOverride::Software => SOFTWARE_REQUESTED,
+            DecoderOverride::Hardware => HARDWARE_REQUESTED,
+            DecoderOverride::HardwareDisabled => HARDWARE_DECODE_OFF,
+        }
+    }
+
+    pub fn keeps(self, hardware: bool) -> bool {
+        match self {
+            DecoderOverride::Software | DecoderOverride::HardwareDisabled => !hardware,
+            DecoderOverride::Hardware => hardware,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoderNeed {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u8,
+}
+
+impl DecoderNeed {
+    pub fn of(source: &VideoSource) -> DecoderNeed {
+        DecoderNeed {
+            codec: source.codec.clone(),
+            width: source.width,
+            height: source.height,
+            depth: source.colour.bit_depth.max(8),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedDecoder {
+    pub index: usize,
+    pub decoder: DecoderCaps,
+    pub cost: Option<RouteCost>,
+}
+
+pub struct DecoderCandidates<'a> {
+    pub need: DecoderNeed,
+    pub gpu: &'a GpuCaps,
+    pub decoders: &'a [DecoderCaps],
+    pub request: Option<DecoderOverride>,
+    pub removed: &'a [String],
+}
 
 pub fn audio_route_name(c: &Candidate) -> String {
     format!(
@@ -606,6 +680,9 @@ fn decoder_option_reason(v: &VideoPlan) -> String {
     } else {
         "software decoder".to_string()
     };
+    if let Some(request) = v.decoder_request {
+        reason = format!("{reason}, {}", request.reason());
+    }
     if let Some(cost) = &v.decoder_cost {
         reason = format!("{reason}, {}", cost.text());
     }
@@ -861,7 +938,23 @@ fn plan_video(
 ) -> Result<VideoPlan, Refusal> {
     let depth = v.colour.bit_depth.max(8);
     rejected.extend(inputs.decoders_not_offered.iter().cloned());
-    let (decoder, decoder_cost) = pick_decoder(v, depth, inputs, removed, rejected)?;
+    let candidates = DecoderCandidates {
+        need: DecoderNeed::of(v),
+        gpu: &inputs.gpu,
+        decoders: &inputs.video_decoders,
+        request: inputs.decoder_override,
+        removed,
+    };
+    let Some(first) = rank_decoders(&candidates, rejected).into_iter().next() else {
+        return Err(Refusal {
+            stage: "decoder",
+            reason: format!(
+                "no decoder offers {} at {depth} bit {}x{}",
+                v.codec, v.width, v.height
+            ),
+        });
+    };
+    let (decoder, decoder_cost) = (first.decoder, first.cost);
     let over_frame_interval_ms = decoder_cost
         .as_ref()
         .zip(frame_interval_ms(v.frame_rate))
@@ -917,6 +1010,7 @@ fn plan_video(
     Ok(VideoPlan {
         decoder,
         decoder_cost,
+        decoder_request: inputs.decoder_override,
         over_frame_interval_ms,
         frames,
         deinterlace,
@@ -999,34 +1093,41 @@ fn outranks(candidate: &RouteCost, incumbent: &RouteCost) -> bool {
     }
 }
 
-fn pick_decoder(
-    v: &VideoSource,
-    depth: u8,
-    inputs: &PlaybackInputs,
-    removed: &[String],
+pub fn rank_decoders(
+    candidates: &DecoderCandidates<'_>,
     rejected: &mut Vec<Rejected>,
-) -> Result<(DecoderCaps, Option<RouteCost>), Refusal> {
-    let renderer = inputs.gpu.pci_bus_id.as_deref();
-    let mut ranked: Vec<&DecoderCaps> = inputs.video_decoders.iter().collect();
-    ranked.sort_by_key(|d| {
+) -> Vec<RankedDecoder> {
+    let DecoderCandidates {
+        need,
+        gpu,
+        decoders,
+        request,
+        removed,
+    } = candidates;
+    let request = *request;
+    let renderer = gpu.pci_bus_id.as_deref();
+    let mut ranked: Vec<(usize, &DecoderCaps)> = decoders.iter().enumerate().collect();
+    ranked.sort_by_key(|(_, d)| {
         (
             !d.hardware,
             on_another_gpu(d.pci_bus_id.as_deref(), renderer),
         )
     });
     let option_name = |d: &DecoderCaps| {
-        let twins = inputs.video_decoders.iter().filter(|o| o.name == d.name);
+        let twins = decoders.iter().filter(|o| o.name == d.name);
         match d.pci_bus_id.as_deref().filter(|_| twins.count() > 1) {
             Some(pci) => format!("{} on {pci}", d.name),
             None => d.name.clone(),
         }
     };
-    let mut playable: Vec<(&DecoderCaps, Option<RouteCost>)> = Vec::new();
-    for d in ranked {
+    let mut playable: Vec<(usize, &DecoderCaps, Option<RouteCost>)> = Vec::new();
+    for (index, d) in ranked {
         let refusal = if removed.contains(&d.name) {
             Some("failed at open, removed from the plan".to_string())
+        } else if request.is_some_and(|r| !r.keeps(d.hardware)) {
+            request.map(|r| r.reason().to_string())
         } else {
-            d.refusal_for(&v.codec, depth, v.width, v.height)
+            d.refusal_for(&need.codec, need.depth, need.width, need.height)
         };
         match refusal {
             Some(reason) => rejected.push(Rejected {
@@ -1036,60 +1137,63 @@ fn pick_decoder(
                 cost: None,
             }),
             None => playable.push((
+                index,
                 d,
-                candidate_cost(d, v.width, v.height, depth, &inputs.gpu),
+                candidate_cost(d, need.width, need.height, need.depth, gpu),
             )),
         }
     }
-    let mut winner = 0usize;
-    for (index, (_, cost)) in playable.iter().enumerate().skip(1) {
-        let best = playable.get(winner).and_then(|(_, best)| best.as_ref());
-        let higher = match (best, cost.as_ref()) {
-            (Some(best), Some(cost)) => outranks(cost, best),
-            _ => false,
-        };
-        if higher {
-            winner = index;
+    let mut order: Vec<RankedDecoder> = Vec::new();
+    let mut left = playable;
+    while !left.is_empty() {
+        let mut winner = 0usize;
+        for (index, (_, _, cost)) in left.iter().enumerate().skip(1) {
+            let best = left.get(winner).and_then(|(_, _, best)| best.as_ref());
+            if let (Some(best), Some(cost)) = (best, cost.as_ref()) {
+                if outranks(cost, best) {
+                    winner = index;
+                }
+            }
         }
-    }
-    let Some((decoder, cost)) = playable.get(winner) else {
-        return Err(Refusal {
-            stage: "decoder",
-            reason: format!(
-                "no decoder offers {} at {depth} bit {}x{}",
-                v.codec, v.width, v.height
-            ),
+        let (index, decoder, cost) = left.remove(winner);
+        order.push(RankedDecoder {
+            index,
+            decoder: decoder.clone(),
+            cost,
         });
+    }
+    let winner = match order.first() {
+        Some(w) => (w.decoder.clone(), w.cost.clone()),
+        None => return order,
     };
-    for (index, (d, own)) in playable.iter().enumerate() {
-        if index == winner {
-            continue;
-        }
-        let reason = match (cost.as_ref(), own.as_ref()) {
+    for other in order.iter().skip(1) {
+        let reason = match (winner.1.as_ref(), other.cost.as_ref()) {
             (Some(winner_cost), Some(own_cost)) => format!(
                 "{RANKED_BELOW}: {} estimates {}; this route estimates {}",
-                decoder.name,
+                winner.0.name,
                 winner_cost.text(),
                 own_cost.text()
             ),
             (Some(winner_cost), None) => format!(
                 "{RANKED_BELOW}: {} estimates {}; this route's estimate is {COST_UNKNOWN}",
-                decoder.name,
+                winner.0.name,
                 winner_cost.text()
             ),
-            _ => match other_gpu_reason(d.pci_bus_id.as_deref(), renderer).filter(|_| d.hardware) {
+            _ => match other_gpu_reason(other.decoder.pci_bus_id.as_deref(), renderer)
+                .filter(|_| other.decoder.hardware)
+            {
                 Some(why) => format!("{BETTER_DECODER}: {why}"),
                 None => BETTER_DECODER.to_string(),
             },
         };
         rejected.push(Rejected {
             stage: "decoder",
-            option: option_name(d),
+            option: option_name(&other.decoder),
             reason,
-            cost: own.clone(),
+            cost: other.cost.clone(),
         });
     }
-    Ok(((*decoder).clone(), cost.clone()))
+    order
 }
 
 fn pick_refresh(fps: f32, modes: &[u32], rejected: &mut Vec<Rejected>) -> Option<u32> {

@@ -817,6 +817,7 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
             deinterlacer,
             passthrough_routes,
             player_output: Some(player),
+            decoder_override: options.decoder_override,
         },
         colour,
         notes,

@@ -329,6 +329,7 @@ fn frame_inputs(
         deinterlacer: Default::default(),
         passthrough_routes: sink.routes.clone(),
         player_output: Some(sink.player.clone()),
+        decoder_override: None,
     }
 }
 

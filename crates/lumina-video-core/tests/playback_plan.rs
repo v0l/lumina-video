@@ -211,6 +211,7 @@ fn base(video: Option<VideoSource>) -> PlaybackInputs {
         },
         passthrough_routes: vec![],
         player_output: None,
+        decoder_override: None,
     }
 }
 

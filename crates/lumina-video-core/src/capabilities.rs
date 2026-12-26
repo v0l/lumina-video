@@ -733,6 +733,7 @@ mod tests {
             deinterlacer: Default::default(),
             passthrough_routes: vec![],
             player_output: None,
+            decoder_override: None,
         }
     }
 

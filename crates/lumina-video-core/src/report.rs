@@ -31,6 +31,7 @@ pub struct ProbeOptions {
     pub output_size: Option<(u32, u32)>,
     pub field_route: Option<crate::gpu_video::FieldRoute>,
     pub null_audio_frames: Option<u32>,
+    pub decoder_override: Option<crate::playback_plan::DecoderOverride>,
 }
 
 #[derive(Debug, Clone)]
