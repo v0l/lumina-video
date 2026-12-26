@@ -2,7 +2,7 @@
 
 use lumina_video_core::gpu_video::ColorParams;
 use lumina_video_core::hdr_colours::{
-    PEAK_NITS, colours, cpu_codes, render_codes, solid_frame, tone,
+    colours, cpu_codes, render_codes, solid_frame, tone, PEAK_NITS,
 };
 
 fn device() -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {

@@ -10,7 +10,7 @@ use lumina_video_core::probe::{
     read_rate, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|read SOURCE|measure-audio|dmabuf-probe [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it.";
+const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|read SOURCE|measure-audio|dmabuf-probe|hdr-colours [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it. hdr-colours draws red, green, blue and white as NV12 and P010 through the renderer into an Rgb10a2Unorm Bt2100Pq target and prints the 10 bit codes against the CPU reference, exiting 1 when one differs by more than 2 codes.";
 
 struct Parsed {
     command: String,
@@ -38,7 +38,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let command = it.next().ok_or(USAGE)?.clone();
     if !matches!(
         command.as_str(),
-        "caps" | "passthrough" | "plan" | "check" | "read" | "measure-audio" | "dmabuf-probe"
+        "caps"
+            | "passthrough"
+            | "plan"
+            | "check"
+            | "read"
+            | "measure-audio"
+            | "dmabuf-probe"
+            | "hdr-colours"
     ) {
         return Err(USAGE.into());
     }
@@ -165,7 +172,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     if !matches!(
         p.command.as_str(),
-        "caps" | "passthrough" | "measure-audio" | "dmabuf-probe"
+        "caps" | "passthrough" | "measure-audio" | "dmabuf-probe" | "hdr-colours"
     ) && p.source.is_none()
     {
         return Err(USAGE.into());
@@ -266,6 +273,7 @@ fn run(p: Parsed) -> ExitCode {
         "plan" => plan(&source, &probe),
         "read" => read_rate(&source, p.start_secs as u64, p.seconds),
         "dmabuf-probe" => dmabuf_probe(&probe),
+        "hdr-colours" => lumina_video_core::hdr_colours::probe(&probe),
         _ => check(
             &source,
             &CheckOptions {
@@ -286,7 +294,11 @@ fn run(p: Parsed) -> ExitCode {
         }
         Ok(r) => {
             print(&r, p.json);
-            ExitCode::SUCCESS
+            if p.command == "hdr-colours" && r.json["ok"] != serde_json::Value::Bool(true) {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
         Err(e) => {
             let e = redact_credentials(&e);

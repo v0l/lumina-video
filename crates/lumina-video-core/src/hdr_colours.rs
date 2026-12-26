@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::colour::{OutputEncoding, Transfer};
 use crate::gpu_video::{ColorParams, VideoRenderer};
