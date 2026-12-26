@@ -394,7 +394,14 @@ fn caps_reports_every_section_and_what_could_not_be_read() {
     lavapipe();
     let report = caps(&masked());
     let j = &report.json;
-    for key in ["gpus", "video_decoders", "displays", "audio", "unread"] {
+    for key in [
+        "gpus",
+        "video_decoders",
+        "displays",
+        "colour_pipelines",
+        "audio",
+        "unread",
+    ] {
         assert!(j.get(key).is_some(), "{key} missing: {j}");
     }
     let gpus = j["gpus"].as_array().unwrap();
