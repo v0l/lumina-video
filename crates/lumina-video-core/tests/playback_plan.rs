@@ -499,7 +499,10 @@ fn assert_cheapest_chosen(
         assert!(video.decoder_cost.is_none(), "{label}");
         return;
     }
-    let playable = |d: &&DecoderCaps| d.refusal_for(&v.codec, depth, v.width, v.height).is_none();
+    let playable = |d: &&DecoderCaps| {
+        d.refusal_for(&v.codec, Some(depth), v.width, v.height)
+            .is_none()
+    };
     let is_chosen = |d: &DecoderCaps| d.name == video.decoder.name;
     let elsewhere: Vec<(&DecoderCaps, Option<RouteCost>)> = inputs
         .video_decoders
@@ -730,10 +733,9 @@ fn assert_cost_cell(inputs: &PlaybackInputs, v: &VideoSource, depth: u8, label: 
         Err(r) => {
             assert!(!r.reason.is_empty(), "{label}");
             assert!(
-                inputs
-                    .video_decoders
-                    .iter()
-                    .all(|d| d.refusal_for(&v.codec, depth, v.width, v.height).is_some()),
+                inputs.video_decoders.iter().all(|d| d
+                    .refusal_for(&v.codec, Some(depth), v.width, v.height)
+                    .is_some()),
                 "{label}: refused {}",
                 r.reason
             );
@@ -1962,6 +1964,33 @@ fn a_slow_de_tile_still_plans_the_hardware_decoder_when_the_software_cost_is_unk
         .expect("software option");
     assert_eq!(lost.cost, None);
     assert!(lost.reason.contains("unknown"), "{}", lost.reason);
+}
+
+#[test]
+fn a_source_of_unknown_bit_depth_refuses_no_decoder_on_depth_and_estimates_no_cost() {
+    for offered in [vec![8u8], vec![10], vec![8, 10]] {
+        let mut inputs = pi_inputs();
+        inputs.video.as_mut().unwrap().colour.bit_depth = 0;
+        inputs.video_decoders[0].bit_depths = offered.clone();
+        inputs.video_decoders[1].decode_ms_per_frame = Some(1.0);
+        inputs.video_decoders[1].decode_spread_ms = Some(0.0);
+        let planned = plan(&inputs, &[]);
+        let video = planned.video.clone().unwrap().unwrap();
+        assert!(
+            video.decoder.hardware,
+            "{offered:?}: {}",
+            video.decoder.name
+        );
+        assert_eq!(video.decoder_cost, None, "{offered:?}");
+        assert!(
+            planned
+                .rejected
+                .iter()
+                .all(|r| !r.reason.contains("bit support")),
+            "{offered:?}: {:?}",
+            planned.rejected
+        );
+    }
 }
 
 #[test]

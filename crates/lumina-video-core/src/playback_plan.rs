@@ -382,10 +382,17 @@ impl DecoderCaps {
         self.bit_depths.is_empty() || self.bit_depths.contains(&depth)
     }
 
-    pub fn refusal_for(&self, codec: &str, depth: u8, width: u32, height: u32) -> Option<String> {
+    pub fn refusal_for(
+        &self,
+        codec: &str,
+        depth: Option<u8>,
+        width: u32,
+        height: u32,
+    ) -> Option<String> {
+        let unsupported_depth = depth.filter(|d| !self.accepts_depth(*d));
         if !self.codec.eq_ignore_ascii_case(codec) {
             Some(format!("decodes {}, source is {codec}", self.codec))
-        } else if !self.accepts_depth(depth) {
+        } else if let Some(depth) = unsupported_depth {
             Some(format!("no {depth} bit support"))
         } else if width > self.max_width || height > self.max_height {
             Some(format!(
@@ -651,7 +658,11 @@ pub struct DecoderNeed {
     pub codec: String,
     pub width: u32,
     pub height: u32,
-    pub depth: u8,
+    pub depth: Option<u8>,
+}
+
+pub fn known_depth(bit_depth: Option<u8>) -> Option<u8> {
+    bit_depth.filter(|depth| *depth > 0)
 }
 
 impl DecoderNeed {
@@ -660,7 +671,7 @@ impl DecoderNeed {
             codec: source.codec.clone(),
             width: source.width,
             height: source.height,
-            depth: source.colour.bit_depth.max(8),
+            depth: known_depth(Some(source.colour.bit_depth)),
         }
     }
 }
@@ -1173,7 +1184,8 @@ pub fn rank_decoders(
             None => playable.push((
                 index,
                 d,
-                candidate_cost(d, need.width, need.height, need.depth, gpu),
+                need.depth
+                    .and_then(|depth| candidate_cost(d, need.width, need.height, depth, gpu)),
             )),
         }
     }

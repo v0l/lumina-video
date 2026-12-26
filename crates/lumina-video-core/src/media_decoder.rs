@@ -699,7 +699,7 @@ impl MediaVideoDecoder {
                 codec: video.codec.clone(),
                 width: video.width,
                 height: video.height,
-                depth: video.bit_depth.unwrap_or(8).max(8),
+                depth: crate::playback_plan::known_depth(video.bit_depth),
             },
             gpu: &gpu,
             decoders: &decoders,

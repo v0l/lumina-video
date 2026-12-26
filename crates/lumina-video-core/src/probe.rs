@@ -1434,15 +1434,16 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         true => false,
         false => options.software || !matches!(&planned.video, Some(Ok(v)) if v.decoder.hardware),
     };
-    if options.software {
-        crate::decode_open::force_software(true);
-    } else if options.hardware {
+    if options.hardware {
         crate::decode_open::force_hardware();
     }
     #[cfg(device_audio_backend)]
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    if options.software {
+        player.pin_decoder(crate::decode_open::Pin::Software);
+    }
     player.set_audio_preference(options.probe.preference);
     if let Some(output) = &options.probe.bitstream {
         player.set_bitstream_output(output.clone());

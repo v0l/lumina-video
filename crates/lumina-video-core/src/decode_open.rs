@@ -506,15 +506,18 @@ pub fn hardware_forced() -> bool {
     FORCE.load(std::sync::atomic::Ordering::SeqCst) == FORCE_HARD
 }
 
-pub fn decoder_override(hardware_disabled: bool) -> Option<crate::playback_plan::DecoderOverride> {
-    if software_forced() {
-        Some(crate::playback_plan::DecoderOverride::Software)
-    } else if hardware_forced() {
-        Some(crate::playback_plan::DecoderOverride::Hardware)
-    } else if hardware_disabled {
-        Some(crate::playback_plan::DecoderOverride::HardwareDisabled)
-    } else {
-        None
+fn session_override(pin: &Pin) -> Option<crate::playback_plan::DecoderOverride> {
+    use crate::playback_plan::DecoderOverride;
+    let backend_env = std::env::var("LUMINA_VIDEO_BACKEND").ok();
+    match pin {
+        Pin::Software => Some(DecoderOverride::Software),
+        Pin::Device(_) => None,
+        Pin::Any if software_forced() => Some(DecoderOverride::Software),
+        Pin::Any if hardware_forced() => Some(DecoderOverride::Hardware),
+        Pin::Any if crate::player::ffmpeg_requested(backend_env.as_deref()) => {
+            Some(DecoderOverride::HardwareDisabled)
+        }
+        Pin::Any => None,
     }
 }
 
@@ -551,8 +554,13 @@ pub fn options_from(
     software: &[crate::playback_plan::DecoderCaps],
 ) -> DecodeOptions {
     let accepts = |d: &crate::playback_plan::DecoderCaps| {
-        d.refusal_for(&need.codec, need.bit_depth, need.width, need.height)
-            .is_none()
+        d.refusal_for(
+            &need.codec,
+            crate::playback_plan::known_depth(Some(need.bit_depth)),
+            need.width,
+            need.height,
+        )
+        .is_none()
     };
     let mut candidates: Vec<_> = hardware
         .iter()
@@ -632,34 +640,34 @@ pub fn open_session(
     pin: &Pin,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Opened, String> {
-    let software = software_forced()
-        || crate::player::ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref());
+    let request = session_override(pin);
+    let hardware_kept = request.is_none_or(|r| r.keeps(true));
     match pin {
-        Pin::Software => open_with(url, Vec::new(), true, true, cancel),
-        Pin::Any if software => open_with(url, Vec::new(), true, true, cancel),
-        Pin::Any => open_with(url, hardware_candidates(), false, true, cancel),
         Pin::Device(key) => {
             let chosen: Vec<Candidate> = hardware_candidates()
                 .into_iter()
                 .filter(|c| c.device.key() == *key)
                 .collect();
-            open_with(url, chosen, false, false, cancel)
+            open_with(url, chosen, request, false, cancel)
         }
+        _ if hardware_kept => open_with(url, hardware_candidates(), request, true, cancel),
+        _ => open_with(url, Vec::new(), request, true, cancel),
     }
 }
 
 fn open_with(
     url: &str,
     candidates: Vec<Candidate>,
-    hardware_disabled: bool,
+    request: Option<crate::playback_plan::DecoderOverride>,
     software_fallback: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Opened, String> {
+    let hardware_disabled = request.is_some_and(|r| !r.keeps(true));
     let attempts = Arc::new(Attempts::default());
     let offered: Vec<Device> = candidates.iter().map(|c| c.device.clone()).collect();
     let mut providers_with_override = providers(candidates, attempts.clone())
         .ok_or("no media backend is built, enable the ffmpeg feature")?;
-    providers_with_override.decoder_override = decoder_override(hardware_disabled);
+    providers_with_override.decoder_override = request;
     let providers = Arc::new(providers_with_override);
     let mut decoder = crate::media_decoder::MediaVideoDecoder::open_with_cancel(
         url,
@@ -1004,6 +1012,62 @@ mod tests {
         assert!(options_from(&need("av1"), vec![(gpu(0), caps)], &software)
             .candidates
             .is_empty());
+    }
+
+    #[cfg(feature = "hwmedia")]
+    #[test]
+    fn the_candidate_filter_takes_the_bit_depth_from_the_capability_query() {
+        use crate::playback_plan::DecoderCaps;
+        fn caps_of(codec: &hwmedia::Codec, depths: &[u8]) -> hwmedia::Capabilities {
+            let mut caps = hwmedia::Capabilities::empty("vaapi");
+            let mut e = hwmedia::CodecCaps::new(
+                hwmedia::Media::Video,
+                hwmedia::Direction::Decode,
+                codec.clone(),
+                hwmedia::Implementation::Hardware,
+            );
+            e.provider = "vaapi".into();
+            e.bit_depths = depths.to_vec();
+            caps.entries.push(e);
+            caps
+        }
+        for (codec, depths, offered) in [
+            (hwmedia::Codec::Hevc, vec![8, 10], true),
+            (hwmedia::Codec::Hevc, vec![8], false),
+            (hwmedia::Codec::Vp9, vec![8, 10], true),
+            (hwmedia::Codec::Av1, vec![8, 10], true),
+            (hwmedia::Codec::Av1, vec![8], false),
+        ] {
+            let need = |depth: u8| StreamNeed {
+                codec: codec.name().to_string(),
+                profile: None,
+                bit_depth: depth,
+                width: 3840,
+                height: 2160,
+                level: None,
+            };
+            let options = options_from(
+                &need(10),
+                vec![(gpu(0), caps_of(&codec, &depths))],
+                &[] as &[DecoderCaps],
+            );
+            assert_eq!(
+                !options.candidates.is_empty(),
+                offered,
+                "{} offered {depths:?} for a 10 bit stream",
+                codec.name()
+            );
+            let eight = options_from(
+                &need(8),
+                vec![(gpu(0), caps_of(&codec, &depths))],
+                &[] as &[DecoderCaps],
+            );
+            assert!(
+                !eight.candidates.is_empty(),
+                "{} offered {depths:?} for an 8 bit stream",
+                codec.name()
+            );
+        }
     }
 
     #[test]

@@ -961,7 +961,12 @@ fn dolby_vision_base_layers_play_through_the_plan_and_profile_five_is_refused() 
         let DecodedFrame::Cpu(cpu) = &frame.frame else {
             panic!("expected a cpu frame");
         };
-        assert_eq!(cpu.format, PixelFormat::Yuv420p10);
+        assert_eq!(cpu.format.bit_depth(), 10, "{:?}", cpu.format);
+        assert!(
+            matches!(cpu.format, PixelFormat::Yuv420p10 | PixelFormat::P010),
+            "{:?}",
+            cpu.format
+        );
         let mut colour: ColourInfo = lumina_video_core::media_decoder::MediaVideoDecoder::open(
             path.to_str().unwrap(),
             std::sync::Arc::new(lumina_video_core::media_backend::default_providers().unwrap()),
