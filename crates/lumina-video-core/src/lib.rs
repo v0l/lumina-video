@@ -52,7 +52,6 @@ pub mod audio_tap;
 pub mod capabilities;
 pub mod colour;
 pub mod colour_parse;
-#[cfg(target_os = "linux")]
 pub mod compositor_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_attempts;
