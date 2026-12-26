@@ -190,10 +190,7 @@ fn gpu_upload_stage(gpu: &GpuCaps, width: u32, height: u32, depth: u8) -> Option
     })
 }
 
-fn gpu_detile_stage(decoder: &DecoderCaps, gpu: &GpuCaps, width: u32, height: u32) -> Option<StageCost> {
-    if !decoder.native.iter().any(|k| k == DMABUF) || gpu.dmabuf_import.is_err() {
-        return None;
-    }
+fn gpu_detile_stage(gpu: &GpuCaps, width: u32, height: u32) -> Option<StageCost> {
     stage(
         StageName::Detile,
         gpu.detile_ms_per_megapixel,
@@ -236,17 +233,18 @@ pub fn candidate_cost(
 ) -> Option<RouteCost> {
     let mut stages = Vec::new();
     if decoder.hardware {
-        let detile = gpu_detile_stage(decoder, gpu, width, height);
-        let cuda_bridge = decoder.native.iter().any(|k| k == CUDA_DEVICE);
-        if detile.is_none() && !cuda_bridge {
-            return None;
+        match frame_route(decoder, gpu, depth).ok()? {
+            FrameRoute::DmaBuf => stages.push(gpu_detile_stage(gpu, width, height)?),
+            FrameRoute::CudaBridge => {}
+            FrameRoute::CpuCopy => return None,
         }
-        stages.extend(detile);
     } else {
-        stages.extend(decode_stage(decoder));
-        stages.extend(gpu_upload_stage(gpu, width, height, depth));
+        stages.push(decode_stage(decoder)?);
+        stages.push(gpu_upload_stage(gpu, width, height, depth)?);
     }
-    stages.extend(gpu_draw_stage(gpu, width, height));
+    if let Some(draw) = gpu_draw_stage(gpu, width, height) {
+        stages.push(draw);
+    }
     if stages.is_empty() {
         return None;
     }
