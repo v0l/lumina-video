@@ -66,6 +66,22 @@ impl BitstreamReader {
         source_of(&self.stream)
     }
 
+    pub fn tracks(&self) -> Vec<(crate::audio_policy::TrackDesc, u32)> {
+        let info = self.demuxer.info();
+        let rates = self
+            .audio_streams
+            .iter()
+            .map(|i| info.streams.get(*i).map_or(0, |s| s.sample_rate));
+        info.audio_track_descs().into_iter().zip(rates).collect()
+    }
+
+    pub fn track(&self) -> u32 {
+        self.audio_streams
+            .iter()
+            .position(|i| *i == self.stream.index)
+            .unwrap_or(0) as u32
+    }
+
     pub fn read(&mut self) -> Result<Option<CompressedFrame>, MediaError> {
         loop {
             let Some(packet) = self.demuxer.read()? else {
@@ -267,6 +283,17 @@ impl<S: PassthroughSink> PassthroughPlayer<S> {
 
     pub fn codec(&self) -> BitstreamCodec {
         self.packer.codec()
+    }
+
+    pub fn source(&self) -> AudioSource {
+        self.reader.source()
+    }
+
+    pub fn object_audio(&self) -> bool {
+        self.reader
+            .tracks()
+            .get(self.reader.track() as usize)
+            .is_some_and(|(t, _)| t.object_audio)
     }
 
     pub fn carrier(&self) -> Carrier {

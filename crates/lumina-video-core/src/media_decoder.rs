@@ -1595,9 +1595,10 @@ impl VideoDecoderBackend for MediaVideoDecoder {
         self.media.clear_cues();
         self.media.update(|m| m.selected_subtitle = index);
         self.apply_active_streams()?;
-        match self.last_pts.filter(|_| !self.demuxer.is_live()) {
-            Some(position) => self.seek_raw(position),
-            None => Ok(()),
+        if self.demuxer.is_live() {
+            Ok(())
+        } else {
+            self.seek_raw(self.last_pts.unwrap_or(Duration::ZERO))
         }
     }
 

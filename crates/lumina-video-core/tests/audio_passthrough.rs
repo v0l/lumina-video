@@ -397,6 +397,27 @@ impl PassthroughSink for SharedSink {
     }
 }
 
+struct Tv(SharedSink);
+
+impl lumina_video_core::audio_passthrough::BitstreamDevice for Tv {
+    fn route(&self) -> lumina_video_core::audio_passthrough::PassthroughRoute {
+        use lumina_video_core::audio_passthrough::{hdmi_route, Eld};
+        let sads = [[0x0f, 0x7f, 0x07], [0x15, 0x07, 0x50]].concat();
+        hdmi_route("tv", "test", &Eld::from_sad_bytes("TV", sads))
+    }
+
+    fn sink(&self) -> Result<Box<dyn PassthroughSink>, SinkError> {
+        Ok(Box::new(self.0.clone()))
+    }
+}
+
+fn to_tv(sink: &SharedSink) -> lumina_video_core::audio_passthrough::Bitstreaming {
+    lumina_video_core::audio_passthrough::Bitstreaming {
+        output: lumina_video_core::audio_passthrough::BitstreamOutput::new(Tv(sink.clone())),
+        preference: Default::default(),
+    }
+}
+
 #[cfg(any(
     all(target_os = "linux", feature = "device-audio"),
     target_os = "macos",
@@ -404,7 +425,6 @@ impl PassthroughSink for SharedSink {
 ))]
 #[test]
 fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
-    use lumina_video_core::audio_passthrough::PassthroughOutput;
     use lumina_video_core::frame_queue::AudioThread;
     if !common::ffmpeg_available() {
         return;
@@ -416,11 +436,8 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
         file.to_str().unwrap(),
         None,
         None,
-        receiver(),
-        Some(PassthroughOutput {
-            sink: Box::new(sink.clone()),
-            lip_sync_offset: Duration::ZERO,
-        }),
+        Default::default(),
+        Some(to_tv(&sink)),
         lumina_video_core::audio_buffer::AudioBufferPolicy::default(),
     )
     .unwrap();
@@ -457,9 +474,7 @@ fn the_audio_thread_sends_bursts_and_drives_the_clock_in_passthrough() {
 #[test]
 fn a_speed_change_after_a_paused_seek_resumes_pcm_at_the_seek_target() {
     use lumina_video_core::audio::AudioHandle;
-    use lumina_video_core::audio_passthrough::{
-        PassthroughExit, PassthroughOutput, PassthroughThread,
-    };
+    use lumina_video_core::audio_passthrough::{Handover, PassthroughExit, PassthroughThread};
     use lumina_video_core::frame_queue::DecodeCommand;
     if !common::ffmpeg_available() {
         return;
@@ -470,30 +485,28 @@ fn a_speed_change_after_a_paused_seek_resumes_pcm_at_the_seek_target() {
     let handle = AudioHandle::new();
     let (tx, rx) = crossbeam_channel::unbounded();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let caps = receiver();
     tx.send(DecodeCommand::Seek(Duration::from_millis(600)))
         .unwrap();
     tx.send(DecodeCommand::SetSpeed(1.5)).unwrap();
-    let exit = PassthroughThread {
+    let (exit, _) = PassthroughThread {
         url: file.to_str().unwrap(),
         providers: &providers,
-        caps: &caps,
+        bitstream: &to_tv(&SharedSink::default()),
+        pcm_channels: 8,
         handle: &handle,
         commands: &rx,
         stop: &stop,
+        media: None,
     }
-    .run(PassthroughOutput {
-        sink: Box::new(SharedSink::default()),
-        lip_sync_offset: Duration::ZERO,
-    });
+    .run(None);
     assert_eq!(
         exit,
-        PassthroughExit::Pcm {
+        PassthroughExit::Pcm(Handover {
             track: None,
             position: Duration::from_millis(600),
             speed: 1.5,
             playing: false,
-        }
+        })
     );
 }
 

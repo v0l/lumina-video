@@ -26,6 +26,8 @@ pub struct ProbeOptions {
     pub refresh_for: Option<RefreshPolicy>,
     pub sink_max_channels: Option<u32>,
     pub player_output: AudioOutputCaps,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub bitstream: Option<crate::audio_passthrough::BitstreamOutput>,
     pub start_secs: f64,
     pub variant_height: Option<u32>,
     pub output_size: Option<(u32, u32)>,

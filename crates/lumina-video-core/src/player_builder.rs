@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::audio_outlook::{AudioAbility, TrackFacts};
-use crate::audio_passthrough::PlatformOutput;
+use crate::audio_passthrough::{BitstreamOutput, PlatformOutput};
 use crate::audio_policy::OutputPreference;
 use crate::decode_open::Pin;
 use crate::playback_plan::{OptionState, PlanOption};
@@ -205,6 +205,7 @@ pub struct PlayerBuilder {
     start_secs: u32,
     preference: OutputPreference,
     sink_max_channels: Option<u32>,
+    bitstream_output: Option<BitstreamOutput>,
     audio_history: Option<PathBuf>,
     pin: Pin,
     deliver_frames: bool,
@@ -229,6 +230,7 @@ impl PlayerBuilder {
             start_secs: 0,
             preference: OutputPreference::default(),
             sink_max_channels: None,
+            bitstream_output: None,
             audio_history: None,
             pin: Pin::Any,
             deliver_frames: false,
@@ -254,6 +256,11 @@ impl PlayerBuilder {
 
     pub fn audio_preference(mut self, preference: OutputPreference) -> PlayerBuilder {
         self.preference = preference;
+        self
+    }
+
+    pub fn bitstream_output(mut self, output: BitstreamOutput) -> PlayerBuilder {
+        self.bitstream_output = Some(output);
         self
     }
 
@@ -453,15 +460,22 @@ fn layer_ability(_layer: &PresentedLayer) -> Result<AudioAbility, String> {
     ),
     ffmpeg_backend
 ))]
-fn frame_ability(sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
+fn frame_ability(
+    sink_max_channels: Option<u32>,
+    bitstream: Option<&BitstreamOutput>,
+) -> Result<AudioAbility, String> {
     crate::probe::frame_ability(&crate::probe::ProbeOptions {
         sink_max_channels,
+        bitstream: bitstream.cloned(),
         ..Default::default()
     })
 }
 
 #[cfg(target_os = "android")]
-fn frame_ability(_sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
+fn frame_ability(
+    _sink_max_channels: Option<u32>,
+    _bitstream: Option<&BitstreamOutput>,
+) -> Result<AudioAbility, String> {
     crate::android_video::read_device_audio().map(|audio| audio.ability())
 }
 
@@ -476,17 +490,21 @@ fn frame_ability(_sink_max_channels: Option<u32>) -> Result<AudioAbility, String
         ffmpeg_backend
     )
 )))]
-fn frame_ability(_sink_max_channels: Option<u32>) -> Result<AudioAbility, String> {
+fn frame_ability(
+    _sink_max_channels: Option<u32>,
+    _bitstream: Option<&BitstreamOutput>,
+) -> Result<AudioAbility, String> {
     Err("this platform plays the sound inside its own player".into())
 }
 
 pub fn audio_ability(
     layer: Option<&PresentedLayer>,
     sink_max_channels: Option<u32>,
+    bitstream: Option<&BitstreamOutput>,
 ) -> Result<AudioAbility, String> {
     let ability = match layer.filter(|l| l.offer().state == OptionState::Chosen) {
         Some(layer) => layer_ability(layer),
-        None => frame_ability(sink_max_channels),
+        None => frame_ability(sink_max_channels, bitstream),
     }?;
     tracing::info!(
         "audio ability: {} PCM channels, bitstreams {}",
@@ -697,6 +715,7 @@ impl PlayerConfig {
             &crate::probe::ProbeOptions {
                 preference: self.builder.preference,
                 sink_max_channels: self.builder.sink_max_channels,
+                bitstream: self.builder.bitstream_output.clone(),
                 start_secs: f64::from(self.builder.start_secs),
                 audio_history: self.builder.audio_history.clone(),
                 selection: self.builder.gpu.clone().unwrap_or_default(),
@@ -793,6 +812,9 @@ impl PlayerConfig {
             b.audio_history.as_deref(),
         ));
         core.set_audio_preference(b.preference);
+        if let Some(output) = b.bitstream_output {
+            core.set_bitstream_output(output);
+        }
         core.init_decoder();
         core
     }

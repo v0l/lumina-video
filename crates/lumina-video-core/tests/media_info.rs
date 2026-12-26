@@ -155,6 +155,7 @@ fn seek_keeps_playback_rate() {
             .filter(|p| *p >= Duration::from_millis(400))
     });
     let started = Instant::now();
+    let clock_start = player.position();
     let mut last = first;
     while started.elapsed() < Duration::from_millis(1500) {
         if let Some(f) = player.poll_frame() {
@@ -162,11 +163,15 @@ fn seek_keeps_playback_rate() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let advanced = last.saturating_sub(first).as_secs_f64();
     let wall = started.elapsed().as_secs_f64();
+    let clock = player.position().saturating_sub(clock_start).as_secs_f64();
     assert!(
-        advanced > wall * 1.6,
-        "media advanced {advanced}s in {wall}s wall, expected about 2x"
+        clock > wall * 1.8,
+        "the media clock advanced {clock}s in {wall}s wall after the seek, expected about 2x"
+    );
+    assert!(
+        last > first,
+        "no frame after the seek, the frame presented stayed at {first:?}"
     );
     std::fs::remove_dir_all(dir).ok();
 }

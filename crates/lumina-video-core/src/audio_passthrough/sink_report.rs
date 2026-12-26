@@ -3,7 +3,7 @@ use hwmedia::sink::{
 };
 
 use super::{plan_audio, AudioOutputCaps, AudioPlan, AudioSource, BitstreamCodec, Carrier};
-use crate::audio_policy::AudioCodec;
+use crate::audio_policy::{AudioCodec, OutputPreference};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SinkFormat {
@@ -141,6 +141,56 @@ impl PassthroughRoute {
         self.formats
             .iter()
             .find(|v| v.format.codec() == codec && !v.format.object_audio())
+    }
+
+    pub fn refusal(
+        &self,
+        codec: BitstreamCodec,
+        source_rate: u32,
+        preference: OutputPreference,
+    ) -> Option<String> {
+        let Some(verdict) = self.core_verdict(codec) else {
+            return Some("the route has no verdict for this format".into());
+        };
+        match &verdict.support {
+            Support::Yes => {}
+            Support::No(why) => return Some(why.clone()),
+            Support::Unknown(why) => {
+                if preference != OutputPreference::PreferPassthrough {
+                    return Some(format!(
+                        "{why}; it is tried only when the output preference is {}",
+                        OutputPreference::PreferPassthrough.label()
+                    ));
+                }
+            }
+        }
+        (source_rate > 0
+            && !verdict.rates_hz.is_empty()
+            && !verdict.rates_hz.contains(&source_rate))
+        .then(|| {
+            format!(
+                "the sink lists {:?} Hz for it and the source is {source_rate} Hz",
+                verdict.rates_hz
+            )
+        })
+    }
+
+    pub fn unavailable(name: &str, why: &str) -> PassthroughRoute {
+        PassthroughRoute {
+            kind: RouteKind::Hdmi,
+            name: name.to_string(),
+            source: why.to_string(),
+            pcm_channels: 0,
+            formats: SinkFormat::ALL
+                .iter()
+                .map(|format| FormatVerdict {
+                    format: *format,
+                    support: Support::No(why.to_string()),
+                    max_channels: None,
+                    rates_hz: Vec::new(),
+                })
+                .collect(),
+        }
     }
 }
 

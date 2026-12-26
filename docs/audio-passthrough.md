@@ -22,7 +22,7 @@ What carries a bitstream, and where the app learns what the sink accepts.
 
 | Platform | Carrier for passthrough | Capability source for the app | lumina part | State |
 |---|---|---|---|---|
-| Linux, ALSA | `hdmi:` or `iec958:` PCM device opened as S16_LE with the IEC 60958 non audio bit (`AES0=0x06`), stereo at 48 kHz for AC-3 and DTS, stereo at 192 kHz for E-AC-3, 8 channels at 192 kHz (HBR) for TrueHD and DTS-HD MA | The ELD of the HDMI or DisplayPort sink: `/proc/asound/cardN/eld#D.P` (text) or the `ELD` control element of the card. An S/PDIF link has no capability channel: the user says what the receiver takes. | Packing, the plan, an ELD parser in core, and `AlsaPassthroughSink` plus `read_proc_elds` in the `lumina-video-passthrough` crate (features `alsa` and `eld`) | Built. Bytes checked through the real ALSA stack on the `file` and `null` devices; no receiver was attached |
+| Linux, ALSA | `hdmi:` or `iec958:` PCM device opened as S16_LE with the IEC 60958 non audio bit (`AES0=0x06`), stereo at 48 kHz for AC-3 and DTS, stereo at 192 kHz for E-AC-3, 8 channels at 192 kHz (HBR) for TrueHD and DTS-HD MA. `AlsaBitstream` takes the sound server's default output and asks the server for the card over `org.freedesktop.ReserveDevice1`, so every sound on that card stops while the bitstream plays | The ELD of the HDMI or DisplayPort sink: `/proc/asound/cardN/eld#D.P` (text) or the `ELD` control element of the card. An S/PDIF link has no capability channel: the user says what the receiver takes. | Packing, the plan, an ELD parser in core, and `AlsaPassthroughSink` plus `AlsaBitstream` in the `lumina-video-passthrough` crate (feature `alsa`) | Built. Bytes checked through the real ALSA stack on the `file` and `null` devices; no receiver was attached |
 | Linux, PipeWire | A sink node with `iec958.codecs` set; the stream is opened as IEC 61937 S16 | The node's `iec958.codecs` property, set by the user or the session manager from the ELD | Packing and the plan; the app opens the stream | Not built: design only |
 | Linux, PulseAudio | `pa_format_info` with `PA_ENCODING_AC3_IEC61937`, `EAC3_IEC61937`, `DTS_IEC61937`; no TrueHD or DTS-HD MA (no HBR) | The sink's format list (`pactl list sinks`, `set-sink-formats`) | Packing and the plan | Not built: design only |
 | Windows | WASAPI exclusive mode with `WAVEFORMATEXTENSIBLE_IEC61937`, subformats `IEC61937_DOLBY_DIGITAL`, `_DOLBY_DIGITAL_PLUS`, `_DTS`, `_DTS_HD`, `_DOLBY_MAT20`. The Media Foundation audio renderer decodes, so it is not a passthrough path. | `IAudioClient::IsFormatSupported` in exclusive mode for each subformat | Packing, the plan, `WasapiPassthroughSink` and `wasapi_caps()` in `lumina-video-passthrough` (feature `wasapi`) | Built and run on a Windows 11 box: `wasapi_caps()` read AC-3 and DTS from its default endpoint. No bitstream was played to a receiver |
@@ -116,14 +116,11 @@ The app builds the sink for the device it chose and hands it to lumina with the 
 ```rust
 let mut player = CorePlayer::new(url);
 player.set_audio_output(caps.clone());
-player.set_passthrough_output(caps, PassthroughOutput {
-    sink: Box::new(AlsaPassthroughSink::new("hdmi:CARD=1,DEV=0")),
-    lip_sync_offset: Duration::from_millis(40),
-});
+player.set_bitstream_output(BitstreamOutput::new(device));
 player.init_decoder();
 ```
 
-`set_audio_output` alone gives multichannel PCM through the default device. `set_passthrough_output` also hands over a sink: the audio thread makes the plan for the stream, and when it says passthrough it packs bursts into the sink and drives the audio clock from them. When the plan says PCM, when the sink refuses to open, or when a track change or a speed other than 1 needs PCM, the same thread falls back to the PCM decoder at the current position. `PassthroughPlayer` is the same machinery without a video player, for apps that want only the audio.
+`set_audio_output` alone gives multichannel PCM through the default device. `set_bitstream_output` (or `PlayerBuilder::bitstream_output`) hands over a `BitstreamDevice`, which reads its passthrough route and makes sinks: the audio thread plans the stream against that route and the output preference, and when it says passthrough it packs bursts into the sink and drives the audio clock from them. When the plan says PCM, when the sink refuses to open or fails, or when a track change or a speed other than 1 needs PCM, the same thread falls back to the PCM decoder at the current position and puts the reason in `AudioStatus::bitstream_refusal`. `PassthroughPlayer` is the same machinery without a video player, for apps that want only the audio.
 
 The decision tables above are pinned by the unit tests in `crates/lumina-video-core/src/audio_passthrough/tests.rs` (`plan_decision_table`, the ELD cases and `pcm_output_channels_follow_the_plan_and_the_device`).
 

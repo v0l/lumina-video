@@ -528,8 +528,14 @@ pub fn frame_sink(options: &ProbeOptions, notes: &mut Vec<String>) -> FrameSink 
     FrameSink {
         sink,
         sink_unread,
-        routes: detected_routes(&connected_displays(&drm), &drm, &asound, notes),
-        player: options.player_output.clone(),
+        routes: match &options.bitstream {
+            Some(output) => vec![output.route()],
+            None => detected_routes(&connected_displays(&drm), &drm, &asound, notes),
+        },
+        player: match &options.bitstream {
+            Some(_) => crate::audio_passthrough::player_caps(&options.player_output),
+            None => options.player_output.clone(),
+        },
     }
 }
 
@@ -1437,6 +1443,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     crate::audio_output::set_null_output(options.null_audio);
     let started = Instant::now();
     let mut player = crate::player::CorePlayer::new(url_of(source));
+    player.set_audio_preference(options.probe.preference);
+    if let Some(output) = &options.probe.bitstream {
+        player.set_bitstream_output(output.clone());
+    }
     if let Some(frames) = options.probe.null_audio_frames {
         player.set_audio_buffer_policy(crate::audio_buffer::AudioBufferPolicy::forcing(
             crate::audio_buffer::BufferChoice::Fixed(frames),
@@ -1658,7 +1668,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let status = handle.status();
     let validation = errors.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let shown = meter.reading(decoded);
-    let mut report = json!({
+    let mut report = Report {
+        json: json!({
             "source": redact_credentials(source),
             "plan": plan_json(&planned),
             "adapter": {
@@ -1781,11 +1792,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "gpu_validation_errors": validation,
             "failure": failure,
             "notes": probed.notes,
-    });
-    if let Some(fields) = report.as_object_mut() {
-        fields.insert("decoder".into(), decoder_pair);
-    }
-    Ok(Report { json: report })
+        }),
+    };
+    report.json["audio"]["played"] = played_json(&player);
+    report.json["decoder"] = decoder_pair;
+    Ok(report)
 }
 
 #[cfg(all(device_audio_backend, target_os = "linux"))]
@@ -1844,6 +1855,15 @@ fn cuda_bridge_json(renderer: &crate::gpu_video::VideoRenderer) -> Value {
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia")))]
 fn cuda_bridge_json(_renderer: &crate::gpu_video::VideoRenderer) -> Value {
     Value::Null
+}
+
+fn played_json(player: &crate::player::CorePlayer) -> Value {
+    let handle = player.audio_handle();
+    json!({
+        "output": player.audio_out().map(|o| o.display()),
+        "bitstream_refusal": handle.status().bitstream_refusal,
+        "position_s": handle.position().as_secs_f64(),
+    })
 }
 
 fn variant_switches_json(player: &crate::player::CorePlayer) -> Value {

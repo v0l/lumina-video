@@ -1315,7 +1315,6 @@ fn passthrough_caps(
     pcm: &SinkCaps,
     rejected: &mut Vec<Rejected>,
 ) -> (SinkCaps, Vec<(AudioCodec, String)>) {
-    use crate::audio_passthrough::Support;
     let mut caps = pcm.clone();
     let mut via: Vec<(AudioCodec, String)> = Vec::new();
     let mut codecs: Vec<AudioCodec> = Vec::new();
@@ -1358,45 +1357,71 @@ fn passthrough_caps(
                 refuse("failed at open, removed from the plan".into());
                 continue;
             }
-            let Some(verdict) = route.core_verdict(bitstream) else {
-                refuse("the route has no verdict for this format".into());
-                continue;
-            };
-            match &verdict.support {
-                Support::Yes => {}
-                Support::No(why) => {
-                    refuse(why.clone());
-                    continue;
-                }
-                Support::Unknown(why) => {
-                    if stage.preference != OutputPreference::PreferPassthrough {
-                        refuse(format!(
-                            "{why}; it is tried only when the output preference is {}",
-                            OutputPreference::PreferPassthrough.label()
-                        ));
-                        continue;
-                    }
-                }
-            }
-            if a.sample_rate > 0
-                && !verdict.rates_hz.is_empty()
-                && !verdict.rates_hz.contains(&a.sample_rate)
-            {
-                refuse(format!(
-                    "the sink lists {:?} Hz for it and the source is {} Hz",
-                    verdict.rates_hz, a.sample_rate
-                ));
+            if let Some(why) = route.refusal(bitstream, a.sample_rate, stage.preference) {
+                refuse(why);
                 continue;
             }
             if via.iter().any(|(c, _)| *c == codec) {
                 refuse("an earlier route already carries it".into());
                 continue;
             }
-            caps.accept_bitstream(codec, verdict.max_channels.map(u32::from));
+            let max_channels = route.core_verdict(bitstream).and_then(|v| v.max_channels);
+            caps.accept_bitstream(codec, max_channels.map(u32::from));
             via.push((codec, route.name.clone()));
         }
     }
     (caps, via)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn bitstream_choice(
+    route: &crate::audio_passthrough::PassthroughRoute,
+    preference: OutputPreference,
+    pcm_channels: u32,
+    track: &TrackDesc,
+    sample_rate: u32,
+) -> Result<(), String> {
+    let source = AudioSource {
+        tracks: vec![track.clone()],
+        sample_rate,
+    };
+    let sink = SinkRange {
+        name: route.name.clone(),
+        caps: SinkCaps::pcm(pcm_channels),
+        rates: None,
+        buffer_frames: None,
+    };
+    let player = crate::audio_passthrough::player_caps(
+        &crate::audio_passthrough::AudioOutputCaps::default(),
+    );
+    let stage = AudioStage {
+        decoders: &[track.codec],
+        sink: &sink,
+        sink_unread: None,
+        player: Some(&player),
+        routes: std::slice::from_ref(route),
+        preference,
+        preferred_language: None,
+        history: &Default::default(),
+    };
+    let mut rejected = Vec::new();
+    let plan = plan_audio_stage(&source, &stage, &[], &mut rejected).map_err(|r| r.reason)?;
+    if plan.choice.route == crate::audio_policy::Route::Passthrough {
+        return Ok(());
+    }
+    if !track.codec.is_bitstream() {
+        return Err(format!(
+            "{} is not a bitstream format",
+            track.codec.display()
+        ));
+    }
+    Err(rejected
+        .into_iter()
+        .find(|r| r.stage == AUDIO_PASSTHROUGH_STAGE)
+        .map_or_else(
+            || crate::audio_passthrough::PREFERS_PCM.to_string(),
+            |r| format!("{}: {}", r.option, r.reason),
+        ))
 }
 
 fn plan_audio_stage(

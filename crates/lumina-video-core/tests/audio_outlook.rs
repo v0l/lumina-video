@@ -199,7 +199,12 @@ fn layer(audio: &[&str], sound: SinkReading, decoders: Builds) -> PresentedLayer
 #[test]
 fn the_c4_passes_the_toy_story_4_dolby_digital_track_and_not_the_truehd_default() {
     let earc = sink_support::hdmi("eARC", &eld(&EARC_AVR_SADS), None);
-    let ability = audio_ability(Some(&layer(&C4_PIPELINE, earc, DECODER_SETS[0])), None).unwrap();
+    let ability = audio_ability(
+        Some(&layer(&C4_PIPELINE, earc, DECODER_SETS[0])),
+        None,
+        None,
+    )
+    .unwrap();
     let got = ability
         .outlook(&toy_story(), OutputPreference::Auto)
         .unwrap();
@@ -239,7 +244,7 @@ fn on_the_layer_route_the_outlook_is_the_first_candidate_of_the_plan_in_every_ce
         for pipeline in pipelines {
             for decoders in DECODER_SETS {
                 let layer = layer(pipeline, sound.clone(), decoders);
-                let ability = audio_ability(Some(&layer), None).unwrap();
+                let ability = audio_ability(Some(&layer), None, None).unwrap();
                 for tracks in track_sets() {
                     for preference in OutputPreference::ALL {
                         let info = container(&tracks);
