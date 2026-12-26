@@ -500,6 +500,11 @@ fn check_of_a_ten_bit_clip_no_hardware_decoder_takes_names_why_hardware_was_pass
         "the reason says hardware was turned off, not why it was passed over: {reason}"
     );
     assert!(
+        reason.contains("CapabilityQuery("),
+        "the reason is not a capability query: {reason}"
+    );
+    #[cfg(feature = "hwmedia")]
+    assert!(
         reason.contains("hwmedia"),
         "the reason names no hardware cause: {reason}"
     );
