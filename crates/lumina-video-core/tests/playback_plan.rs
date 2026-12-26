@@ -138,6 +138,8 @@ fn gpus() -> Vec<GpuCaps> {
                     upload_10bit_spread_ms_per_megapixel: None,
                     draw_ms_per_megapixel: None,
                     draw_spread_ms_per_megapixel: None,
+                    sand_detile: true,
+                    cuda_bridge: true,
                     pci_bus_id: None,
                 });
             }
@@ -1603,6 +1605,7 @@ fn hevc10_inputs(import: Result<(), String>) -> PlaybackInputs {
         ..v
     }));
     inputs.video_decoders = vec![dmabuf_decoder()];
+    inputs.gpu.texture_format_16bit_norm = true;
     inputs.gpu.dmabuf_import = import;
     inputs
 }
@@ -1697,7 +1700,7 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
         for dec_bus in buses {
             for gpu_bus in buses {
                 for import in &imports {
-                    for depth in [8u8, 10] {
+                    for (depth, wide) in [(8u8, false), (8, true), (10, false), (10, true)] {
                         cells += 1;
                         let v = sources()
                             .into_iter()
@@ -1711,13 +1714,18 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
                         inputs.video_decoders = vec![nvdec_decoder(native, dec_bus)];
                         inputs.gpu.dmabuf_import = import.clone();
                         inputs.gpu.pci_bus_id = gpu_bus.map(str::to_string);
-                        let label = format!("{native:?} dec={dec_bus:?} gpu={gpu_bus:?} import={import:?} depth={depth}");
+                        inputs.gpu.texture_format_16bit_norm = wide;
+                        let label = format!("{native:?} dec={dec_bus:?} gpu={gpu_bus:?} import={import:?} depth={depth} wide={wide}");
                         let planned = plan(&inputs, &[]);
                         let video = planned.video.clone().expect(&label).expect(&label);
                         let cuda = native.contains(&"CudaDevice");
                         let same = dec_bus.is_some() && dec_bus == gpu_bus;
                         let bridge = cuda && same && depth == 8;
-                        let dmabuf = native.contains(&"DmaBuf") && import.is_ok();
+                        let elsewhere = dec_bus.zip(gpu_bus).is_some_and(|(d, g)| d != g);
+                        let dmabuf = native.contains(&"DmaBuf")
+                            && import.is_ok()
+                            && !elsewhere
+                            && (depth == 8 || wide);
                         let expected = if bridge {
                             FrameRoute::CudaBridge
                         } else if dmabuf {
@@ -1749,11 +1757,12 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
             }
         }
     }
-    assert_eq!(cells, 4 * 3 * 3 * 2 * 2);
+    assert_eq!(cells, 4 * 3 * 3 * 2 * 4);
 }
 
 fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> PlaybackInputs {
     let mut inputs = hevc10_inputs(Ok(()));
+    inputs.video_decoders[0].native.push("SandDetile".into());
     inputs.gpu.detile_ms_per_megapixel = Some(ms_per_megapixel);
     inputs.gpu.detile_spread_ms_per_megapixel = Some(0.0);
     inputs.gpu.max_texture_dimension = width.max(height);
@@ -1791,7 +1800,7 @@ fn pi_inputs() -> PlaybackInputs {
     inputs.gpu.upload_8bit_spread_ms_per_megapixel = Some(0.4);
     inputs.gpu.max_texture_dimension = 8192;
     inputs.video_decoders[0].name = "v4l2-stateless hevc".into();
-    inputs.video_decoders[0].native = vec!["DmaBuf".into()];
+    inputs.video_decoders[0].native = vec!["DmaBuf".into(), "SandDetile".into()];
     inputs.video_decoders[0].cpu_share = Some(0.0);
     inputs.video_decoders[1].decode_ms_per_frame = Some(PI_DECODE_MS_PER_FRAME);
     inputs.video_decoders[1].decode_spread_ms = Some(2.0);
@@ -1799,6 +1808,38 @@ fn pi_inputs() -> PlaybackInputs {
         Some("wall time per frame on 4 threads, 438 frames in 37 s".into());
     inputs.video_decoders[1].cpu_share = Some(PI_SOFTWARE_CORES);
     inputs
+}
+
+#[test]
+fn every_dmabuf_cell_shares_frames_only_when_this_gpu_can_sample_them() {
+    use lumina_video_core::playback_plan::frame_route;
+
+    let renderer = "0000:00:02.0";
+    let elsewhere = "0000:03:00.0";
+    for bus in [None, Some(renderer), Some(elsewhere)] {
+        for depth in [8u8, 10, 12] {
+            for bits in 0..8u8 {
+                let [wide, sand, detiles] = [0, 1, 2].map(|i| bits & (1 << i) != 0);
+                let mut decoder = dmabuf_decoder();
+                decoder.pci_bus_id = bus.map(str::to_string);
+                if sand {
+                    decoder.native.push("SandDetile".into());
+                }
+                let mut gpu = hevc10_inputs(Ok(())).gpu;
+                gpu.pci_bus_id = Some(renderer.into());
+                gpu.texture_format_16bit_norm = wide;
+                gpu.sand_detile = detiles;
+                let sampled = if sand { detiles } else { depth <= 8 || wide };
+                let shared = bus != Some(elsewhere) && sampled;
+                let route = frame_route(&decoder, &gpu, depth);
+                assert_eq!(
+                    route == Ok(FrameRoute::DmaBuf),
+                    shared,
+                    "{bus:?} {depth} bit, wide {wide}, sand {sand}, detiles {detiles}: {route:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1861,6 +1902,22 @@ fn the_pi_5_keeps_the_hardware_decoder_when_software_decode_plus_its_upload_cost
         assert!(!stage.source.is_empty(), "{stage:?}");
     }
     assert_eq!(estimate.cpu_share, Some(PI_SOFTWARE_CORES));
+}
+
+#[test]
+fn only_a_sand_decoder_pays_a_de_tile_stage_on_the_dmabuf_route() {
+    let mut inputs = pi_inputs();
+    let sand =
+        candidate_cost(&inputs.video_decoders[0], 3840, 2160, 10, &inputs.gpu).expect("SAND cost");
+    assert!(sand.stages.iter().any(|s| s.name == StageName::Detile));
+    inputs.video_decoders[0].native = vec!["DmaBuf".into()];
+    let tiled = candidate_cost(&inputs.video_decoders[0], 3840, 2160, 10, &inputs.gpu);
+    assert!(
+        tiled
+            .iter()
+            .all(|c| c.stages.iter().all(|s| s.name != StageName::Detile)),
+        "{tiled:?}"
+    );
 }
 
 #[test]

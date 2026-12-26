@@ -397,6 +397,12 @@ impl VideoRenderResources {
             }
         }
 
+        #[cfg(target_os = "linux")]
+        lumina_video_core::capabilities::note_plane_renderer(
+            &wgpu_render_state.adapter,
+            &wgpu_render_state.device,
+        );
+
         // Build resources without holding the renderer lock (pipeline creation is expensive)
         let resources = Self::new(wgpu_render_state, depth_format);
 
@@ -452,7 +458,7 @@ pub struct VideoTexture {
     /// so we must prevent AHardwareBuffer_release until the texture is dropped.
     #[cfg(target_os = "android")]
     _android_owner: Option<super::android_video::AndroidVideoFrame>,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
     _surface_owner: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 
@@ -552,7 +558,7 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
             _surface_owner: None,
         }
     }
@@ -631,7 +637,7 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
             _surface_owner: None,
         }
     }
@@ -765,7 +771,7 @@ impl VideoTexture {
             format,
             #[cfg(target_os = "android")]
             _android_owner: None,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
             _surface_owner: None,
         })
     }
@@ -1815,6 +1821,9 @@ mod native_render_callback {
 
                     // If we successfully imported, skip the CPU path
                     if imported_ok {
+                        if let Some(texture) = texture_guard.as_mut() {
+                            texture._surface_owner = Some(surface.owner());
+                        }
                         // Update transform and return
                         let transform = [1.0f32, 1.0f32, 0.0f32, 0.0f32];
                         queue.write_buffer(
@@ -1823,6 +1832,12 @@ mod native_render_callback {
                             bytemuck::bytes_of(&transform),
                         );
                         return Vec::new();
+                    }
+                    if surface.cpu_fallback.is_none() {
+                        lumina_video_core::capabilities::note_import_refused(&format!(
+                            "the {:?} surface with modifier {:#x} was not imported",
+                            surface.format, surface.modifier
+                        ));
                     }
                 }
 

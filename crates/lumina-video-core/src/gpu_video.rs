@@ -1122,7 +1122,10 @@ impl VideoRenderer {
                         tracing::debug!("dmabuf import failed, using cpu copy: {e}");
                         Ok(self.upload_cpu(device, queue, cpu, reuse))
                     }
-                    None => Err(e),
+                    None => {
+                        crate::capabilities::note_import_refused(&e.to_string());
+                        Err(e)
+                    }
                 },
             },
             #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]

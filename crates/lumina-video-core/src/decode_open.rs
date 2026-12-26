@@ -231,8 +231,6 @@ impl VideoDecoderProvider for Recording {
             .contains(&key)
         {
             Err("failed earlier this session, skipped".to_string())
-        } else if stream.bit_depth.unwrap_or(8) > 8 && !crate::capabilities::ten_bit_native() {
-            Err("gpu has no 16 bit textures, hardware 10 bit frames cannot be sampled".to_string())
         } else {
             self.inner().supports(stream)
         };

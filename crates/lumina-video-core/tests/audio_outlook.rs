@@ -317,6 +317,8 @@ fn frame_inputs(
             upload_10bit_spread_ms_per_megapixel: None,
             draw_ms_per_megapixel: None,
             draw_spread_ms_per_megapixel: None,
+            sand_detile: true,
+            cuda_bridge: true,
             pci_bus_id: None,
         },
         display: DisplayModes {
