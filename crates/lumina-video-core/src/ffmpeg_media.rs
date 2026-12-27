@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi;
@@ -13,9 +13,11 @@ use crate::media_backend::{
     DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
     NativeHandle, Packet, PacketFactory, PacketPayload, ProgramInfo, RawCodec, RawVideoDecoder,
     RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleCue, SubtitleDecode,
-    SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider,
+    SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider, REQUEST_DEADLINE,
 };
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
+
+mod hls;
 
 pub fn providers() -> MediaProviders {
     MediaProviders {
@@ -338,6 +340,22 @@ fn is_plain_http_location(location: &str) -> bool {
         && !crate::media_info::is_adaptive_url(location)
 }
 
+fn input_of(
+    io: ffmpeg::format::context::StreamIo,
+    location: &str,
+    cancel: Arc<AtomicBool>,
+) -> Result<ffmpeg::format::context::Input, MediaError> {
+    ffmpeg::format::input_from_stream_with_interrupt(io, Some(location), None, move || {
+        cancel.load(Ordering::Acquire)
+    })
+    .map_err(|e| {
+        MediaError::Open(format!(
+            "Failed to open {}: {e}",
+            crate::media_info::redact_credentials(location)
+        ))
+    })
+}
+
 fn open_ranged(
     location: &str,
     cancel: &Arc<AtomicBool>,
@@ -367,18 +385,7 @@ fn open_ranged(
         Ok(io) => io,
         Err(e) => return Some(Err(MediaError::Open(format!("stream io: {e}")))),
     };
-    let cancel = Arc::clone(cancel);
-    Some(
-        ffmpeg::format::input_from_stream_with_interrupt(io, Some(location), None, move || {
-            cancel.load(Ordering::Acquire)
-        })
-        .map_err(|e| {
-            MediaError::Open(format!(
-                "Failed to open {}: {e}",
-                crate::media_info::redact_credentials(location)
-            ))
-        }),
-    )
+    Some(input_of(io, location, Arc::clone(cancel)))
 }
 
 fn is_network_location(location: &str) -> bool {
@@ -437,9 +444,10 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
             )));
         }
         let mut options = ffmpeg::Dictionary::new();
-        if is_network_location(location) {
+        if is_network_location(location) || location.starts_with("data:") {
             options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
             options.set("timeout", NETWORK_READ_TIMEOUT_US);
+            options.set("http_persistent", "0");
             if is_plain_http_location(location) {
                 options.set("reconnect", "1");
                 options.set("reconnect_on_network_error", "1");
@@ -455,24 +463,67 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
             options.set("analyzeduration", &live_analyze_us().to_string());
             options.set("probesize", &live_probe_bytes().to_string());
         }
+        let mut left = None;
+        if crate::hls_stream::handles(location) {
+            match hls::open(location, &cancel)? {
+                hls::Opened::Lumina(opened) => {
+                    let (input, info, fetch) = *opened;
+                    let mut demuxer = FfmpegDemuxer::new(input, info);
+                    demuxer.counters = Some(fetch.counters());
+                    demuxer.hls = Some(fetch);
+                    return Ok(Box::new(demuxer));
+                }
+                hls::Opened::Ffmpeg(counters) => left = Some(counters),
+            }
+        }
         if let Some(input) = open_ranged(location, &cancel) {
             let input = input?;
             let info = container_info(&input);
             return Ok(Box::new(FfmpegDemuxer::new(input, info)));
         }
+        let playlist =
+            crate::hls_stream::handles(location) || crate::media_info::is_adaptive_url(location);
+        let by = (playlist && (is_network_location(location) || location.starts_with("data:")))
+            .then(|| Instant::now() + REQUEST_DEADLINE);
+        let opening = Arc::new(AtomicBool::new(true));
+        let still_opening = Arc::clone(&opening);
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
-            move || cancel.load(Ordering::Acquire),
+            move || {
+                cancel.load(Ordering::Acquire)
+                    || by.is_some_and(|by| {
+                        still_opening.load(Ordering::Acquire) && Instant::now() >= by
+                    })
+            },
             options,
-        )
-        .map_err(|e| {
+        );
+        opening.store(false, Ordering::Release);
+        if by.is_some_and(|by| Instant::now() >= by) {
+            return Err(MediaError::Open(format!(
+                "Failed to open {}: the open did not finish within {REQUEST_DEADLINE:?}",
+                crate::media_info::redact_credentials(url)
+            )));
+        }
+        let input = input.map_err(|e| {
             MediaError::Open(format!(
                 "Failed to open {}: {e}",
                 crate::media_info::redact_credentials(url)
             ))
         })?;
         let info = container_info(&input);
-        Ok(Box::new(FfmpegDemuxer::new(input, info)))
+        if left.is_none() && input.format().name() == "hls" {
+            let why = "the address does not end in .m3u8";
+            tracing::warn!(
+                "hls {}: left to FFmpeg to fetch, {why}",
+                crate::media_info::redact_credentials(url.split(['?', '#']).next().unwrap_or(url))
+            );
+            let counters = crate::media_info::HlsCounters::default();
+            counters.update(|r| r.left_to_ffmpeg = Some(why.to_string()));
+            left = Some(counters);
+        }
+        let mut demuxer = FfmpegDemuxer::new(input, info);
+        demuxer.counters = left;
+        Ok(Box::new(demuxer))
     }
 
     fn open_variant(
@@ -490,6 +541,8 @@ struct FfmpegDemuxer {
     input: ffmpeg::format::context::Input,
     info: ContainerInfo,
     read_up_to_us: Option<i64>,
+    hls: Option<hls::HlsInput>,
+    counters: Option<crate::media_info::HlsCounters>,
 }
 
 fn is_end_of_stream(error: &ffmpeg::Error) -> bool {
@@ -503,22 +556,42 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn read(&mut self) -> Result<Option<Packet>, MediaError> {
-        let mut packet = ffmpeg::Packet::empty();
-        match packet.read(&mut self.input) {
-            Ok(()) => {
-                self.note_video_read(packet.stream(), packet.dts().or(packet.pts()));
-                Ok(Some(Packet {
-                    stream: packet.stream(),
-                    pts: packet.pts(),
-                    dts: packet.dts(),
-                    duration: packet.duration(),
-                    keyframe: packet.is_key(),
-                    payload: Box::new(FfPacket(packet)),
-                }))
+        loop {
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) => {
+                    if let Some(hls) = self.hls.as_mut() {
+                        if !hls.publish(&mut packet, &self.input, &self.info) {
+                            continue;
+                        }
+                    }
+                    self.note_video_read(packet.stream(), packet.dts().or(packet.pts()));
+                    return Ok(Some(Packet {
+                        stream: packet.stream(),
+                        pts: packet.pts(),
+                        dts: packet.dts(),
+                        duration: packet.duration(),
+                        keyframe: packet.is_key(),
+                        payload: Box::new(FfPacket(packet)),
+                    }));
+                }
+                Err(e) => {
+                    let ended = matches!(e, ffmpeg::Error::Eof) || is_end_of_stream(&e);
+                    match self.hls.as_mut() {
+                        Some(hls) if ended || hls.period_ended() => {
+                            if !hls.next_period(&mut self.input, &self.info)? {
+                                return Ok(None);
+                            }
+                        }
+                        None if ended => return Ok(None),
+                        hls => {
+                            return Err(hls
+                                .and_then(|h| h.failure())
+                                .unwrap_or_else(|| MediaError::Decode(format!("read: {e}"))));
+                        }
+                    }
+                }
             }
-            Err(ffmpeg::Error::Eof) => Ok(None),
-            Err(e) if is_end_of_stream(&e) => Ok(None),
-            Err(e) => Err(MediaError::Decode(format!("read: {e}"))),
         }
     }
 
@@ -532,6 +605,9 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn can_seek(&self) -> bool {
+        if let Some(hls) = &self.hls {
+            return !hls.is_live();
+        }
         // SAFETY: self.input owns an opened AVFormatContext; iformat is set for every opened input and pb may be null.
         let (flagged, format, io_seeks) = unsafe {
             let ctx = self.input.as_ptr();
@@ -556,10 +632,20 @@ impl Demuxer for FfmpegDemuxer {
         if !self.can_seek() {
             return Err(crate::read_ahead::live_seek_refused());
         }
+        if let Some(hls) = self.hls.as_mut() {
+            return hls.seek(&mut self.input, &self.info, position);
+        }
         self.seek_micros(position.as_micros() as i64)
     }
 
+    fn hls(&self) -> Option<crate::media_info::HlsCounters> {
+        self.counters.clone()
+    }
+
     fn bytes_read(&self) -> Option<u64> {
+        if let Some(hls) = &self.hls {
+            return Some(hls.bytes_read());
+        }
         // SAFETY: self.input owns an opened AVFormatContext; pb is null for formats without an IO context and is only read here.
         unsafe {
             let pb = (*self.input.as_ptr()).pb;
@@ -568,6 +654,10 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
+        if let Some(hls) = self.hls.as_mut() {
+            hls.select(streams);
+            return Ok(());
+        }
         let rejoin_at = (self.input.format().name() == "hls"
             && self.can_seek()
             && self.starts_a_video_stream(streams))
@@ -599,6 +689,8 @@ impl FfmpegDemuxer {
             input,
             info,
             read_up_to_us: None,
+            hls: None,
+            counters: None,
         }
     }
 
@@ -992,6 +1084,17 @@ const PMT_PACKETS: usize = 4096;
 
 fn probe_input(url: &str, deadline: std::time::Instant) -> Option<ffmpeg::format::context::Input> {
     init().ok()?;
+    if crate::hls_stream::handles(url) {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match hls::open_within(url, left, &Arc::default()).ok()? {
+            hls::Opened::Lumina(opened) => {
+                let (input, _, fetch) = *opened;
+                fetch.limit(deadline.saturating_duration_since(std::time::Instant::now()));
+                return Some(input);
+            }
+            hls::Opened::Ffmpeg(_) => {}
+        }
+    }
     let path = url.strip_prefix("file://").unwrap_or(url);
     ffmpeg::format::input_with_interrupt(path, move || std::time::Instant::now() >= deadline).ok()
 }
@@ -1031,7 +1134,7 @@ pub fn probe_stream(url: &str, timeout: Duration) -> StreamProbe {
     let Some(mut input) = probe_input(url, deadline) else {
         return out;
     };
-    let is_ts = input.format().name().contains("mpegts");
+    let is_ts = input.format().name().contains("mpegts") && !crate::hls_stream::handles(url);
     let Some(stream) = input.streams().best(ffmpeg::media::Type::Video) else {
         return out;
     };

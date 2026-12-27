@@ -652,6 +652,7 @@ impl MediaVideoDecoder {
             .set_active_streams(&[video.index])
             .map_err(video_error)?;
         let demuxer = ReadAhead::spawn_checked(demuxer);
+        media.add_hls(demuxer.hls());
         Ok(Self {
             cancel,
             providers,
@@ -1029,6 +1030,7 @@ impl MediaVideoDecoder {
             return;
         };
         self.demuxer = joined.demuxer;
+        self.media.add_hls(self.demuxer.hls());
         self.info = joined.info;
         self.video = joined.video;
         self.decoder = joined.decoder;
@@ -1788,6 +1790,10 @@ impl MediaAudioDecoder {
 
     pub fn bytes_read(&self) -> Option<u64> {
         self.demuxer.bytes_read()
+    }
+
+    pub fn hls(&self) -> Option<crate::media_info::HlsCounters> {
+        self.demuxer.hls()
     }
 
     pub fn adopt_origin(&mut self, origin: Duration) {
@@ -2669,8 +2675,11 @@ mod tests {
     const MOVES_A_CLOCK_NOT_A_STREAM: [&str; 1] = ["frame_scheduler::seek_at"];
     const SEEKS_THE_PLATFORMS_OWN_PLAYER: [&str; 1] = ["macos_video::select_subtitle_track"];
     const ASKED_FOR_BY_THE_CLI: [&str; 2] = ["probe::read_rate", "probe::check"];
-    const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 2] =
-        ["ffmpeg_media::seek", "probe::measure_software_decode"];
+    const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 3] = [
+        "ffmpeg_media::seek",
+        "ffmpeg_media/hls::seek",
+        "probe::measure_software_decode",
+    ];
 
     #[test]
     fn no_action_on_a_live_stream_seeks_it() {

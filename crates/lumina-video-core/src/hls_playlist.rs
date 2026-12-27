@@ -1,0 +1,131 @@
+use std::collections::HashMap;
+use std::time::Duration;
+
+use m3u8_rs::{AlternativeMediaType, KeyMethod};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Init {
+    pub uri: String,
+    pub range: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Segment {
+    pub sequence: u64,
+    pub period: u64,
+    pub uri: String,
+    pub range: Option<(u64, u64)>,
+    pub init: Option<Init>,
+    pub duration: Duration,
+    pub discontinuity: bool,
+    pub key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaPlaylist {
+    pub target: Duration,
+    pub segments: Vec<Segment>,
+    pub ended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MasterPlaylist {
+    pub variants: Vec<String>,
+    pub renditions: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Playlist {
+    Media(MediaPlaylist),
+    Master(MasterPlaylist),
+}
+
+pub fn parse(base_url: &str, body: &[u8]) -> Result<Playlist, String> {
+    let mut terminated = body.to_vec();
+    if terminated.last() != Some(&b'\n') {
+        terminated.push(b'\n');
+    }
+    let base = url::Url::parse(base_url).ok();
+    let resolve = |raw: &str| -> String {
+        base.as_ref()
+            .and_then(|b| b.join(raw.trim()).ok())
+            .map(String::from)
+            .unwrap_or_else(|| raw.trim().to_string())
+    };
+    match m3u8_rs::parse_playlist_res(&terminated) {
+        Ok(m3u8_rs::Playlist::MasterPlaylist(master)) => Ok(Playlist::Master(MasterPlaylist {
+            variants: master
+                .variants
+                .iter()
+                .filter(|v| !v.is_i_frame)
+                .map(|v| resolve(&v.uri))
+                .collect(),
+            renditions: master
+                .alternatives
+                .iter()
+                .filter(|a| {
+                    a.uri.is_some()
+                        && matches!(
+                            a.media_type,
+                            AlternativeMediaType::Audio | AlternativeMediaType::Subtitles
+                        )
+                })
+                .count(),
+        })),
+        Ok(m3u8_rs::Playlist::MediaPlaylist(media)) => {
+            Ok(Playlist::Media(media_playlist(media, resolve)))
+        }
+        Err(_) => Err("not an HLS playlist".to_string()),
+    }
+}
+
+fn media_playlist(
+    media: m3u8_rs::MediaPlaylist,
+    resolve: impl Fn(&str) -> String,
+) -> MediaPlaylist {
+    let mut init = None;
+    let mut key = None;
+    let mut period = media.discontinuity_sequence;
+    let mut next_offsets: HashMap<String, u64> = HashMap::new();
+    let mut segments = Vec::with_capacity(media.segments.len());
+    for (sequence, segment) in (media.media_sequence..).zip(media.segments) {
+        if let Some(map) = segment.map {
+            init = Some(Init {
+                uri: resolve(&map.uri),
+                range: map.byte_range.map(|r| (r.offset.unwrap_or(0), r.length)),
+            });
+        }
+        if let Some(tag) = segment.key {
+            key = match tag.method {
+                KeyMethod::None => None,
+                KeyMethod::AES128 => Some("AES-128".to_string()),
+                KeyMethod::SampleAES => Some("SAMPLE-AES".to_string()),
+                KeyMethod::Other(other) => Some(other),
+            };
+        }
+        if segment.discontinuity {
+            period += 1;
+        }
+        let uri = resolve(&segment.uri);
+        let range = segment.byte_range.and_then(|r| {
+            let offset = r.offset.or_else(|| next_offsets.get(&uri).copied())?;
+            next_offsets.insert(uri.clone(), offset.saturating_add(r.length));
+            Some((offset, r.length))
+        });
+        segments.push(Segment {
+            sequence,
+            period,
+            uri,
+            range,
+            init: init.clone(),
+            duration: Duration::try_from_secs_f32(segment.duration).unwrap_or_default(),
+            discontinuity: segment.discontinuity,
+            key: key.clone(),
+        });
+    }
+    MediaPlaylist {
+        target: Duration::from_secs(media.target_duration.max(1)),
+        segments,
+        ended: media.end_list,
+    }
+}

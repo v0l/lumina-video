@@ -3059,6 +3059,7 @@ dependencies = [
  "js-sys",
  "libc",
  "libloading 0.8.9",
+ "m3u8-rs",
  "ndk",
  "ndk-context",
  "ndk-sys",
@@ -3152,6 +3153,16 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+]
+
+[[package]]
+name = "m3u8-rs"
+version = "6.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c94fe25bd0d08c68fd0fac4f9537f747246579cd270658fa9fee3d10af382716"
+dependencies = [
+ "chrono",
+ "nom",
 ]
 
 [[package]]
