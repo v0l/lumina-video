@@ -597,9 +597,29 @@ mod tests {
         assert!(!reject(&mut only, Alsa, &[Alsa]));
     }
 
-    #[cfg(all(target_os = "linux", feature = "pipewire"))]
+    #[cfg(target_os = "linux")]
     fn found_pulse() -> PulseChoice {
         PulseChoice::Found(PathBuf::from("/run/pulse/native"))
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "pipewire")))]
+    #[test]
+    fn without_the_pipewire_feature_pulseaudio_then_alsa_is_the_order() {
+        use cpal::HostId::{Alsa, PulseAudio};
+        assert_eq!(HOST_ORDER, [PulseAudio, Alsa]);
+        let (chosen, rejected) =
+            choose_host(HOST_ORDER, &[PulseAudio, Alsa], &found_pulse(), |_| Ok(()));
+        assert_eq!(chosen, PulseAudio);
+        assert!(rejected.is_empty(), "{rejected:?}");
+        let (chosen, rejected) = choose_host(
+            HOST_ORDER,
+            &[Alsa],
+            &PulseChoice::Unavailable(vec!["no socket here".into()]),
+            |_| Ok(()),
+        );
+        assert_eq!(chosen, Alsa);
+        assert_eq!(rejected.len(), 1, "{rejected:?}");
+        assert!(rejected[0].starts_with("PulseAudio: "), "{rejected:?}");
     }
 
     #[cfg(all(target_os = "linux", feature = "pipewire"))]
