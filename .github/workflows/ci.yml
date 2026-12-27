@@ -66,6 +66,7 @@ jobs:
       - run: cargo clippy --package lumina-video-core --no-default-features -- -D warnings
       - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features hwmedia,ffmpeg -- -D warnings
       - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features ffmpeg -- -D warnings
+      - run: cargo clippy -p lumina-video-core --all-targets --no-default-features --features ffmpeg,device-audio -- -D warnings
 
   test-linux:
     name: Test (Linux)
