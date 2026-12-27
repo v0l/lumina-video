@@ -306,6 +306,7 @@ fn frame_inputs(
         gpu: GpuCaps {
             name: "unused".into(),
             texture_format_16bit_norm: false,
+            external_memory_fd: false,
             rgb10a2_surface: false,
             max_texture_dimension: 0,
             dmabuf_import: Ok(()),

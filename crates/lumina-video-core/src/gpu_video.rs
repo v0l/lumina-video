@@ -225,6 +225,7 @@ pub struct VideoRenderer {
 struct CudaBridge {
     bridge: hwmedia::nvidia::CudaWgpuBridge,
     renderer: hwmedia::DeviceIdentity,
+    pinned_reported: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "hwmedia"))]
@@ -243,7 +244,11 @@ impl CudaBridge {
             .wgpu_bridge(device, queue)
             .map_err(|e| e.to_string())?;
         tracing::info!("cuda bridge opened on {renderer}");
-        Ok(Self { bridge, renderer })
+        Ok(Self {
+            bridge,
+            renderer,
+            pinned_reported: Default::default(),
+        })
     }
 }
 
@@ -642,6 +647,14 @@ impl VideoRenderer {
             .bridge
             .convert(surface.frame.clone())
             .map_err(|e| GpuVideoError::Import(format!("cuda bridge: {}", e.message)))?;
+        if bridged.route == hwmedia::nvidia::BridgeRoute::PinnedCpu
+            && !cuda
+                .pinned_reported
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let why = cuda.bridge.stats().last_refusal.unwrap_or_default();
+            tracing::warn!("cuda bridge copies frames through system memory: {why}");
+        }
         let mut planes = bridged.imported.planes.iter().map(|p| p.texture.clone());
         let (Some(luma), Some(chroma)) = (planes.next(), planes.next()) else {
             return Err(GpuVideoError::Import(
@@ -649,13 +662,14 @@ impl VideoRenderer {
             ));
         };
         let (width, height) = (bridged.imported.width, bridged.imported.height);
+        let format = surface.format();
         let mut texture = self.with_planes(
             device,
             [luma, chroma, self.dummy.clone()],
             width,
             height,
-            PixelFormat::Nv12,
-            true,
+            format,
+            bridged.route == hwmedia::nvidia::BridgeRoute::OpaqueFd,
         );
         texture.keepalive = Some(std::sync::Arc::new(bridged));
         Ok(texture)
@@ -950,6 +964,7 @@ impl VideoRenderer {
         let frame = converted.as_ref().unwrap_or(frame);
         let reusable = reuse.filter(|t| {
             !t.zero_copy
+                && !t.holds_surface_owner()
                 && t.width == frame.width
                 && t.height == frame.height
                 && t.format == frame.format

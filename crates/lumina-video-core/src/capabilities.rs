@@ -71,6 +71,7 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
     crate::playback_plan::GpuCaps {
         name: adapter.get_info().name,
         texture_format_16bit_norm: features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+        external_memory_fd: features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD),
         rgb10a2_surface: rgb10,
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
@@ -212,7 +213,8 @@ pub fn dmabuf_import(_device: &wgpu::Device) -> Result<(), String> {
     target_os = "ios"
 ))]
 pub fn wanted_features(adapter: &wgpu::Adapter) -> wgpu::Features {
-    adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+    adapter.features()
+        & (wgpu::Features::TEXTURE_FORMAT_16BIT_NORM | wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD)
 }
 
 #[cfg(any(
@@ -561,6 +563,7 @@ mod tests {
             gpu: GpuCaps {
                 name: "test gpu".into(),
                 texture_format_16bit_norm: false,
+                external_memory_fd: true,
                 rgb10a2_surface: false,
                 max_texture_dimension: 8192,
                 dmabuf_import: if dmabuf_import {
@@ -740,6 +743,23 @@ mod tests {
         assert_eq!(
             wanted_features(&adapter) & !adapter.features(),
             wgpu::Features::empty()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_opened_by_lumina_can_share_memory_with_the_cuda_bridge_when_the_adapter_can() {
+        let instance = wgpu::Instance::default();
+        let Ok((adapter, device, _queue)) = open_gpu(&instance, None, &GpuSelection::default())
+        else {
+            return;
+        };
+        let share = wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD;
+        assert_eq!(
+            device.features().contains(share),
+            adapter.features().contains(share),
+            "{}",
+            adapter.get_info().name
         );
     }
 
