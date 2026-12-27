@@ -128,6 +128,8 @@ fn matching(published: &[StreamInfo], fresh: &[StreamInfo], index: usize) -> Opt
 
 fn attach_extradata(packet: &mut ffmpeg::Packet, extradata: &[u8]) {
     use ffmpeg_next::packet::Mut;
+    // SAFETY: packet is a live AVPacket owned here; av_packet_new_side_data returns a buffer
+    // of exactly the asked size owned by the packet, or null, and the copy stays inside it.
     unsafe {
         let data = ffi::av_packet_new_side_data(
             packet.as_mut_ptr(),
