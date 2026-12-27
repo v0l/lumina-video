@@ -719,24 +719,60 @@ pub fn hwmedia_backend_report() -> (hwmedia::Capabilities, Vec<hwmedia::Error>) 
     #[cfg(target_os = "linux")]
     {
         let backend = hwmedia::LinuxBackend::probe();
-        let mut caps = hwmedia::Backend::capabilities(&backend);
-        for device in crate::decode_open::devices() {
-            let known = device.pci_bus_id.is_none()
-                || caps.entries.iter().any(|e| {
-                    let on = e.device.as_ref().and_then(|d| d.pci_bus_id.as_deref());
-                    on.and_then(pci_bus_id) == device.pci_bus_id
-                });
-            if !known {
-                let more = crate::decode_open::backend_for(&device).capabilities();
-                caps.entries.extend(more.entries);
-            }
-        }
+        let caps = hwmedia::Backend::capabilities(&backend);
+        let caps = with_device_caps(caps, &crate::decode_open::devices(), |device| {
+            crate::decode_open::backend_for(device).capabilities()
+        });
         (caps, backend.absent().to_vec())
     }
     #[cfg(not(target_os = "linux"))]
     {
         (hwmedia::default_backend().capabilities(), Vec::new())
     }
+}
+
+#[cfg(all(feature = "hwmedia", target_os = "linux"))]
+fn with_device_caps(
+    mut caps: hwmedia::Capabilities,
+    devices: &[crate::decode_open::Device],
+    mut probe: impl FnMut(&crate::decode_open::Device) -> hwmedia::Capabilities,
+) -> hwmedia::Capabilities {
+    for device in devices {
+        merge_device_caps(&mut caps, probe(device));
+    }
+    caps
+}
+
+#[cfg(all(feature = "hwmedia", target_os = "linux"))]
+fn merge_device_caps(caps: &mut hwmedia::Capabilities, more: hwmedia::Capabilities) {
+    for entry in more.entries {
+        let listed = caps.entries.iter().any(|e| {
+            e.media == entry.media
+                && e.direction == entry.direction
+                && e.codec == entry.codec
+                && e.implementation == entry.implementation
+                && e.provider == entry.provider
+                && same_device(e.device.as_ref(), entry.device.as_ref())
+        });
+        if !listed {
+            caps.entries.push(entry);
+        }
+    }
+}
+
+#[cfg(all(feature = "hwmedia", target_os = "linux"))]
+fn same_device(a: Option<&hwmedia::DeviceIdentity>, b: Option<&hwmedia::DeviceIdentity>) -> bool {
+    let key = |device: Option<&hwmedia::DeviceIdentity>| {
+        device.map(|d| {
+            (
+                d.pci_bus_id.as_deref().and_then(pci_bus_id),
+                d.uuid,
+                d.luid,
+                d.registry_id,
+            )
+        })
+    };
+    key(a) == key(b)
 }
 
 #[cfg(ffmpeg_backend)]
@@ -1115,6 +1151,75 @@ mod tests {
             }
         }
         assert_eq!(cells, 3 * 2 * 2 * 2 * 2 * 3);
+    }
+
+    #[cfg(all(feature = "hwmedia", target_os = "linux"))]
+    fn at(bus: &str) -> Option<hwmedia::DeviceIdentity> {
+        Some(hwmedia::DeviceIdentity {
+            pci_bus_id: Some(bus.into()),
+            ..Default::default()
+        })
+    }
+
+    #[cfg(all(feature = "hwmedia", target_os = "linux", ffmpeg_backend))]
+    #[test]
+    fn the_other_gpus_nvidia_decoders_survive_the_merge_and_the_rendering_gpu_plans_a_cuda_bridge()
+    {
+        use crate::playback_plan::*;
+        let mut vaapi_hevc = entry(
+            hwmedia::Codec::Hevc,
+            hwmedia::Implementation::Hardware,
+            &[8],
+        );
+        vaapi_hevc.provider = "vaapi".into();
+        vaapi_hevc.native = vec![hwmedia::NativeKind::DmaBuf];
+        vaapi_hevc.device = at("0000:21:00.0");
+        let mut nvidia_other = entry(
+            hwmedia::Codec::Hevc,
+            hwmedia::Implementation::Hardware,
+            &[8, 10],
+        );
+        nvidia_other.provider = "nvidia".into();
+        nvidia_other.device = at("0000:01:00.0");
+        let mut nvidia_renderer = nvidia_other.clone();
+        nvidia_renderer.device = at("0000:21:00.0");
+        let mut base = hwmedia::Capabilities::empty("linux");
+        base.entries.push(vaapi_hevc);
+        base.entries.push(nvidia_other.clone());
+        let device = |bus: &str, ordinal: usize| crate::decode_open::Device {
+            backend: "nvidia",
+            index: ordinal,
+            ordinal,
+            node: bus.into(),
+            pci_bus_id: Some(bus.into()),
+        };
+        let devices = [device("0000:01:00.0", 0), device("0000:21:00.0", 1)];
+        let caps = with_device_caps(base, &devices, |d| {
+            let mut one = hwmedia::Capabilities::empty("nvidia");
+            one.entries
+                .push(if d.pci_bus_id.as_deref() == Some("0000:01:00.0") {
+                    nvidia_other.clone()
+                } else {
+                    nvidia_renderer.clone()
+                });
+            one
+        });
+        let listed = hardware_decoders(&caps)
+            .into_iter()
+            .filter(|d| d.name == "nvidia hevc")
+            .filter_map(|d| d.pci_bus_id)
+            .collect::<Vec<_>>();
+        assert_eq!(listed, vec!["0000:01:00.0", "0000:21:00.0"]);
+        let mut inputs = inputs_for(&caps, &[], ("hevc", 10, 3840, 1604), false);
+        inputs.gpu.texture_format_16bit_norm = true;
+        for bus in ["0000:01:00.0", "0000:21:00.0"] {
+            inputs.gpu.pci_bus_id = Some(bus.into());
+            let planned = plan(&inputs, &[]);
+            let video = planned.video.clone().unwrap().unwrap();
+            assert_eq!(video.decoder.name, "nvidia hevc", "{bus}");
+            assert_eq!(video.decoder.pci_bus_id.as_deref(), Some(bus), "{bus}");
+            assert_eq!(video.frames, FrameRoute::CudaBridge, "{bus}");
+        }
     }
 
     fn measured(name: &str, rate: Option<f64>) -> crate::playback_plan::GpuCaps {
