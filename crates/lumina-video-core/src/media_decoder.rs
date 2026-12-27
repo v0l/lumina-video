@@ -104,6 +104,18 @@ fn provider_name(
     provider_caps(provider, stream, hardware).name
 }
 
+fn open_software(
+    providers: &MediaProviders,
+    video: &StreamInfo,
+    options: DecoderOptions,
+    reason: DecodePathReason,
+) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
+    let software = providers.software_video.as_ref();
+    let decoder = software.open(video, options).map_err(video_error)?;
+    let name = provider_name(software, video, false);
+    Ok((decoder, DecodePathInfo::software(reason).named(name)))
+}
+
 #[cfg(target_arch = "wasm32")]
 fn provider_name(
     provider: &dyn VideoDecoderProvider,
@@ -795,10 +807,7 @@ impl MediaVideoDecoder {
             ));
         }
         tracing::info!("software decode path: {reason:?}");
-        let software = providers.software_video.as_ref();
-        let decoder = software.open(video, options).map_err(video_error)?;
-        let name = provider_name(software, video, false);
-        Ok((decoder, DecodePathInfo::software(reason).named(name)))
+        open_software(providers, video, options, reason)
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -808,42 +817,12 @@ impl MediaVideoDecoder {
         _url: &str,
         hardware_disabled: bool,
     ) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
-        let options = decoder_options();
-        let mut reason = if hardware_disabled {
+        let reason = if hardware_disabled {
             DecodePathReason::HardwareDisabledByHost
-        } else if providers.hardware_video.is_empty() {
-            DecodePathReason::CapabilityQuery("no hardware decoder on this platform".into())
         } else {
-            DecodePathReason::CapabilityQuery("no hardware decoder supports this stream".into())
+            DecodePathReason::CapabilityQuery("decoder ranking is not compiled on wasm32".into())
         };
-        if !hardware_disabled {
-            for hw in &providers.hardware_video {
-                match hw.supports(video) {
-                    Ok(()) => match hw.open(video, options) {
-                        Ok(decoder) => {
-                            let label =
-                                hw.hardware_label(video).unwrap_or_else(|| hw.name().into());
-                            let mut info = DecodePathInfo::hardware(label);
-                            if let Some(note) = hw.frame_route_note(video) {
-                                info.reason = DecodePathReason::CapabilityQuery(note);
-                            }
-                            return Ok((decoder, info));
-                        }
-                        Err(e) => {
-                            tracing::warn!("{} failed to open: {e}", hw.name());
-                            reason = DecodePathReason::HardwareOpenFailed(e.to_string());
-                        }
-                    },
-                    Err(why) => reason = DecodePathReason::CapabilityQuery(why),
-                }
-            }
-        }
-        tracing::info!("software decode path: {reason:?}");
-        let decoder = providers
-            .software_video
-            .open(video, options)
-            .map_err(video_error)?;
-        Ok((decoder, DecodePathInfo::software(reason)))
+        open_software(providers, video, decoder_options(), reason)
     }
 
     fn selected_subtitle_stream(&self) -> Option<usize> {
