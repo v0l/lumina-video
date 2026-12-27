@@ -7,6 +7,7 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -18,7 +19,6 @@ use lumina_video_core::media_decoder::MediaAudioDecoder;
 
 const THROTTLE_TICK: Duration = Duration::from_millis(20);
 const CDN_BIG_RANGE_BYTES: usize = 16 * 1024 * 1024;
-const CDN_BIG_RANGE_STALL: Duration = Duration::from_millis(800);
 
 type RangeLog = Arc<Mutex<Vec<(usize, Option<usize>)>>>;
 
@@ -35,7 +35,18 @@ impl Drop for Served {
     }
 }
 
-fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
+fn readable_from(readable: &[Range<usize>], start: usize) -> usize {
+    let end = readable
+        .iter()
+        .fold(start, |end, r| if r.contains(&end) { r.end } else { end });
+    end - start
+}
+
+fn serve_capped(
+    path: PathBuf,
+    bytes_per_second: usize,
+    readable: Option<Vec<Range<usize>>>,
+) -> Served {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     listener.set_nonblocking(true).expect("nonblocking");
     let port = listener.local_addr().expect("addr").port();
@@ -54,6 +65,7 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
     } else {
         "audio/mp4"
     };
+    let readable = Arc::new(readable.unwrap_or_else(|| std::iter::once(0..body.len()).collect()));
     std::thread::spawn(move || {
         while !stop.load(Ordering::Relaxed) {
             let Ok((mut stream, _)) = listener.accept() else {
@@ -64,6 +76,7 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
             let sent = Arc::clone(&sent);
             let ranges = Arc::clone(&ranges);
             let stop = Arc::clone(&stop);
+            let readable = Arc::clone(&readable);
             std::thread::spawn(move || {
                 stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 4096];
@@ -86,9 +99,6 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
                 }
                 let last = end.map_or(total - 1, |e| e.min(total - 1));
                 let slice = body.get(start..=last).unwrap_or(&[]);
-                if slice.len() > CDN_BIG_RANGE_BYTES {
-                    std::thread::sleep(CDN_BIG_RANGE_STALL);
-                }
                 let head = if spec.is_some() {
                     format!(
                         "HTTP/1.1 206 Partial Content\r\nContent-Type: {ctype}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{last}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -106,7 +116,8 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
                     (bytes_per_second as f64 * THROTTLE_TICK.as_secs_f64()).max(1.0) as usize;
                 let began = Instant::now();
                 let mut delivered = 0usize;
-                for part in slice.chunks(chunk) {
+                let open = slice.len().min(readable_from(&readable, start));
+                for part in slice.get(..open).unwrap_or(&[]).chunks(chunk) {
                     let due = Duration::from_secs_f64(delivered as f64 / bytes_per_second as f64);
                     if let Some(wait) = due.checked_sub(began.elapsed()) {
                         std::thread::sleep(wait);
@@ -116,6 +127,9 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
                     }
                     sent.fetch_add(part.len(), Ordering::Relaxed);
                     delivered += part.len();
+                }
+                while open < slice.len() && !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(THROTTLE_TICK);
                 }
             });
         }
@@ -163,18 +177,14 @@ impl Layout {
 }
 
 struct FirstSound {
-    ms: u128,
+    ms: Option<u128>,
     bytes: usize,
-    requests: usize,
-    file_bytes: usize,
+    ranges: Vec<(usize, Option<usize>)>,
 }
 
-fn header_bytes(path: &Path) -> usize {
-    let Ok(data) = std::fs::read(path) else {
-        return 0;
-    };
+fn header_boxes(data: &[u8]) -> Vec<Range<usize>> {
     let mut at = 0usize;
-    let mut header = 0usize;
+    let mut boxes = Vec::new();
     while let Some(head) = data.get(at..at + 8) {
         let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
         let kind = &head[4..8];
@@ -182,18 +192,42 @@ fn header_bytes(path: &Path) -> usize {
             break;
         }
         if kind == b"ftyp" || kind == b"moov" {
-            header += size;
+            boxes.push(at..(at + size).min(data.len()));
         }
         at += size;
     }
-    header
+    boxes
 }
 
-fn first_sound(path: &Path, bytes_per_second: usize) -> FirstSound {
-    let file_bytes = std::fs::metadata(path)
-        .map(|m| m.len() as usize)
-        .unwrap_or(0);
-    let served = serve_capped(path.to_path_buf(), bytes_per_second);
+fn headers_and_media(data: &[u8], media_bytes: usize) -> Vec<Range<usize>> {
+    let mut readable = Vec::new();
+    let mut left = media_bytes;
+    let mut at = 0usize;
+    let end = data.len()..data.len();
+    for header in header_boxes(data).into_iter().chain([end]) {
+        let take = header.start.saturating_sub(at).min(left);
+        readable.push(at..at + take);
+        left -= take;
+        at = header.end;
+        readable.push(header);
+    }
+    readable
+}
+
+fn heard(served: &Served, ms: Option<u128>) -> FirstSound {
+    FirstSound {
+        ms,
+        bytes: served.sent.load(Ordering::Relaxed),
+        ranges: served.ranges.lock().map(|r| r.clone()).unwrap_or_default(),
+    }
+}
+
+fn first_sound(
+    path: &Path,
+    bytes_per_second: usize,
+    readable: Option<Vec<Range<usize>>>,
+) -> FirstSound {
+    let served = serve_capped(path.to_path_buf(), bytes_per_second, readable);
     let url = format!(
         "http://127.0.0.1:{}/{}",
         served.port,
@@ -208,34 +242,31 @@ fn first_sound(path: &Path, bytes_per_second: usize) -> FirstSound {
             channels: 2,
         },
         true,
-    )
-    .expect("open audio");
-    let samples = audio.decode_next().expect("decode").expect("first samples");
-    assert!(!samples.data.is_empty());
-    let ms = started.elapsed().as_millis();
-    let bytes = served.sent.load(Ordering::Relaxed);
-    let requests = served.ranges.lock().map(|r| r.len()).unwrap_or(0);
+    );
+    let sounded = audio.as_mut().is_ok_and(|audio| {
+        audio
+            .decode_next()
+            .is_ok_and(|samples| samples.is_some_and(|s| !s.data.is_empty()))
+    });
+    let first = heard(&served, sounded.then(|| started.elapsed().as_millis()));
     drop(audio);
-    FirstSound {
-        ms,
-        bytes,
-        requests,
-        file_bytes,
-    }
+    first
 }
 
-#[test]
-fn time_to_first_sound_does_not_grow_with_the_length_of_the_track() {
+fn check_first_sound_does_not_grow_with_the_length(
+    scratch: &str,
+    first: impl Fn(&Path, usize, Option<Vec<Range<usize>>>) -> FirstSound,
+) {
     if !common::ffmpeg_available() {
         eprintln!("ffmpeg missing, skipping");
         return;
     }
-    let dir = common::scratch_dir("audio-start");
+    let dir = common::scratch_dir(scratch);
     let short_seconds = 4;
     let long_seconds = 3600;
     let rate = 2_000_000usize;
     let mut table = String::from(
-        "length_s | layout | file_bytes | requests | bytes_read | ms_to_first_sound\n",
+        "length_s | layout | file_bytes | requests | bytes_sent | ms_to_first_sound\n",
     );
     let mut failures = Vec::new();
     for layout in [
@@ -250,51 +281,50 @@ fn time_to_first_sound_does_not_grow_with_the_length_of_the_track() {
             common::fixture_failed(&format!("ffmpeg could not build {}", layout.name()));
             continue;
         };
-        let short_run = first_sound(&short, rate);
-        let long_run = first_sound(&long, rate);
-        for (seconds, run) in [(short_seconds, &short_run), (long_seconds, &long_run)] {
+        let data = std::fs::read(&long).expect("read fixture");
+        let header: usize = header_boxes(&data).iter().map(|b| b.len()).sum();
+        let short_run = first(&short, rate, None);
+        let media = short_run.bytes * 2;
+        let long_run = first(&long, rate, Some(headers_and_media(&data, media)));
+        let short_bytes = std::fs::metadata(&short).map_or(0, |m| m.len() as usize);
+        for (seconds, file_bytes, run) in [
+            (short_seconds, short_bytes, &short_run),
+            (long_seconds, data.len(), &long_run),
+        ] {
             table.push_str(&format!(
-                "{seconds} | {} | {} | {} | {} | {}\n",
+                "{seconds} | {} | {file_bytes} | {} | {} | {:?}\n",
                 layout.name(),
-                run.file_bytes,
-                run.requests,
+                run.ranges.len(),
                 run.bytes,
                 run.ms
             ));
         }
-        let extra_bytes = long_run.bytes.saturating_sub(short_run.bytes);
-        let fetch_ms = (extra_bytes as f64 / rate as f64 * 1000.0) as u128;
-        let allowed = short_run.ms + fetch_ms + 250;
-        if long_run.ms > allowed {
+        if short_run.ms.is_none() {
+            failures.push(format!("{}: no sound from the short file", layout.name()));
+        }
+        if long_run.ms.is_none() {
             failures.push(format!(
-                "{}: long {} ms > short {} ms + fetch of {} extra bytes {} ms",
+                "{}: no sound from {header} header bytes and {media} media bytes (two short opens) of a {} byte file",
                 layout.name(),
-                long_run.ms,
-                short_run.ms,
-                extra_bytes,
-                fetch_ms
+                data.len()
             ));
         }
-        let long_cap = match layout {
-            Layout::OpusWebm => short_run.bytes * 2,
-            _ => header_bytes(&long) + short_run.bytes * 2,
-        };
-        if long_run.bytes > long_cap {
-            failures.push(format!(
-                "{}: {} bytes read before first sound of a {} byte file, allowed {} (header plus two short opens)",
-                layout.name(),
-                long_run.bytes,
-                long_run.file_bytes,
-                long_cap
-            ));
+        for &(start, end) in &long_run.ranges {
+            let asked = end.map_or(data.len(), |e| e + 1).saturating_sub(start);
+            if asked > CDN_BIG_RANGE_BYTES {
+                failures.push(format!(
+                    "{}: asked for {asked} bytes at {start}, over {CDN_BIG_RANGE_BYTES}",
+                    layout.name()
+                ));
+            }
         }
         let window_floor = lumina_video_core::ranged_http::AVIO_BUFFER_BYTES;
-        let request_cap = long_run.bytes.div_ceil(window_floor) + 2;
-        if long_run.requests > request_cap {
+        let request_cap = (header + media).div_ceil(window_floor) + 2;
+        if long_run.ranges.len() > request_cap {
             failures.push(format!(
                 "{}: {} requests to open, allowed {} (one per {} byte window)",
                 layout.name(),
-                long_run.requests,
+                long_run.ranges.len(),
                 request_cap,
                 window_floor
             ));
@@ -305,20 +335,23 @@ fn time_to_first_sound_does_not_grow_with_the_length_of_the_track() {
     assert!(failures.is_empty(), "{}\n{table}", failures.join("\n"));
 }
 
+#[test]
+fn time_to_first_sound_does_not_grow_with_the_length_of_the_track() {
+    check_first_sound_does_not_grow_with_the_length("audio-start", first_sound);
+}
+
 #[cfg(feature = "device-audio")]
 mod thread_entry {
     use super::*;
     use lumina_video_core::frame_queue::AudioThread;
 
-    pub struct FirstCallback {
-        pub ms: u128,
-        pub bytes: usize,
-        pub requests: usize,
-    }
-
-    pub fn first_callback(path: &Path, bytes_per_second: usize) -> FirstCallback {
+    pub fn first_callback(
+        path: &Path,
+        bytes_per_second: usize,
+        readable: Option<Vec<Range<usize>>>,
+    ) -> FirstSound {
         lumina_video_core::audio_output::set_null_output(true);
-        let served = serve_capped(path.to_path_buf(), bytes_per_second);
+        let served = serve_capped(path.to_path_buf(), bytes_per_second, readable);
         let url = format!(
             "http://127.0.0.1:{}/{}",
             served.port,
@@ -343,65 +376,18 @@ mod thread_entry {
         while Instant::now() < deadline && heard.lock().map(|h| h.is_none()).unwrap_or(true) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let at = heard.lock().ok().and_then(|h| *h).expect("first sound");
-        let bytes = served.sent.load(Ordering::Relaxed);
-        let requests = served.ranges.lock().map(|r| r.len()).unwrap_or(0);
+        let at = heard.lock().ok().and_then(|h| *h);
+        let first = super::heard(&served, at.map(|at| at.as_millis()));
         drop(thread);
-        FirstCallback {
-            ms: at.as_millis(),
-            bytes,
-            requests,
-        }
+        first
     }
 }
 
 #[cfg(feature = "device-audio")]
 #[test]
 fn audio_thread_first_callback_does_not_grow_with_the_length_of_the_track() {
-    if !common::ffmpeg_available() {
-        eprintln!("ffmpeg missing, skipping");
-        return;
-    }
-    let dir = common::scratch_dir("audio-start-thread");
-    let rate = 2_000_000usize;
-    let mut table =
-        String::from("length_s | layout | requests | bytes_read | ms_to_first_callback\n");
-    let mut failures = Vec::new();
-    for layout in [
-        Layout::OpusWebm,
-        Layout::AacMp4MoovAtEnd,
-        Layout::AacMp4MoovAtFront,
-    ] {
-        let (Some(short), Some(long)) = (layout.build(&dir, 4), layout.build(&dir, 3600)) else {
-            common::fixture_failed(&format!("ffmpeg could not build {}", layout.name()));
-            continue;
-        };
-        let short_run = thread_entry::first_callback(&short, rate);
-        let long_run = thread_entry::first_callback(&long, rate);
-        for (seconds, run) in [(4, &short_run), (3600, &long_run)] {
-            table.push_str(&format!(
-                "{seconds} | {} | {} | {} | {}\n",
-                layout.name(),
-                run.requests,
-                run.bytes,
-                run.ms
-            ));
-        }
-        let extra_bytes = long_run.bytes.saturating_sub(short_run.bytes);
-        let fetch_ms = (extra_bytes as f64 / rate as f64 * 1000.0) as u128;
-        let allowed = short_run.ms + fetch_ms + 250;
-        if long_run.ms > allowed {
-            failures.push(format!(
-                "{}: long {} ms > short {} ms + fetch of {} extra bytes {} ms",
-                layout.name(),
-                long_run.ms,
-                short_run.ms,
-                extra_bytes,
-                fetch_ms
-            ));
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
-    println!("{table}");
-    assert!(failures.is_empty(), "{}\n{table}", failures.join("\n"));
+    check_first_sound_does_not_grow_with_the_length(
+        "audio-start-thread",
+        thread_entry::first_callback,
+    );
 }

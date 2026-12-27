@@ -340,6 +340,30 @@ fn is_plain_http_location(location: &str) -> bool {
         && !crate::media_info::is_adaptive_url(location)
 }
 
+fn open_options(location: &str) -> ffmpeg::Dictionary<'static> {
+    let mut options = ffmpeg::Dictionary::new();
+    if is_network_location(location) || location.starts_with("data:") {
+        options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
+        options.set("timeout", NETWORK_READ_TIMEOUT_US);
+        options.set("http_persistent", "0");
+        if is_plain_http_location(location) {
+            options.set("reconnect", "1");
+            options.set("reconnect_on_network_error", "1");
+            options.set("reconnect_delay_max", "4");
+            options.set("reconnect_max_retries", "5");
+        }
+    }
+    if location.starts_with("data:") {
+        options.set("allowed_extensions", "ALL");
+        options.set("protocol_whitelist", "data,file,http,https,tcp,tls,crypto");
+    }
+    if is_live_tuner_location(location) {
+        options.set("analyzeduration", &live_analyze_us().to_string());
+        options.set("probesize", &live_probe_bytes().to_string());
+    }
+    options
+}
+
 fn input_of(
     io: ffmpeg::format::context::StreamIo,
     location: &str,
@@ -443,26 +467,6 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
                 crate::media_info::redact_credentials(url)
             )));
         }
-        let mut options = ffmpeg::Dictionary::new();
-        if is_network_location(location) || location.starts_with("data:") {
-            options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
-            options.set("timeout", NETWORK_READ_TIMEOUT_US);
-            options.set("http_persistent", "0");
-            if is_plain_http_location(location) {
-                options.set("reconnect", "1");
-                options.set("reconnect_on_network_error", "1");
-                options.set("reconnect_delay_max", "4");
-                options.set("reconnect_max_retries", "5");
-            }
-        }
-        if location.starts_with("data:") {
-            options.set("allowed_extensions", "ALL");
-            options.set("protocol_whitelist", "data,file,http,https,tcp,tls,crypto");
-        }
-        if is_live_tuner_location(location) {
-            options.set("analyzeduration", &live_analyze_us().to_string());
-            options.set("probesize", &live_probe_bytes().to_string());
-        }
         let mut left = None;
         if crate::hls_stream::handles(location) {
             match hls::open(location, &cancel)? {
@@ -495,7 +499,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
                         still_opening.load(Ordering::Acquire) && Instant::now() >= by
                     })
             },
-            options,
+            open_options(location),
         );
         opening.store(false, Ordering::Release);
         if by.is_some_and(|by| Instant::now() >= by) {
@@ -1096,7 +1100,12 @@ fn probe_input(url: &str, deadline: std::time::Instant) -> Option<ffmpeg::format
         }
     }
     let path = url.strip_prefix("file://").unwrap_or(url);
-    ffmpeg::format::input_with_interrupt(path, move || std::time::Instant::now() >= deadline).ok()
+    ffmpeg::format::input_with_interrupt_and_dictionary(
+        path,
+        move || std::time::Instant::now() >= deadline,
+        open_options(path),
+    )
+    .ok()
 }
 
 fn is_annexb(data: &[u8]) -> bool {
