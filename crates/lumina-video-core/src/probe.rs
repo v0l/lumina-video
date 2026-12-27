@@ -296,7 +296,7 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
         unread.push("audio sinks: the cpal host lists no output devices".into());
         return Vec::new();
     };
-    devices
+    let sinks: Vec<Value> = devices
         .map(|d| {
             let name = crate::audio_output::device_name_of(&d);
             match crate::capabilities::sink_range(&d) {
@@ -314,7 +314,11 @@ fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
                 }
             }
         })
-        .collect()
+        .collect();
+    if sinks.is_empty() {
+        unread.push("audio sinks: the cpal host listed no output".into());
+    }
+    sinks
 }
 
 #[cfg(device_audio_backend)]

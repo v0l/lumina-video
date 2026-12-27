@@ -48,7 +48,7 @@ pub fn deinterlace_caps(
         Ok(ms) => {
             let megapixels =
                 f64::from(width) * f64::from(height) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
-            caps.adaptive_ms_per_megapixel = (megapixels > 0.0).then(|| ms / megapixels);
+            caps.adaptive_ms_per_megapixel = (megapixels > 0.0).then_some(ms / megapixels);
         }
         Err(e) => tracing::warn!("deinterlace cost not measured: {e}"),
     }

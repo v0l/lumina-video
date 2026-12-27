@@ -104,12 +104,18 @@ fn serve_capped(path: PathBuf, bytes_per_second: usize) -> Served {
                 }
                 let chunk =
                     (bytes_per_second as f64 * THROTTLE_TICK.as_secs_f64()).max(1.0) as usize;
+                let began = Instant::now();
+                let mut delivered = 0usize;
                 for part in slice.chunks(chunk) {
+                    let due = Duration::from_secs_f64(delivered as f64 / bytes_per_second as f64);
+                    if let Some(wait) = due.checked_sub(began.elapsed()) {
+                        std::thread::sleep(wait);
+                    }
                     if stop.load(Ordering::Relaxed) || stream.write_all(part).is_err() {
                         break;
                     }
                     sent.fetch_add(part.len(), Ordering::Relaxed);
-                    std::thread::sleep(THROTTLE_TICK);
+                    delivered += part.len();
                 }
             });
         }
