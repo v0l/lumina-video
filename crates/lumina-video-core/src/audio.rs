@@ -1200,11 +1200,30 @@ mod cpal_impl {
     use cpal::traits::{DeviceTrait, StreamTrait};
     use cpal::{FromSample, SampleFormat, SizedSample, I24};
 
+    struct OutputStream {
+        retired: Arc<AtomicBool>,
+        stream: cpal::Stream,
+    }
+
+    impl std::ops::Deref for OutputStream {
+        type Target = cpal::Stream;
+
+        fn deref(&self) -> &Self::Target {
+            &self.stream
+        }
+    }
+
+    impl Drop for OutputStream {
+        fn drop(&mut self) {
+            self.retired.store(true, Ordering::Release);
+        }
+    }
+
     /// cpal-based audio player backed by a ring buffer.
     pub struct AudioPlayer {
         /// Shared audio handle for volume/mute/position control.
         handle: AudioHandle,
-        session: crate::audio_buffer::TuningSession<cpal::Stream>,
+        session: crate::audio_buffer::TuningSession<OutputStream>,
         began: std::time::Instant,
         /// Device output sample rate in Hz.
         device_sample_rate: u32,
@@ -1261,7 +1280,10 @@ mod cpal_impl {
                         .unwrap_or(default.channels())
                 })
                 .unwrap_or(default.channels());
-            Ok(max.max(default.channels()))
+            let behind_alias = crate::audio_output::default_sink_channels(&device).unwrap_or(0);
+            Ok(crate::audio_output::usable_channels(
+                max.max(default.channels()).max(behind_alias),
+            ))
         }
 
         pub fn new_ring_buffer_with_channels(
@@ -1589,7 +1611,7 @@ mod cpal_impl {
         handle: AudioHandle,
         playing: Arc<AtomicBool>,
         policy: &crate::audio_buffer::AudioBufferPolicy,
-    ) -> Result<cpal::Stream, String> {
+    ) -> Result<OutputStream, String> {
         match sample_format {
             SampleFormat::I8 => {
                 build_cpal_stream_typed::<i8>(device, config, consumer, handle, playing, policy)
@@ -1635,7 +1657,7 @@ mod cpal_impl {
         handle: AudioHandle,
         playing: Arc<AtomicBool>,
         policy: &crate::audio_buffer::AudioBufferPolicy,
-    ) -> Result<cpal::Stream, String>
+    ) -> Result<OutputStream, String>
     where
         T: SizedSample + FromSample<f32>,
     {
@@ -1644,6 +1666,8 @@ mod cpal_impl {
         let error_handle = handle;
         let config_channels = config.channels;
         let callback_policy = policy.clone();
+        let retired = Arc::new(AtomicBool::new(false));
+        let error_retired = retired.clone();
         let samples_per_sec = u64::from(config.sample_rate) * u64::from(config.channels);
 
         let stream = device
@@ -1658,6 +1682,9 @@ mod cpal_impl {
                     pump.fill_with(data, playing.load(Ordering::Acquire), T::from_sample);
                 },
                 move |err: cpal::Error| {
+                    if error_retired.load(Ordering::Acquire) {
+                        return;
+                    }
                     if crate::audio_output::ends_stream(err.kind()) {
                         tracing::error!("cpal audio error: {err}");
                         error_handle.report_start_failure(format!("cpal audio error: {err}"));
@@ -1670,7 +1697,7 @@ mod cpal_impl {
             .map_err(|e| format!("Failed to build cpal stream: {e}"))?;
 
         stream.pause().ok(); // Start paused
-        Ok(stream)
+        Ok(OutputStream { retired, stream })
     }
 
     pub(crate) fn output_stream_config(
@@ -1729,12 +1756,23 @@ mod cpal_impl {
         let Ok(configs) = device.supported_output_configs() else {
             return false;
         };
+        let host = device
+            .id()
+            .ok()
+            .map(|i| i.host().name())
+            .unwrap_or("unknown");
+
+        let behind_alias = crate::audio_output::default_sink_channels(device).unwrap_or(0);
 
         configs.into_iter().any(|cfg| {
-            cfg.channels() == channels
+            (crate::audio_output::usable_channels(cfg.channels()) == channels
+                || (channels > 2 && channels <= behind_alias))
                 && cfg.sample_format() == sample_format
-                && sample_rate >= cfg.min_sample_rate()
-                && sample_rate <= cfg.max_sample_rate()
+                && crate::audio_buffer::host_takes_rate(
+                    host,
+                    (cfg.min_sample_rate(), cfg.max_sample_rate()),
+                    sample_rate,
+                )
         })
     }
 

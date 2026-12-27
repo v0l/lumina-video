@@ -8,6 +8,10 @@ pub fn is_server_host(name: &str) -> bool {
     matches!(name, "PulseAudio" | "PipeWire" | "JACK")
 }
 
+pub fn host_takes_rate(host: &str, listed: (u32, u32), rate: u32) -> bool {
+    matches!(host, "PulseAudio" | "PipeWire") || (listed.0..=listed.1).contains(&rate)
+}
+
 pub const P99_DENOMINATOR: usize = 100;
 pub const TAIL_EVENTS_NEEDED: usize = 50;
 pub const REFILLS_NEEDED: usize = TAIL_EVENTS_NEEDED * P99_DENOMINATOR;
@@ -407,9 +411,14 @@ pub fn plan_hosted(
         }
     }
     if !default_failed(device, history, refusals) || out.is_empty() {
-        out.push(default(format!(
-            "{device}: every fixed size was refused or none is offered, using its default buffer"
-        )));
+        out.push(default(match server_floor {
+            Some(floor) if floor > reported_max => format!(
+                "{device}: the floor of {floor} frames is above the largest size it offers ({reported_max}), using its default buffer"
+            ),
+            _ => format!(
+                "{device}: every fixed size was refused or none is offered, using its default buffer"
+            ),
+        }));
     }
     out
 }
@@ -961,6 +970,16 @@ mod tests {
         let narrow = Some((32, 2048));
         let server = AudioBufferPolicy::default().with_server_floor(Some(24_000));
         assert!(!server.retry_without_default("graph sink", narrow, "refused"));
+        assert!(server.plan_for("graph sink", narrow)[0]
+            .reason
+            .contains("above the largest size it offers (2048)"));
+        for host in ["PulseAudio", "PipeWire"] {
+            assert!(host_takes_rate(host, (48_000, 48_000), 44_100), "{host}");
+        }
+        for host in ["ALSA", "CoreAudio", "WASAPI", "AAudio", "JACK"] {
+            assert!(!host_takes_rate(host, (48_000, 48_000), 44_100), "{host}");
+            assert!(host_takes_rate(host, (44_100, 48_000), 44_100), "{host}");
+        }
         let roomy = AudioBufferPolicy::default().with_server_floor(Some(floor));
         assert!(roomy.retry_without_default("other sink", Some((1, 1 << 21)), "refused"));
         let hardware = AudioBufferPolicy::default().plan_for("alsa", range);

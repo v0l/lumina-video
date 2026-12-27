@@ -304,9 +304,11 @@ fn open_host(id: cpal::HostId) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
-fn surround_node(pulse_default: &str, channels: u16) -> Option<String> {
-    let sink = pulse_default.strip_prefix("pulseaudio:")?;
-    (channels > 2).then(|| format!("pipewire:{sink}"))
+fn alias_channels(pulse_default: Option<u16>, sinks: &[u16]) -> Option<u16> {
+    pulse_default.or(match sinks {
+        [only] => Some(*only),
+        _ => None,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -330,23 +332,28 @@ fn default_sink_name(_device: &cpal::Device) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn surround_default(host: &cpal::Host) -> Option<cpal::Device> {
-    if host.id() != cpal::HostId::PipeWire {
+pub(crate) fn default_sink_channels(device: &cpal::Device) -> Option<u16> {
+    if device.id().ok()?.to_string() != "pipewire:output_default" {
         return None;
     }
-    let sink = pulse_default_sink()?;
-    let channels = sink.default_output_config().ok()?.channels();
-    let node = surround_node(&sink.id().ok()?.to_string(), channels)?;
-    let found = host
+    let pulse = pulse_default_sink().and_then(|sink| sink.default_output_config().ok());
+    let host = cpal::host_from_id(cpal::HostId::PipeWire).ok()?;
+    let sinks: Vec<u16> = host
         .output_devices()
         .ok()?
-        .find(|d| d.id().is_ok_and(|i| i.to_string() == node))?;
-    tracing::info!("default sink has {channels} channels, opening it as {node}");
-    Some(found)
+        .filter(|d| {
+            d.id()
+                .is_ok_and(|i| i.to_string() != "pipewire:sink_default")
+                && d.description()
+                    .is_ok_and(|x| x.direction() == cpal::DeviceDirection::Duplex)
+        })
+        .filter_map(|d| Some(d.default_output_config().ok()?.channels()))
+        .collect();
+    alias_channels(pulse.map(|c| c.channels()), &sinks).map(usable_channels)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn surround_default(_host: &cpal::Host) -> Option<cpal::Device> {
+pub(crate) fn default_sink_channels(_device: &cpal::Device) -> Option<u16> {
     None
 }
 
@@ -435,6 +442,7 @@ pub(crate) fn usable_channels(reported: u16) -> u16 {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn sinks_only(
     listed: Vec<(OutputDevice, cpal::DeviceDirection)>,
     pulse_default: Option<&str>,
@@ -476,8 +484,7 @@ pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, Stri
             None => tracing::warn!("audio output {wanted} not found, using the system default"),
         }
     }
-    surround_default(host)
-        .or_else(|| host.default_output_device())
+    host.default_output_device()
         .ok_or_else(|| "No audio output device available".to_string())
 }
 
@@ -672,15 +679,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_surround_default_sink_is_opened_as_its_own_node() {
-        assert_eq!(
-            surround_node("pulseaudio:hdmi", 6),
-            Some("pipewire:hdmi".to_string())
-        );
-        assert_eq!(surround_node("pulseaudio:hdmi", 2), None);
-        assert_eq!(surround_node("alsa:default", 8), None);
+    fn the_default_alias_takes_the_channel_count_of_the_sink_behind_it() {
+        assert_eq!(alias_channels(Some(6), &[2, 6]), Some(6));
+        assert_eq!(alias_channels(Some(2), &[8]), Some(2));
+        assert_eq!(alias_channels(None, &[6]), Some(6));
+        assert_eq!(alias_channels(None, &[6, 2]), None);
+        assert_eq!(alias_channels(None, &[]), None);
     }
 
+    #[cfg(target_os = "linux")]
     fn out(id: &str) -> OutputDevice {
         OutputDevice {
             id: id.into(),
@@ -689,6 +696,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_pipewire_list_holds_each_sink_once_with_the_default_marked() {
         use cpal::DeviceDirection::{Duplex, Output};

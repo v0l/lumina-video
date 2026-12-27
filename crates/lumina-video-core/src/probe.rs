@@ -290,13 +290,18 @@ fn sink_rows(drm: &Path, asound: &Path) -> Vec<Value> {
 
 #[cfg(device_audio_backend)]
 fn sinks_json(unread: &mut Vec<String>) -> Vec<Value> {
-    use cpal::traits::HostTrait;
+    use cpal::traits::{DeviceTrait, HostTrait};
     let host = crate::audio_output::system_host();
     let Ok(devices) = host.output_devices() else {
         unread.push("audio sinks: the cpal host lists no output devices".into());
         return Vec::new();
     };
+    let listed = crate::audio_output::output_devices();
     let sinks: Vec<Value> = devices
+        .filter(|d| {
+            d.id()
+                .is_ok_and(|i| listed.iter().any(|l| l.id == i.to_string()))
+        })
         .map(|d| {
             let name = crate::audio_output::device_name_of(&d);
             match crate::capabilities::sink_range(&d) {
