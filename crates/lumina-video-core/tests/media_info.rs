@@ -137,6 +137,35 @@ fn selecting_audio_track_updates_selection_and_keeps_playing() {
 }
 
 #[test]
+fn position_never_steps_backwards_after_a_seek() {
+    let Some((dir, mkv)) = fixture() else { return };
+    let mut player = open(&mkv);
+    player.play_with_muted(true);
+    wait_for("first frame", || player.poll_frame());
+    player.set_speed(2.0);
+    wait_for("speed accepted", || {
+        player.poll_frame();
+        (player.speed() == 2.0).then_some(())
+    });
+    player.seek(Duration::from_millis(500));
+    let started = Instant::now();
+    let mut last = Duration::ZERO;
+    let mut samples = Vec::new();
+    while started.elapsed() < Duration::from_millis(2000) {
+        player.poll_frame();
+        let now = player.position();
+        samples.push(now);
+        assert!(
+            now >= last,
+            "position stepped backwards from {last:?} to {now:?}, samples {samples:?}"
+        );
+        last = now;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
 fn seek_keeps_playback_rate() {
     let Some((dir, mkv)) = fixture() else { return };
     let mut player = open(&mkv);
