@@ -211,7 +211,7 @@ fn run(
     Ok(())
 }
 
-fn is_timeout(e: &std::io::Error) -> bool {
+pub fn is_timeout(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -308,6 +308,17 @@ mod tests {
         let tap = StreamTap::start(&format!("http://127.0.0.1:{port}/")).unwrap();
         let r = wait_for(&tap, |r| r.errors_per_min > 0);
         assert_eq!(r.errors_per_min, 1);
+    }
+
+    #[test]
+    fn a_would_block_and_a_timed_out_socket_read_are_both_timeouts() {
+        for kind in [std::io::ErrorKind::WouldBlock, std::io::ErrorKind::TimedOut] {
+            assert!(is_timeout(&std::io::Error::new(kind, "x")));
+        }
+        assert!(!is_timeout(&std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "x"
+        )));
     }
 
     #[test]

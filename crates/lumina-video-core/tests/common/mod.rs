@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use lumina_video_core::metrics::stream_tap::is_timeout;
+
 pub fn build_hls(dir: &Path) -> bool {
     build_hls_for(dir, 6)
 }
@@ -368,7 +370,7 @@ pub fn serve_idle_dropping(
                                 at += n;
                                 progressed = std::time::Instant::now();
                             }
-                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            Err(e) if is_timeout(&e) => {
                                 if progressed.elapsed() >= idle {
                                     s.idle_closes.fetch_add(1, Ordering::Relaxed);
                                     return;
@@ -391,7 +393,7 @@ pub fn serve_idle_dropping(
                         Ok(0) => {
                             return;
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        Err(e) if is_timeout(&e) => {
                             if last.elapsed() >= idle {
                                 s.idle_closes.fetch_add(1, Ordering::Relaxed);
                                 let _ = stream.set_read_timeout(None);
