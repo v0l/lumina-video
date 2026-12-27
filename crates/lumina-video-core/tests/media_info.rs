@@ -154,6 +154,10 @@ fn seek_keeps_playback_rate() {
             .map(|f| f.pts)
             .filter(|p| *p >= Duration::from_millis(400))
     });
+    wait_for("the clock to settle after the seek", || {
+        player.poll_frame();
+        (player.position() > Duration::from_millis(1500)).then_some(())
+    });
     let started = Instant::now();
     let clock_start = player.position();
     let mut last = first;
