@@ -1,4 +1,7 @@
-#![cfg(all(feature = "ffmpeg", any(target_os = "linux", target_os = "macos")))]
+#![cfg(all(
+    feature = "ffmpeg",
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
 
 mod common;
 

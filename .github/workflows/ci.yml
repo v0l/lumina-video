@@ -222,7 +222,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --package lumina-video-core --features windows-native-video --test hls_adaptive -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($suite in 'hls_download','hls_offset','hls_audio_requests','split_av_hls','stall','windows_media_info','no_gstreamer','fixtures_required','audio_passthrough') {
+          foreach ($suite in 'hls_download','hls_fetch','hls_offset','hls_audio_requests','split_av_hls','stall','windows_media_info','no_gstreamer','fixtures_required','audio_passthrough') {
             cargo test --package lumina-video-core --features windows-native-video --test $suite -- --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
