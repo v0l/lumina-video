@@ -466,10 +466,12 @@ fn sinks_only(
 }
 
 fn same_device(wanted: &str, listed: &str) -> bool {
-    wanted == listed
-        || wanted
-            .strip_prefix("pulseaudio:")
-            .is_some_and(|node| listed.strip_prefix("pipewire:") == Some(node))
+    let node = |id: &str| {
+        id.strip_prefix("pulseaudio:")
+            .or_else(|| id.strip_prefix("pipewire:"))
+            .map(str::to_string)
+    };
+    wanted == listed || node(wanted).is_some_and(|n| node(listed) == Some(n))
 }
 
 fn find_device(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
@@ -745,9 +747,11 @@ mod tests {
     }
 
     #[test]
-    fn a_saved_pulse_device_is_the_same_node_under_pipewire() {
+    fn a_saved_server_device_is_the_same_node_under_the_other_server() {
         assert!(same_device("pipewire:hdmi", "pipewire:hdmi"));
         assert!(same_device("pulseaudio:hdmi", "pipewire:hdmi"));
+        assert!(same_device("pipewire:hdmi", "pulseaudio:hdmi"));
+        assert!(!same_device("pipewire:hdmi", "alsa:hdmi"));
         assert!(!same_device("pulseaudio:hdmi", "pipewire:usb"));
         assert!(!same_device("alsa:hdmi", "pipewire:hdmi"));
     }

@@ -1762,7 +1762,10 @@ mod cpal_impl {
             .map(|i| i.host().name())
             .unwrap_or("unknown");
 
-        let behind_alias = crate::audio_output::default_sink_channels(device).unwrap_or(0);
+        let behind_alias = (channels > 2)
+            .then(|| crate::audio_output::default_sink_channels(device))
+            .flatten()
+            .unwrap_or(0);
 
         configs.into_iter().any(|cfg| {
             (crate::audio_output::usable_channels(cfg.channels()) == channels
