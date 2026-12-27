@@ -372,6 +372,13 @@ pub fn plan_hosted(
         Some((lo, hi)) => (reported_min.max(lo), reported_max.min(hi)),
         None => (reported_min, reported_max),
     };
+    let server_floor = server_floor.map(|floor| {
+        if default_failed(device, history, refusals) {
+            floor.min(max)
+        } else {
+            floor
+        }
+    });
     let min = match server_floor {
         Some(floor) => min.max(floor),
         None => min,
@@ -969,10 +976,20 @@ mod tests {
             .any(|l| l.contains("rejected DeviceDefault")));
         let narrow = Some((32, 2048));
         let server = AudioBufferPolicy::default().with_server_floor(Some(24_000));
-        assert!(!server.retry_without_default("graph sink", narrow, "refused"));
         assert!(server.plan_for("graph sink", narrow)[0]
             .reason
             .contains("above the largest size it offers (2048)"));
+        assert!(server.retry_without_default("graph sink", narrow, "underran"));
+        assert_eq!(
+            server.plan_for("graph sink", narrow)[0].choice,
+            BufferChoice::Fixed(2048)
+        );
+        server.note_refused("graph sink", 2048, "underran");
+        assert_eq!(
+            server.plan_for("graph sink", narrow)[0].choice,
+            BufferChoice::DeviceDefault
+        );
+        assert!(!server.retry_without_default("graph sink", narrow, "underran"));
         for host in ["PulseAudio", "PipeWire"] {
             assert!(host_takes_rate(host, (48_000, 48_000), 44_100), "{host}");
         }

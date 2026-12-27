@@ -187,7 +187,7 @@ pub fn choose_device_id<'a>(
     wanted: Option<&str>,
     listed: &'a [OutputDevice],
 ) -> Option<&'a OutputDevice> {
-    wanted.and_then(|w| listed.iter().find(|d| d.id == w))
+    wanted.and_then(|w| listed.iter().find(|d| same_device(w, &d.id)))
 }
 
 pub const PULSE_SOCKET_CANDIDATES: [&str; 2] = ["/var/run/pulse/native", "/run/pulse/native"];
@@ -691,7 +691,6 @@ mod tests {
         assert_eq!(alias_channels(None, &[]), None);
     }
 
-    #[cfg(target_os = "linux")]
     fn out(id: &str) -> OutputDevice {
         OutputDevice {
             id: id.into(),
@@ -752,6 +751,8 @@ mod tests {
         assert!(same_device("pulseaudio:hdmi", "pipewire:hdmi"));
         assert!(same_device("pipewire:hdmi", "pulseaudio:hdmi"));
         assert!(!same_device("pipewire:hdmi", "alsa:hdmi"));
+        let listed = [out("pipewire:hdmi")];
+        assert!(choose_device_id(Some("pulseaudio:hdmi"), &listed).is_some());
         assert!(!same_device("pulseaudio:hdmi", "pipewire:usb"));
         assert!(!same_device("alsa:hdmi", "pipewire:hdmi"));
     }
