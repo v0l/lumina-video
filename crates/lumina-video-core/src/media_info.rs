@@ -667,8 +667,24 @@ fn redact_userinfo(text: &str) -> String {
     out
 }
 
+fn redact_inline_data(text: &str) -> String {
+    const MARK: &str = ";base64,";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARK) {
+        let (head, tail) = rest.split_at(at + MARK.len());
+        out.push_str(head);
+        out.push_str(REDACTED);
+        rest = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)))
+            .map_or("", |end| tail.get(end..).unwrap_or(""));
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn redact_credentials(text: &str) -> String {
-    let text = redact_userinfo(text);
+    let text = redact_userinfo(&redact_inline_data(text));
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(at) = rest.find(['=', ':']) {

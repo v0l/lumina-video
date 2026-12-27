@@ -365,6 +365,8 @@ fn vod_seeks_to_the_segment_that_holds_the_target() {
     assert_eq!(after.error, None);
     let from = after.video[0] - first.video[0];
     assert!((from - 3.0).abs() < 0.1, "resumed {from} s into the stream");
+    let heard = after.audio[0] - first.video[0];
+    assert!((heard - 3.5).abs() < 0.1, "audio resumed {heard} s in");
     assert_eq!(after.video.len(), 75);
     assert_continuous(&after.video, 1.0 / FPS);
     server.assert_only_lumina();
@@ -860,6 +862,10 @@ fn a_stuck_open_errors_by_the_request_deadline() {
             panic!("{case}: still opening past the request deadline, ended: {ended:?}")
         });
         assert!(error.is_some(), "{case}: opened");
+        assert!(
+            !error.as_ref().unwrap().contains("I0VYVE0zVQ"),
+            "{case}: {error:?}"
+        );
     }
 }
 

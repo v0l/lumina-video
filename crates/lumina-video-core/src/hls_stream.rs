@@ -80,6 +80,7 @@ struct Transfer {
     restarted: bool,
     failures: u32,
     started: Instant,
+    waited: Duration,
 }
 
 impl Transfer {
@@ -96,6 +97,7 @@ impl Transfer {
             restarted: false,
             failures: 0,
             started: Instant::now(),
+            waited: Duration::ZERO,
         }
     }
 
@@ -162,7 +164,10 @@ impl Transfer {
 
     fn next(&mut self, http: &Http) -> io::Result<Option<Bytes>> {
         loop {
-            let error = match self.chunk(http) {
+            let asked = Instant::now();
+            let got = self.chunk(http);
+            self.waited += asked.elapsed();
+            let error = match got {
                 Ok(Some(data)) => {
                     self.received += data.len() as u64;
                     self.failures = 0;
@@ -480,8 +485,10 @@ impl HlsSession {
     }
 
     fn reload(&mut self) -> Result<(), String> {
+        let asked = Instant::now();
         let fetched = fetch_playlist(&self.http, &self.url);
         self.fetched_at = Instant::now();
+        tracing::debug!("hls playlist read in {:?}", asked.elapsed());
         let fresh = match fetched {
             Ok(Playlist::Media(fresh)) => fresh,
             Ok(Playlist::Master(_)) => return Err("the playlist turned into a master".into()),
@@ -654,10 +661,11 @@ impl HlsSession {
                         self.lost_in_a_row = 0;
                         self.http.counters.update(|r| r.segments += 1);
                         tracing::debug!(
-                            "hls {}: {} bytes in {:?}",
+                            "hls {}: {} bytes in {:?}, {:?} of it waiting on the network",
                             transfer.label,
                             transfer.received,
-                            transfer.started.elapsed()
+                            transfer.started.elapsed(),
+                            transfer.waited
                         );
                     }
                 }

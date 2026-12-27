@@ -6,7 +6,7 @@ use ffmpeg_next::Rescale;
 
 use super::{container_info, ffi, ffmpeg, input_of, NETWORK_READ_TIMEOUT};
 use crate::hls_stream::{route, HlsSession, PeriodReader, Route};
-use crate::media_backend::{ContainerInfo, MediaError, StreamInfo, REQUEST_DEADLINE};
+use crate::media_backend::{ContainerInfo, MediaError, StreamInfo, StreamKind, REQUEST_DEADLINE};
 use crate::media_info::{redact_credentials, HlsCounters};
 
 pub(super) enum Opened {
@@ -27,6 +27,7 @@ pub(super) struct HlsInput {
     active: Option<Vec<usize>>,
     offset_us: i64,
     end_us: i64,
+    from_us: i64,
 }
 
 fn lock(session: &Mutex<HlsSession>) -> MutexGuard<'_, HlsSession> {
@@ -110,6 +111,7 @@ pub(super) fn open_within(
         active: None,
         offset_us: 0,
         end_us: 0,
+        from_us: i64::MIN,
     };
     Ok(Opened::Lumina(Box::new((input, info, hls))))
 }
@@ -240,6 +242,7 @@ impl HlsInput {
         };
         let start = started.ok_or_else(|| seek_error("nothing to seek to".into()))?;
         let at_us = self.origin.saturating_add(start).as_micros() as i64;
+        self.from_us = position.as_micros() as i64;
         self.replace(input, info, at_us)
     }
 
@@ -271,6 +274,9 @@ impl HlsInput {
                 .saturating_add(duration)
                 .rescale(target, ffmpeg::rescale::TIME_BASE);
             self.end_us = self.end_us.max(end);
+            if known.kind != StreamKind::Video && end <= self.from_us {
+                return false;
+            }
         }
         if self.active.as_ref().is_some_and(|a| !a.contains(&to)) {
             return false;
