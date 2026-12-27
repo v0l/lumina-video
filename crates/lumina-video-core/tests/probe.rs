@@ -425,7 +425,7 @@ fn caps_reports_every_section_and_what_could_not_be_read() {
     );
 }
 
-#[cfg(all(target_os = "linux", feature = "device-audio"))]
+#[cfg(all(target_os = "linux", feature = "pipewire"))]
 #[test]
 fn the_default_linux_build_lists_the_pipewire_and_pulseaudio_hosts() {
     assert_eq!(cpal::HostId::PipeWire.name(), "PipeWire");

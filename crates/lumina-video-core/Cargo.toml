@@ -42,7 +42,7 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 # Linux zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
-cpal = { workspace = true, optional = true, features = ["pipewire", "pulseaudio"] }
+cpal = { workspace = true, optional = true, features = ["pulseaudio"] }
 drm = "0.15"
 libc = { version = "0.2" }
 libloading = "0.8"
@@ -135,9 +135,10 @@ rustls = { workspace = true }
 tokio = { workspace = true }
 
 [features]
-default = ["ffmpeg", "device-audio"]
+default = ["ffmpeg", "device-audio", "pipewire"]
 ffmpeg = ["dep:ffmpeg-next"]
 device-audio = ["dep:cpal"]
+pipewire = ["device-audio", "cpal/pipewire"]
 hwmedia = ["hwmedia/wgpu", "hwmedia/nvidia", "hwmedia/vaapi", "hwmedia/v4l2", "hwmedia/webos"]
 tv-pipeline = ["hwmedia/webos"]
 windows-native-video = ["windows", "rodio", "profiling"]

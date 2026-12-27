@@ -13,7 +13,7 @@ alsa = ["dep:alsa", "dep:futures", "dep:pulseaudio", "dep:zbus"]
 wasapi = ["dep:windows"]
 
 [dependencies]
-lumina-video-core = { path = "../lumina-video-core" }
+lumina-video-core = { path = "../lumina-video-core", default-features = false }
 tracing = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -46,4 +46,5 @@ pulseaudio = "0.3"
 zbus = "6"
 
 [dev-dependencies]
+lumina-video-core = { path = "../lumina-video-core", default-features = false, features = ["ffmpeg"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
