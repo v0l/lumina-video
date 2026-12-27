@@ -1319,7 +1319,7 @@ mod cpal_impl {
                 ) {
                 wanted_channels
             } else {
-                supported_config.channels().clamp(1, 2)
+                crate::audio_output::usable_channels(supported_config.channels()).clamp(1, 2)
             };
             let mut stream_sample_rate = output_sample_rate.unwrap_or(device_sample_rate);
 
@@ -1410,8 +1410,9 @@ mod cpal_impl {
                     }
                     Err(error) => {
                         let cpal::BufferSize::Fixed(frames) = stream_config.buffer_size else {
-                            if server_host {
-                                policy.note_default_refused(&device_name, &error);
+                            if server_host
+                                && policy.retry_without_default(&device_name, buffer_range, &error)
+                            {
                                 continue;
                             }
                             return Err(error);

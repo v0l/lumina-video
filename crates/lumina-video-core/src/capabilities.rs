@@ -884,7 +884,12 @@ pub fn sink_range(device: &cpal::Device) -> Result<crate::playback_plan::SinkRan
     let range = |v: Option<u32>| v.ok_or_else(|| "the configs carry no range".to_string());
     let min_rate = range(configs.iter().map(|c| c.min_sample_rate()).min())?;
     let max_rate = range(configs.iter().map(|c| c.max_sample_rate()).max())?;
-    let max_channels = range(configs.iter().map(|c| u32::from(c.channels())).max())?;
+    let max_channels = range(
+        configs
+            .iter()
+            .map(|c| u32::from(crate::audio_output::usable_channels(c.channels())))
+            .max(),
+    )?;
     let buffer_frames = configs.iter().find_map(|c| match c.buffer_size() {
         cpal::SupportedBufferSize::Range { min, max } => Some((*min, *max)),
         cpal::SupportedBufferSize::Unknown => None,

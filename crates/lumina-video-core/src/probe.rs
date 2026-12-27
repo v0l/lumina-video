@@ -1832,6 +1832,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         }),
     };
     report.json["audio"]["played"] = played_json(&player);
+    report.json["audio"]["host"] = json!(audio_host_name());
     report.json["decoder"] = decoder_pair;
     Ok(report)
 }

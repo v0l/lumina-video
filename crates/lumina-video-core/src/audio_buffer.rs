@@ -487,6 +487,18 @@ impl AudioBufferPolicy {
             .default_refused = Some(reason.to_string());
     }
 
+    pub fn retry_without_default(
+        &self,
+        device: &str,
+        range: Option<(u32, u32)>,
+        reason: &str,
+    ) -> bool {
+        self.note_default_refused(device, reason);
+        self.plan_for(device, range)
+            .first()
+            .is_some_and(|d| d.choice != BufferChoice::DeviceDefault)
+    }
+
     pub fn from_environment() -> Self {
         let path = std::env::var_os("LUMINA_AUDIO_HISTORY").map(PathBuf::from);
         Self::from_history_file(path.as_deref())
@@ -946,6 +958,11 @@ mod tests {
             .describe_plan("pulse sink", range)
             .iter()
             .any(|l| l.contains("rejected DeviceDefault")));
+        let narrow = Some((32, 2048));
+        let server = AudioBufferPolicy::default().with_server_floor(Some(24_000));
+        assert!(!server.retry_without_default("graph sink", narrow, "refused"));
+        let roomy = AudioBufferPolicy::default().with_server_floor(Some(floor));
+        assert!(roomy.retry_without_default("other sink", Some((1, 1 << 21)), "refused"));
         let hardware = AudioBufferPolicy::default().plan_for("alsa", range);
         assert_eq!(hardware[0].choice, BufferChoice::Fixed(1));
     }

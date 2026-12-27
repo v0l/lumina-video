@@ -75,6 +75,14 @@ fn replace_rejected(wanted: cpal::HostId) -> cpal::Host {
     cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
 }
 
+pub fn set_host_named(name: &str) -> Result<(), String> {
+    let id = name
+        .parse::<cpal::HostId>()
+        .map_err(|e| format!("{name}: {e}"))?;
+    set_host(Some(id));
+    Ok(())
+}
+
 fn forced_host() -> Option<cpal::Host> {
     let id = (*PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()))?;
     match cpal::host_from_id(id) {
@@ -115,20 +123,43 @@ pub fn output_devices() -> Vec<OutputDevice> {
     let Ok(devices) = host.output_devices() else {
         return Vec::new();
     };
-    devices
+    let listed = devices
         .filter_map(|d| {
             let id = d.id().ok()?.to_string();
-            let name = d
-                .description()
-                .map(|desc| desc.name().to_string())
-                .unwrap_or_else(|_| id.clone());
-            Some(OutputDevice {
+            let description = d.description().ok();
+            let way = description
+                .as_ref()
+                .map_or(cpal::DeviceDirection::Unknown, |x| x.direction());
+            let name = description.map_or_else(|| id.clone(), |x| x.name().to_string());
+            let listed = OutputDevice {
                 is_default: default_id.as_deref() == Some(id.as_str()),
                 id,
                 name,
-            })
+            };
+            Some((listed, way))
         })
-        .collect()
+        .collect();
+    tidy(&host, listed)
+}
+
+#[cfg(target_os = "linux")]
+fn tidy(
+    host: &cpal::Host,
+    listed: Vec<(OutputDevice, cpal::DeviceDirection)>,
+) -> Vec<OutputDevice> {
+    if host.id() != cpal::HostId::PipeWire {
+        return listed.into_iter().map(|(d, _)| d).collect();
+    }
+    let default = pulse_default_sink().and_then(|d| Some(d.id().ok()?.to_string()));
+    sinks_only(listed, default.as_deref())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tidy(
+    _host: &cpal::Host,
+    listed: Vec<(OutputDevice, cpal::DeviceDirection)>,
+) -> Vec<OutputDevice> {
+    listed.into_iter().map(|(d, _)| d).collect()
 }
 
 pub fn alsa_output_id(pcm: &str) -> String {
@@ -279,12 +310,31 @@ fn surround_node(pulse_default: &str, channels: u16) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn pulse_default_sink() -> Option<cpal::Device> {
+    cpal::host_from_id(cpal::HostId::PulseAudio)
+        .ok()?
+        .default_output_device()
+}
+
+#[cfg(target_os = "linux")]
+fn default_sink_name(device: &cpal::Device) -> Option<String> {
+    if device.id().ok()?.to_string() != "pipewire:output_default" {
+        return None;
+    }
+    Some(pulse_default_sink()?.description().ok()?.name().to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_sink_name(_device: &cpal::Device) -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
 fn surround_default(host: &cpal::Host) -> Option<cpal::Device> {
     if host.id() != cpal::HostId::PipeWire {
         return None;
     }
-    let pulse = cpal::host_from_id(cpal::HostId::PulseAudio).ok()?;
-    let sink = pulse.default_output_device()?;
+    let sink = pulse_default_sink()?;
     let channels = sink.default_output_config().ok()?.channels();
     let node = surround_node(&sink.id().ok()?.to_string(), channels)?;
     let found = host
@@ -334,8 +384,10 @@ pub fn system_host() -> cpal::Host {
     }
     static CHOSEN: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
     let id = *CHOSEN.get_or_init(|| {
-        let candidates: Vec<std::path::PathBuf> =
-            PULSE_SOCKET_CANDIDATES.iter().map(std::path::PathBuf::from).collect();
+        let candidates: Vec<std::path::PathBuf> = PULSE_SOCKET_CANDIDATES
+            .iter()
+            .map(std::path::PathBuf::from)
+            .collect();
         let choice = choose_pulse_server(
             std::env::var("PULSE_SERVER").ok().as_deref(),
             std::env::var("XDG_RUNTIME_DIR").ok().as_deref(),
@@ -376,6 +428,34 @@ pub(crate) fn ends_stream(kind: cpal::ErrorKind) -> bool {
     )
 }
 
+pub(crate) fn usable_channels(reported: u16) -> u16 {
+    match reported {
+        0 => 2,
+        n => n,
+    }
+}
+
+fn sinks_only(
+    listed: Vec<(OutputDevice, cpal::DeviceDirection)>,
+    pulse_default: Option<&str>,
+) -> Vec<OutputDevice> {
+    let mut sinks: Vec<(OutputDevice, cpal::DeviceDirection)> = listed
+        .into_iter()
+        .filter(|(d, way)| {
+            d.id == "pipewire:output_default"
+                || (*way == cpal::DeviceDirection::Duplex && d.id != "pipewire:sink_default")
+        })
+        .collect();
+    let default = sinks
+        .iter()
+        .position(|(d, _)| pulse_default.is_some_and(|p| same_device(p, &d.id)));
+    if let Some((d, _)) = default.and_then(|i| sinks.get_mut(i)) {
+        d.is_default = true;
+        sinks.retain(|(d, _)| d.id != "pipewire:output_default");
+    }
+    sinks.into_iter().map(|(d, _)| d).collect()
+}
+
 fn same_device(wanted: &str, listed: &str) -> bool {
     wanted == listed
         || wanted
@@ -383,15 +463,15 @@ fn same_device(wanted: &str, listed: &str) -> bool {
             .is_some_and(|node| listed.strip_prefix("pipewire:") == Some(node))
 }
 
+fn find_device(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
+    host.output_devices()
+        .ok()?
+        .find(|d| d.id().is_ok_and(|i| same_device(wanted, &i.to_string())))
+}
+
 pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, String> {
     if let Some(wanted) = preferred_output() {
-        let found = host.output_devices().ok().and_then(|mut it| {
-            it.find(|d| {
-                d.id()
-                    .is_ok_and(|i| same_device(&wanted, &i.to_string()))
-            })
-        });
-        match found {
+        match find_device(host, &wanted) {
             Some(d) => return Ok(d),
             None => tracing::warn!("audio output {wanted} not found, using the system default"),
         }
@@ -402,11 +482,13 @@ pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, Stri
 }
 
 pub fn device_name_of(device: &cpal::Device) -> String {
-    device
-        .description()
-        .map(|d| d.name().to_string())
-        .or_else(|_| device.id().map(|i| i.to_string()))
-        .unwrap_or_else(|_| "unknown".to_string())
+    default_sink_name(device).unwrap_or_else(|| {
+        device
+            .description()
+            .map(|d| d.name().to_string())
+            .or_else(|_| device.id().map(|i| i.to_string()))
+            .unwrap_or_else(|_| "unknown".to_string())
+    })
 }
 
 pub fn tone(seconds: f32, hz: f32, level: f32, rate: u32, channels: u16) -> Vec<f32> {
@@ -428,11 +510,7 @@ pub fn play_test_tone(
 
     let host = system_host();
     let device = match device_id {
-        Some(id) => host
-            .output_devices()
-            .map_err(|e| e.to_string())?
-            .find(|d| d.id().ok().map(|i| i.to_string()).as_deref() == Some(id))
-            .ok_or_else(|| format!("{id}: no such audio output"))?,
+        Some(id) => find_device(&host, id).ok_or_else(|| format!("{id}: no such audio output"))?,
         None => open_output_device(&host)?,
     };
     let handle = AudioHandle::new();
@@ -556,9 +634,8 @@ mod tests {
                             Ok(())
                         }
                     });
-                    let usable = |id| {
-                        !has(missing, id) && !has(broken, id) && (id != PulseAudio || socket)
-                    };
+                    let usable =
+                        |id| !has(missing, id) && !has(broken, id) && (id != PulseAudio || socket);
                     let expected = HOST_ORDER.into_iter().find(|id| usable(*id));
                     assert_eq!(Some(chosen), expected);
                     let before = HOST_ORDER.iter().take_while(|id| **id != chosen).count();
@@ -602,6 +679,48 @@ mod tests {
         );
         assert_eq!(surround_node("pulseaudio:hdmi", 2), None);
         assert_eq!(surround_node("alsa:default", 8), None);
+    }
+
+    fn out(id: &str) -> OutputDevice {
+        OutputDevice {
+            id: id.into(),
+            name: id.into(),
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn the_pipewire_list_holds_each_sink_once_with_the_default_marked() {
+        use cpal::DeviceDirection::{Duplex, Output};
+        let listed = || {
+            vec![
+                (out("pipewire:sink_default"), Duplex),
+                (out("pipewire:output_default"), Output),
+                (out("pipewire:hdmi"), Duplex),
+                (out("pipewire:usb"), Duplex),
+                (out("pipewire:some-app-stream"), Output),
+            ]
+        };
+        let marked = sinks_only(listed(), Some("pulseaudio:usb"));
+        let ids: Vec<(&str, bool)> = marked
+            .iter()
+            .map(|d| (d.id.as_str(), d.is_default))
+            .collect();
+        assert_eq!(ids, [("pipewire:hdmi", false), ("pipewire:usb", true)]);
+        let unknown = sinks_only(listed(), None);
+        let ids: Vec<&str> = unknown.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["pipewire:output_default", "pipewire:hdmi", "pipewire:usb"]
+        );
+    }
+
+    #[test]
+    fn a_device_that_reports_no_channel_count_is_opened_in_stereo() {
+        assert_eq!(usable_channels(0), 2);
+        for n in 1..=8 {
+            assert_eq!(usable_channels(n), n);
+        }
     }
 
     #[test]
