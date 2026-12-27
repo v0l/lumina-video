@@ -92,7 +92,7 @@ fn a_wanted_height_opens_only_that_variant_and_its_audio() {
 }
 
 #[test]
-fn a_reset_mid_segment_of_a_resolved_hls_stream_keeps_playing_without_a_second_master_fetch() {
+fn a_reset_mid_segment_of_an_hls_stream_keeps_playing_without_a_second_master_fetch() {
     use lumina_video_core::media_backend::{default_providers, AudioOutput};
     use lumina_video_core::media_decoder::MediaAudioDecoder;
     if !common::ffmpeg_available() {
@@ -104,9 +104,8 @@ fn a_reset_mid_segment_of_a_resolved_hls_stream_keeps_playing_without_a_second_m
     let stop = Arc::new(AtomicBool::new(false));
     let (port, log) = common::serve_logged_cutting_first_segment(dir.clone(), Arc::clone(&stop));
     let master = format!("http://127.0.0.1:{port}/master.m3u8");
-    let resolved = lumina_video_core::hls_open::resolve(&master, None).expect("resolve");
     let mut audio = MediaAudioDecoder::open(
-        &resolved.url,
+        &master,
         Arc::new(default_providers().expect("ffmpeg backend")),
         AudioOutput {
             sample_rate: 48_000,

@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
-use base64::Engine;
 use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
+use crate::hls_open::split_wanted_height;
 use crate::hls_playlist::{
     parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, SegmentKey,
     VariantEntry,
@@ -327,25 +327,10 @@ fn without_query(url: &str) -> String {
 }
 
 fn fetch_playlist(http: &Http, url: &str) -> Result<Playlist, String> {
-    let (final_url, body) = match url
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,"))
-    {
-        Some((_, encoded)) => {
-            let encoded = encoded.split('#').next().unwrap_or(encoded);
-            let body = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|e| format!("the kept master cannot be read: {e}"))?;
-            ("http://localhost/".to_string(), body)
-        }
-        None => {
-            let got = Transfer::new("playlist".into(), url.to_string(), None, false)
-                .whole(http)
-                .map_err(|e| format!("playlist {}: {e}", without_query(url)))?;
-            http.counters.update(|r| r.playlists += 1);
-            got
-        }
-    };
+    let (final_url, body) = Transfer::new("playlist".into(), url.to_string(), None, false)
+        .whole(http)
+        .map_err(|e| format!("playlist {}: {e}", without_query(url)))?;
+    http.counters.update(|r| r.playlists += 1);
     parse(&final_url, &body).map_err(|e| format!("playlist {}: {e}", without_query(url)))
 }
 
@@ -387,9 +372,6 @@ pub struct PeriodStart {
 }
 
 pub fn handles(url: &str) -> bool {
-    if url.starts_with("data:") {
-        return url.ends_with("#.m3u8");
-    }
     let path = url.split(['?', '#']).next().unwrap_or("");
     (url.starts_with("http://") || url.starts_with("https://"))
         && is_adaptive_url(url)
@@ -429,6 +411,16 @@ fn opening_variant(variants: &[Variant], opening: Opening) -> usize {
         Opening::Cheapest => by_rate.min_by_key(|(rate, _)| *rate),
     }
     .map_or(0, |(_, i)| i)
+}
+
+fn variant_of_height(variants: &[Variant], wanted: u32) -> Option<usize> {
+    let heights = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Some((v.height?, i)))
+        .collect::<Option<Vec<_>>>()?;
+    let at_least = heights.iter().filter(|(h, _)| *h >= wanted).min();
+    at_least.or_else(|| heights.iter().max()).map(|&(_, i)| i)
 }
 
 fn join_sequence(playlist: &MediaPlaylist) -> u64 {
@@ -518,6 +510,7 @@ pub fn route(
 ) -> Result<(HlsSession, Renditions), String> {
     let open_by = (Instant::now() + open_within, open_within);
     let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
+    let (url, wanted_height) = split_wanted_height(url);
     let mut url = url.to_string();
     let mut playlist = fetch_playlist(&http, &url)?;
     let mut variants = Vec::new();
@@ -527,9 +520,18 @@ pub fn route(
         if master.variants.is_empty() {
             return Err("the master playlist lists no variants".to_string());
         }
-        renditions = master.audio_renditions();
         variants = variants_of(master);
-        variant = opening_variant(&variants, opening);
+        let wanted = wanted_height.and_then(|height| variant_of_height(&variants, height));
+        variant = wanted.unwrap_or_else(|| opening_variant(&variants, opening));
+        let group = variants
+            .get(variant)
+            .filter(|_| wanted.is_some())
+            .and_then(|v| v.uri.as_deref());
+        renditions = master.audio_renditions(group);
+        if wanted.is_some() {
+            variants = variants.into_iter().skip(variant).take(1).collect();
+            variant = 0;
+        }
         url = variants
             .get(variant)
             .and_then(|v| v.uri.clone())

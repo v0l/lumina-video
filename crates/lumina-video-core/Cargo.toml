@@ -16,7 +16,6 @@ dolby_vision = { version = "3.4.0", default-features = false }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = "2.5"
-base64 = "0.22"
 m3u8-rs = "6"
 aes = "0.8"
 cbc = "0.1"

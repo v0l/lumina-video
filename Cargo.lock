@@ -3052,7 +3052,6 @@ dependencies = [
  "aes",
  "android-activity",
  "ash",
- "base64",
  "block2 0.6.2",
  "bytemuck",
  "cbc",

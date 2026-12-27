@@ -217,7 +217,6 @@ fn serve(dir: PathBuf, options: Options) -> Server {
 }
 
 const FPS: f64 = 25.0;
-const RESOLVED: &str = "left to ffmpeg, master as the player hands it over";
 
 fn ffmpeg(dir: &Path, args: &[&str]) {
     assert!(common::ffmpeg_available(), "ffmpeg missing");
@@ -870,10 +869,9 @@ fn a_stuck_open_errors_by_the_request_deadline() {
         ("trickled segment", "v.m3u8", "v0.ts", true),
         ("live segments", "live.m3u8", "v0.ts", false),
         ("live fmp4 init segment", "live-f.m3u8", "init.mp4", false),
-        ("left to ffmpeg, stuck variant", "two.m3u8", "v.m3u8", false),
-        (RESOLVED, "two.m3u8", "v.m3u8", false),
+        ("master, stuck variant", "two.m3u8", "v.m3u8", false),
         (
-            "left to ffmpeg, trickled segment",
+            "master, trickled segment",
             "two.m3u8",
             "v0.ts",
             true,
@@ -908,14 +906,6 @@ fn a_stuck_open_errors_by_the_request_deadline() {
         }
         let server = serve(dir.clone(), options);
         let url = server.url(address);
-        let url = match case == RESOLVED {
-            true => {
-                lumina_video_core::hls_open::resolve(&url, None)
-                    .unwrap()
-                    .url
-            }
-            false => url,
-        };
         servers.push(server);
         let done = done.clone();
         std::thread::spawn(move || {
@@ -989,9 +979,7 @@ fn a_master_with_one_muxed_variant_is_fetched_by_lumina() {
     let url = server.url("master.m3u8");
     for url in [
         url.clone(),
-        lumina_video_core::hls_open::resolve(&url, None)
-            .unwrap()
-            .url,
+        lumina_video_core::hls_open::with_wanted_height(&url, Some(180)),
     ] {
         let mut demuxer = open(&url);
         assert_played_through(&read_up_to(demuxer.as_mut(), usize::MAX), 4);

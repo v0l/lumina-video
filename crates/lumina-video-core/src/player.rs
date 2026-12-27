@@ -168,7 +168,6 @@ pub struct CorePlayer {
     /// The URL being played
     url: String,
     variant_height: Option<u32>,
-    opened_url: Arc<Mutex<Option<crate::hls_open::ResolvedHls>>>,
     /// Background thread for async initialization
     init_thread: Option<std::thread::JoinHandle<()>>,
     init_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -223,7 +222,6 @@ impl CorePlayer {
             initialized: false,
             url: url.into(),
             variant_height: None,
-            opened_url: Arc::default(),
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
@@ -286,7 +284,6 @@ impl CorePlayer {
             initialized: true,
             url: url.into(),
             variant_height: None,
-            opened_url: Arc::default(),
             init_thread: None,
             init_cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             init_promise: None,
@@ -398,9 +395,8 @@ impl CorePlayer {
 
         let url = self.url.clone();
         let variant_height = self.variant_height;
-        let opened_url = Arc::clone(&self.opened_url);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        let _ = (&variant_height, &opened_url);
+        let _ = &variant_height;
         let init_cancel = Arc::clone(&self.init_cancel);
         let decode_pin = self.decode_pin.clone();
         let decode_attempts = Arc::clone(&self.decode_attempts);
@@ -461,19 +457,7 @@ impl CorePlayer {
 
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                let url = match crate::hls_open::resolve(&url, variant_height) {
-                    Some(r) => {
-                        tracing::info!(
-                            "HLS master fetched once: {} variants, {} kept, {:.0} ms",
-                            r.variants_in_master,
-                            r.variants_kept,
-                            r.master_fetch_ms
-                        );
-                        *opened_url.lock() = Some(r.clone());
-                        r.url
-                    }
-                    None => url,
-                };
+                let url = crate::hls_open::with_wanted_height(&url, variant_height);
                 match crate::decode_open::open_session(&url, &decode_pin, Arc::clone(&init_cancel))
                 {
                     Ok(opened) => {
@@ -939,15 +923,7 @@ impl CorePlayer {
         )
     ))]
     fn audio_url(&self) -> String {
-        self.opened_url
-            .lock()
-            .as_ref()
-            .map(|r| r.url.clone())
-            .unwrap_or_else(|| self.url.clone())
-    }
-
-    pub fn hls_open(&self) -> Option<crate::hls_open::ResolvedHls> {
-        self.opened_url.lock().clone()
+        crate::hls_open::with_wanted_height(&self.url, self.variant_height)
     }
 
     // =========================================================================

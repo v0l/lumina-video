@@ -63,11 +63,11 @@ pub struct MasterPlaylist {
 }
 
 impl MasterPlaylist {
-    pub fn audio_renditions(&self) -> Vec<Rendition> {
+    pub fn audio_renditions(&self, variant: Option<&str>) -> Vec<Rendition> {
         let group = self
             .variants
             .iter()
-            .filter(|v| v.audio_group.is_some())
+            .filter(|v| v.audio_group.is_some() && variant.is_none_or(|uri| v.uri == uri))
             .max_by_key(|v| v.bandwidth)
             .and_then(|v| v.audio_group.as_deref());
         self.audio
