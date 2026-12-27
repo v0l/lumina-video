@@ -25,6 +25,8 @@ pub struct GpuCaps {
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
+    pub sand_detile: bool,
+    pub cuda_bridge: bool,
     pub detile_ms_per_megapixel: Option<f64>,
     pub detile_spread_ms_per_megapixel: Option<f64>,
     pub upload_8bit_ms_per_megapixel: Option<f64>,
@@ -44,6 +46,8 @@ impl GpuCaps {
             rgb10a2_surface: false,
             max_texture_dimension: 0,
             dmabuf_import: Err("no GPU has been opened yet".into()),
+            sand_detile: false,
+            cuda_bridge: false,
             detile_ms_per_megapixel: None,
             detile_spread_ms_per_megapixel: None,
             upload_8bit_ms_per_megapixel: None,
@@ -148,6 +152,7 @@ pub struct DecoderCaps {
 
 pub const DMABUF: &str = "DmaBuf";
 pub const CUDA_DEVICE: &str = "CudaDevice";
+pub const SAND_DETILE: &str = "SandDetile";
 pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
 
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
@@ -256,8 +261,10 @@ pub fn candidate_cost(
     let mut stages = Vec::new();
     if decoder.hardware {
         match frame_route(decoder, gpu, depth).ok()? {
-            FrameRoute::DmaBuf => stages.push(gpu_detile_stage(gpu, width, height)?),
-            FrameRoute::CudaBridge => {}
+            FrameRoute::DmaBuf if decoder.native.iter().any(|k| k == SAND_DETILE) => {
+                stages.push(gpu_detile_stage(gpu, width, height)?)
+            }
+            FrameRoute::DmaBuf | FrameRoute::CudaBridge => {}
             FrameRoute::CpuCopy => return None,
         }
     } else {
@@ -338,6 +345,9 @@ pub fn other_gpu_reason(decoder: Option<&str>, renderer: Option<&str>) -> Option
 }
 
 fn cuda_bridge_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Option<String> {
+    if !gpu.cuda_bridge {
+        return Some("cuda bridge refused: the renderer does not import CUDA frames".into());
+    }
     if depth > CUDA_BRIDGE_BIT_DEPTH {
         return Some(format!(
             "cuda bridge carries {CUDA_BRIDGE_BIT_DEPTH} bit NV12, the stream is {depth} bit"
@@ -354,6 +364,25 @@ fn cuda_bridge_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Optio
     }
 }
 
+fn dmabuf_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Option<String> {
+    if let Err(why) = &gpu.dmabuf_import {
+        return Some(why.clone());
+    }
+    if let Some(why) = other_gpu_reason(decoder.pci_bus_id.as_deref(), gpu.pci_bus_id.as_deref()) {
+        return Some(why);
+    }
+    let detiled = decoder.native.iter().any(|k| k == SAND_DETILE);
+    if detiled && !gpu.sand_detile {
+        return Some("the renderer does not de-tile SAND frames".into());
+    }
+    (depth > 8 && !gpu.texture_format_16bit_norm && !detiled).then(|| {
+        format!(
+            "{depth} bit planes need 16 bit normalised textures, which {} lacks",
+            gpu.name
+        )
+    })
+}
+
 pub fn frame_route(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Result<FrameRoute, String> {
     let mut refused = Vec::new();
     if decoder.native.iter().any(|k| k == CUDA_DEVICE) {
@@ -363,9 +392,9 @@ pub fn frame_route(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Result<Fr
         }
     }
     if decoder.native.iter().any(|k| k == DMABUF) {
-        match &gpu.dmabuf_import {
-            Ok(()) => return Ok(FrameRoute::DmaBuf),
-            Err(why) => refused.push(format!("dmabuf import refused: {why}")),
+        match dmabuf_refusal(decoder, gpu, depth) {
+            None => return Ok(FrameRoute::DmaBuf),
+            Some(why) => refused.push(format!("dmabuf import refused: {why}")),
         }
     }
     if refused.is_empty() {

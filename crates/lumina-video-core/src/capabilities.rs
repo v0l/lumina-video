@@ -74,6 +74,8 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         rgb10a2_surface: rgb10,
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
+        sand_detile: true,
+        cuda_bridge: true,
         detile_ms_per_megapixel: None,
         detile_spread_ms_per_megapixel: None,
         upload_8bit_ms_per_megapixel: None,
@@ -404,11 +406,24 @@ pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
         .iter()
         .filter(|h| h.as_str() == "system")
         .chain(heaps.iter().filter(|h| h.as_str() != "system"));
-    let mut refusals = Vec::new();
-    let mut unprobed = Vec::new();
-    for heap in ordered {
+    let probes = ordered.map(|heap| {
         let probe = probe_heap(device, heap);
         tracing::info!(heap = %heap, ok = probe.ok, detail = %probe.detail, "dmabuf import probe");
+        probe
+    });
+    import_verdict(probes, || {
+        crate::zero_copy::linux::is_dmabuf_import_available(device)
+    })
+}
+
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+fn import_verdict(
+    probes: impl IntoIterator<Item = hwmedia::wgpu_import::DmabufProbe>,
+    extensions_enabled: impl FnOnce() -> bool,
+) -> Result<(), String> {
+    let mut refusals = Vec::new();
+    let mut unprobed = Vec::new();
+    for probe in probes {
         if probe.ok {
             return Ok(());
         }
@@ -422,11 +437,11 @@ pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
     if !refusals.is_empty() {
         return Err(refusals.join("; "));
     }
-    refusals.extend(unprobed);
-    if refusals.is_empty() {
-        refusals.push("no dma_heap to allocate a probe page from".into());
+    if extensions_enabled() {
+        return Ok(());
     }
-    Err(refusals.join("; "))
+    unprobed.push("the Vulkan device enables no DMABuf import extension".into());
+    Err(unprobed.join("; "))
 }
 
 #[cfg(all(target_os = "linux", not(feature = "hwmedia")))]
@@ -528,8 +543,15 @@ pub fn note_opened(adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu:
         Some(gpu_caps_measured(adapter, device, queue));
 }
 
-pub fn opened_gpu() -> Option<crate::playback_plan::GpuCaps> {
-    OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+#[cfg(target_os = "linux")]
+pub fn note_plane_renderer(adapter: &wgpu::Adapter, device: &wgpu::Device) {
+    let mut caps = gpu_caps(adapter, device);
+    merge_cached_rates(&mut caps);
+    *OPENED.lock().unwrap_or_else(|e| e.into_inner()) = Some(crate::playback_plan::GpuCaps {
+        sand_detile: false,
+        cuda_bridge: false,
+        ..caps
+    });
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -578,8 +600,24 @@ pub fn decode_rate(
         .map(|(_, rate)| rate.clone())
 }
 
-pub fn ten_bit_native() -> bool {
-    opened_gpu().is_none_or(|g| g.texture_format_16bit_norm)
+#[cfg(target_os = "linux")]
+pub fn import_refusal() -> Option<String> {
+    let opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    opened.as_ref().and_then(|g| g.dmabuf_import.clone().err())
+}
+
+#[cfg(target_os = "linux")]
+pub fn note_import_refused(why: &str) {
+    let mut opened = OPENED.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(gpu) = opened.as_mut().filter(|g| g.dmabuf_import.is_ok()) else {
+        return;
+    };
+    tracing::warn!("DMABuf import failed, frames are copied from now on: {why}");
+    gpu.dmabuf_import = Err(why.to_string());
+}
+
+pub fn opened_gpu() -> Option<crate::playback_plan::GpuCaps> {
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 #[cfg(feature = "hwmedia")]
@@ -596,6 +634,9 @@ fn entry_name(e: &hwmedia::CodecCaps) -> String {
 const NVDEC_PROVIDER: &str = "nvidia";
 
 #[cfg(feature = "hwmedia")]
+const SAND_PROVIDER: &str = "v4l2-stateless";
+
+#[cfg(feature = "hwmedia")]
 pub fn native_kinds(e: &hwmedia::CodecCaps) -> Vec<String> {
     let mut kinds: Vec<String> = e.native.iter().map(|k| format!("{k:?}")).collect();
     let nvdec =
@@ -603,6 +644,9 @@ pub fn native_kinds(e: &hwmedia::CodecCaps) -> Vec<String> {
     let cuda = format!("{:?}", hwmedia::NativeKind::CudaDevice);
     if nvdec && !kinds.contains(&cuda) {
         kinds.push(cuda);
+    }
+    if e.provider == SAND_PROVIDER && e.native.contains(&hwmedia::NativeKind::DmaBuf) {
+        kinds.push(crate::playback_plan::SAND_DETILE.into());
     }
     kinds
 }
@@ -836,6 +880,32 @@ mod tests {
         e
     }
 
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    #[test]
+    fn an_import_that_no_heap_could_probe_is_decided_by_the_vulkan_extensions() {
+        let probe = |ok: bool, refusal: &str| hwmedia::wgpu_import::DmabufProbe {
+            ok,
+            refusal: (!ok).then(|| refusal.to_string()),
+            detail: String::new(),
+        };
+        let denied = "dma_heap system allocation: Permission denied";
+        let invalid = "vkAllocateMemory import: ERROR_INVALID_EXTERNAL_HANDLE";
+        for enabled in [false, true] {
+            for heaps in [vec![], vec![probe(false, denied)]] {
+                assert_eq!(
+                    import_verdict(heaps, || enabled).is_ok(),
+                    enabled,
+                    "nothing probed, extensions {enabled}"
+                );
+            }
+            assert!(import_verdict([probe(true, "")], || enabled).is_ok());
+            assert_eq!(
+                import_verdict([probe(false, denied), probe(false, invalid)], || enabled),
+                Err(invalid.to_string())
+            );
+        }
+    }
+
     #[cfg(feature = "hwmedia")]
     #[test]
     fn only_hardware_video_decode_entries_become_hardware_decoders() {
@@ -893,6 +963,8 @@ mod tests {
                 } else {
                     Err("scripted refusal".into())
                 },
+                sand_detile: true,
+                cuda_bridge: true,
                 detile_ms_per_megapixel: None,
                 detile_spread_ms_per_megapixel: None,
                 upload_8bit_ms_per_megapixel: None,

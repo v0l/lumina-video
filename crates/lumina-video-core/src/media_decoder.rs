@@ -3412,7 +3412,10 @@ mod tests {
             max_height: crate::capabilities::UNBOUNDED,
             bit_depths: vec![8],
             native: if hardware {
-                vec![crate::playback_plan::DMABUF.into()]
+                vec![
+                    crate::playback_plan::DMABUF.into(),
+                    crate::playback_plan::SAND_DETILE.into(),
+                ]
             } else {
                 Vec::new()
             },
@@ -3461,6 +3464,7 @@ mod tests {
             gpu: GpuCaps {
                 name: "fake gpu".into(),
                 max_texture_dimension: crate::capabilities::UNBOUNDED,
+                sand_detile: true,
                 dmabuf_import: if rates.import {
                     Ok(())
                 } else {
