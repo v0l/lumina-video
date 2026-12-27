@@ -4,9 +4,9 @@ use std::time::Duration;
 use crate::media_backend::{ContainerInfo, Demuxer, Packet};
 use crate::media_clock::{DeviceReading, MediaClock};
 use crate::packet_audio::PacketAudio;
+pub use crate::read_ahead::PACKETS_PER_POLL;
 use crate::read_ahead::{ReadAhead, ReadAheadFill};
 
-pub const PACKETS_PER_POLL: usize = 64;
 pub const SINK_BACKLOG_WINDOW: Duration = Duration::from_secs(1);
 pub const SINK_BACKLOG_FLOOR: usize = 32;
 

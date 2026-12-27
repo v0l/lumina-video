@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::media_backend::{ContainerInfo, Demuxer, MediaError, Packet, StreamKind};
 
-const MEMORY_SHARE: u64 = 4;
-const UNKNOWN_MEMORY_BUDGET: u64 = 32 << 20;
+pub const PACKETS_PER_POLL: usize = 64;
 const ROOM_POLL: Duration = Duration::from_millis(20);
 
 type Reply = SyncSender<Result<(), MediaError>>;
@@ -36,6 +35,9 @@ struct Fill {
     busy: Duration,
     longest_read: Duration,
     reading_since: Option<Instant>,
+    timeline_bytes: u64,
+    budget: usize,
+    memory: MemoryReading,
 }
 
 #[derive(Default)]
@@ -88,6 +90,34 @@ impl Fill {
         self.mark = Duration::ZERO;
         self.busy = Duration::ZERO;
         self.longest_read = Duration::ZERO;
+        self.timeline_bytes = 0;
+    }
+
+    fn target(&self, info: &ContainerInfo) -> (Arrival, Duration) {
+        let arrival = self.arrival();
+        let remaining = info.duration.filter(|_| !self.live).map(|d| {
+            let at = self.outgoing.last_us.map_or(Duration::ZERO, |us| {
+                Duration::from_micros(us.max(0) as u64).saturating_sub(info.origin())
+            });
+            d.saturating_sub(at)
+        });
+        (arrival, refill_target(&arrival, remaining))
+    }
+
+    fn need(&self, info: &ContainerInfo) -> u64 {
+        let media = self.incoming.total.as_secs_f64();
+        let rate = if media > 0.0 {
+            Some(self.timeline_bytes as f64 / media)
+        } else {
+            declared_rate(info)
+        };
+        rate.map_or(0, |r| (self.target(info).1.as_secs_f64() * r) as u64)
+    }
+
+    fn floor(&self) -> u64 {
+        let mean = self.read.checked_div(self.arrivals).unwrap_or(0);
+        mean.saturating_add(std::mem::size_of::<Item>() as u64)
+            .saturating_mul(PACKETS_PER_POLL as u64)
     }
 
     fn arrival(&self) -> Arrival {
@@ -121,28 +151,64 @@ pub fn refill_target(arrival: &Arrival, remaining: Option<Duration>) -> Duration
     arrival.longest_gap.saturating_add(shortfall)
 }
 
-pub fn read_ahead_budget(available: Option<u64>, stream_bytes: Option<u64>) -> usize {
-    let share = available
-        .filter(|a| *a > 0)
-        .map_or(UNKNOWN_MEMORY_BUDGET, |a| a / MEMORY_SHARE);
-    let budget = stream_bytes.map_or(share, |s| s.min(share));
-    usize::try_from(budget).unwrap_or(usize::MAX).max(1)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MemoryReading {
+    pub available: Option<u64>,
+    pub held: Option<u64>,
+}
+
+pub fn read_ahead_budget(need: u64, floor: u64, memory: MemoryReading, own: u64) -> usize {
+    let ceiling = memory.available.map_or(u64::MAX, |a| {
+        a.saturating_add(own)
+            .saturating_sub(memory.held.unwrap_or(0).saturating_sub(own))
+    });
+    usize::try_from(need.min(ceiling).max(floor)).unwrap_or(usize::MAX)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn available_memory() -> Option<u64> {
-    let mut system = sysinfo::System::new().ok()?;
-    system.refresh_memory();
-    Some(system.available_memory()).filter(|a| *a > 0)
+struct Memory(Option<sysinfo::System>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Memory {
+    fn new() -> Memory {
+        Memory(sysinfo::System::new().ok())
+    }
+
+    fn read(&mut self) -> MemoryReading {
+        let Some(system) = self.0.as_mut() else {
+            return MemoryReading::default();
+        };
+        system.refresh_memory();
+        let held = sysinfo::get_current_pid().ok().and_then(|pid| {
+            system.refresh_processes_specifics(
+                sysinfo::ProcessesToUpdate::Some(&[pid]),
+                false,
+                sysinfo::ProcessRefreshKind::nothing().with_memory(),
+            );
+            system.process(pid).map(|p| p.memory())
+        });
+        MemoryReading {
+            available: Some(system.available_memory()).filter(|a| *a > 0),
+            held,
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn available_memory() -> Option<u64> {
-    None
+struct Memory;
+
+#[cfg(target_arch = "wasm32")]
+impl Memory {
+    fn new() -> Memory {
+        Memory
+    }
+
+    fn read(&mut self) -> MemoryReading {
+        MemoryReading::default()
+    }
 }
 
-fn stream_bytes(info: &ContainerInfo) -> Option<u64> {
-    let seconds = info.duration?.as_secs_f64();
+fn declared_rate(info: &ContainerInfo) -> Option<f64> {
     let mut bits = 0u64;
     for stream in info
         .streams
@@ -154,17 +220,7 @@ fn stream_bytes(info: &ContainerInfo) -> Option<u64> {
         }
         bits = bits.saturating_add(stream.bit_rate);
     }
-    (bits > 0).then(|| (bits as f64 / 8.0 * seconds) as u64)
-}
-
-fn budget_for(info: &ContainerInfo) -> usize {
-    let available = available_memory();
-    let stream = stream_bytes(info);
-    let budget = read_ahead_budget(available, stream);
-    tracing::info!(
-        "read ahead budget {budget} bytes (available memory {available:?}, stream {stream:?} bytes)"
-    );
-    budget
+    (bits > 0).then(|| bits as f64 / 8.0)
 }
 
 type Gauge = Arc<(Mutex<Fill>, Condvar)>;
@@ -188,16 +244,62 @@ fn lock(gauge: &Gauge) -> std::sync::MutexGuard<'_, Fill> {
     gauge.0.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn wait_for_room(gauge: &Gauge, budget: usize) -> bool {
-    let mut fill = lock(gauge);
-    while fill.held() >= budget && !fill.closed {
-        fill = gauge
-            .1
-            .wait_timeout(fill, ROOM_POLL)
-            .unwrap_or_else(|e| e.into_inner())
-            .0;
+enum Limit {
+    Fixed(usize),
+    Measured {
+        memory: Box<Memory>,
+        last: Option<(Instant, MemoryReading)>,
+    },
+}
+
+impl Limit {
+    fn budget(&mut self, gauge: &Gauge, info: &ContainerInfo) -> usize {
+        let (memory, last) = match self {
+            Limit::Fixed(bytes) => {
+                lock(gauge).budget = *bytes;
+                return *bytes;
+            }
+            Limit::Measured { memory, last } => (memory, last),
+        };
+        let (need, floor, own) = {
+            let fill = lock(gauge);
+            (fill.need(info), fill.floor(), fill.held() as u64)
+        };
+        let reading = (need > floor).then(|| match last {
+            Some((at, reading)) if at.elapsed() < ROOM_POLL => *reading,
+            _ => {
+                let reading = memory.read();
+                *last = Some((Instant::now(), reading));
+                reading
+            }
+        });
+        let budget = read_ahead_budget(need, floor, reading.unwrap_or_default(), own);
+        let mut fill = lock(gauge);
+        fill.budget = budget;
+        if let Some(reading) = reading {
+            fill.memory = reading;
+        }
+        budget
     }
-    !fill.closed
+}
+
+fn wait_for_room(gauge: &Gauge, limit: &mut Limit, info: &ContainerInfo) -> bool {
+    loop {
+        let budget = limit.budget(gauge, info);
+        let fill = lock(gauge);
+        if fill.closed {
+            return false;
+        }
+        if fill.queued == 0 || fill.held() < budget {
+            return true;
+        }
+        drop(
+            gauge
+                .1
+                .wait_timeout(fill, ROOM_POLL)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
 }
 
 fn run(
@@ -205,7 +307,7 @@ fn run(
     cmds: Receiver<Cmd>,
     out: Sender<Item>,
     gauge: Gauge,
-    budget: usize,
+    mut limit: Limit,
 ) {
     let info = demuxer.info().clone();
     let mut epoch = 0;
@@ -252,7 +354,7 @@ fn run(
             }
             continue;
         }
-        if !wait_for_room(&gauge, budget) {
+        if !wait_for_room(&gauge, &mut limit, &info) {
             return;
         }
         let started = Instant::now();
@@ -264,6 +366,7 @@ fn run(
             let mut fill = lock(&gauge);
             fill.bytes += size_of(&item);
             fill.queued += 1;
+            fill.timeline_bytes += size_of(&item) as u64;
             fill.read += size_of(&item) as u64;
             fill.live = demuxer.is_live();
             fill.fixed = !demuxer.can_seek();
@@ -295,15 +398,19 @@ pub struct ReadAhead {
     starved: u64,
     checked: bool,
     last_elapsed: Duration,
-    budget: usize,
     refilling: bool,
     ran_dry: bool,
 }
 
 impl ReadAhead {
     pub fn spawn(inner: Box<dyn Demuxer>) -> ReadAhead {
-        let budget = budget_for(inner.info());
-        Self::with_budget(inner, budget)
+        Self::with_limit(
+            inner,
+            Limit::Measured {
+                memory: Box::new(Memory::new()),
+                last: None,
+            },
+        )
     }
 
     pub fn spawn_checked(inner: Box<dyn Demuxer>) -> ReadAhead {
@@ -313,6 +420,10 @@ impl ReadAhead {
     }
 
     pub fn with_budget(inner: Box<dyn Demuxer>, budget: usize) -> ReadAhead {
+        Self::with_limit(inner, Limit::Fixed(budget))
+    }
+
+    fn with_limit(inner: Box<dyn Demuxer>, limit: Limit) -> ReadAhead {
         let info = inner.info().clone();
         let (cmd_tx, cmd_rx) = channel();
         let (out_tx, out_rx) = channel();
@@ -326,7 +437,7 @@ impl ReadAhead {
         let shared = gauge.clone();
         let spawned = std::thread::Builder::new()
             .name("demux-read".into())
-            .spawn(move || run(inner, cmd_rx, out_tx, shared, budget));
+            .spawn(move || run(inner, cmd_rx, out_tx, shared, limit));
         ReadAhead {
             info,
             hls,
@@ -340,7 +451,6 @@ impl ReadAhead {
             starved: 0,
             checked: false,
             last_elapsed: Duration::ZERO,
-            budget,
             refilling: false,
             ran_dry: false,
         }
@@ -352,7 +462,7 @@ impl ReadAhead {
             buffered_bytes: fill.bytes as u64,
             read_bytes: fill.read,
             dry: self.starved,
-            budget_bytes: self.budget as u64,
+            budget_bytes: fill.budget as u64,
         }
     }
 
@@ -374,25 +484,20 @@ impl ReadAhead {
         if !self.refilling {
             return None;
         }
-        let (arrival, bytes, held, finished, live, taken) = {
+        let (arrival, target, bytes, held, budget, memory, finished) = {
             let fill = lock(&self.gauge);
+            let (arrival, target) = fill.target(&self.info);
             (
-                fill.arrival(),
+                arrival,
+                target,
                 fill.bytes,
                 fill.held(),
+                fill.budget,
+                fill.memory,
                 fill.finished,
-                fill.live,
-                fill.outgoing.last_us,
             )
         };
-        let remaining = self.info.duration.filter(|_| !live).map(|d| {
-            let at = taken.map_or(Duration::ZERO, |us| {
-                Duration::from_micros(us.max(0) as u64).saturating_sub(self.info.origin())
-            });
-            d.saturating_sub(at)
-        });
-        let target = refill_target(&arrival, remaining);
-        let room = held as f64 / self.budget as f64;
+        let room = held as f64 / budget.max(1) as f64;
         let media = if arrival.buffered.is_zero() {
             0.0
         } else {
@@ -402,7 +507,7 @@ impl ReadAhead {
         if finished || self.gone || progress >= 1.0 {
             self.refilling = false;
             tracing::info!(
-                "refilled {:.2} s ({bytes} bytes) for a target of {:.2} s: longest gap {:.2} s, {:.2} s of media in {:.2} s of reading",
+                "refilled {:.2} s ({bytes} bytes) for a target of {:.2} s: longest gap {:.2} s, {:.2} s of media in {:.2} s of reading, budget {budget} bytes, {memory:?}",
                 arrival.buffered.as_secs_f64(),
                 target.as_secs_f64(),
                 arrival.longest_gap.as_secs_f64(),
@@ -778,18 +883,64 @@ mod tests {
     }
 
     #[test]
-    fn the_budget_follows_the_memory_and_the_stream() {
-        let gib = 1u64 << 30;
-        for available in [None, Some(0), Some(gib / 8), Some(gib), Some(64 * gib)] {
-            for stream in [None, Some(1 << 20), Some(60 * gib)] {
-                let budget = read_ahead_budget(available, stream) as u64;
-                let share = available
-                    .filter(|a| *a > 0)
-                    .map_or(UNKNOWN_MEMORY_BUDGET, |a| a / MEMORY_SHARE);
-                assert_eq!(budget, stream.map_or(share, |s| s.min(share)));
+    fn the_budget_is_the_measured_need_within_the_memory_left() {
+        let mb = 1_000_000u64;
+        let memory = |available: Option<u64>, held: Option<u64>| MemoryReading { available, held };
+        for (reading, ceiling) in [
+            (memory(Some(mb), Some(900 * mb)), 0),
+            (memory(Some(352 * mb), Some(228 * mb)), 124 * mb),
+            (memory(Some(1 << 40), Some(228 * mb)), (1 << 40) - 228 * mb),
+            (memory(Some(352 * mb), None), 352 * mb),
+            (memory(None, Some(228 * mb)), u64::MAX),
+            (memory(None, None), u64::MAX),
+        ] {
+            for need in [0, 7 * mb, 500 * mb, 1 << 50] {
+                for floor in [0, mb] {
+                    let budget = read_ahead_budget(need, floor, reading, 0) as u64;
+                    assert_eq!(budget, need.min(ceiling).max(floor), "{reading:?} {need}");
+                }
             }
         }
-        assert!(read_ahead_budget(Some(4 * gib), Some(60 * gib)) > 32 << 20);
+        let filling = memory(Some(252 * mb), Some(328 * mb));
+        assert_eq!(
+            read_ahead_budget(1 << 50, 0, filling, 100 * mb) as u64,
+            124 * mb
+        );
+    }
+
+    #[test]
+    fn the_need_follows_the_measured_target_at_the_stream_byte_rate() {
+        let rate = 7_750_000;
+        let secs = Duration::from_secs;
+        for (duration, busy, gap, target) in [
+            (Some(secs(7200)), 10, 2, 2),
+            (Some(secs(7200)), 20, 2, 3602),
+            (None, 20, 2, 2),
+            (None, 10, 0, 0),
+        ] {
+            let info = ContainerInfo {
+                duration,
+                ..ContainerInfo::default()
+            };
+            let fill = Fill {
+                incoming: Timeline {
+                    total: secs(10),
+                    ..Timeline::default()
+                },
+                timeline_bytes: 10 * rate,
+                busy: secs(busy),
+                longest_read: secs(gap),
+                ..Fill::default()
+            };
+            assert_eq!(fill.need(&info), target * rate, "{duration:?} {busy} {gap}");
+        }
+    }
+
+    #[test]
+    fn a_measured_read_ahead_reads_one_poll_of_packets_when_no_gap_needs_more() {
+        let mut d = ReadAhead::spawn(Box::new(Counting::endless(1024)));
+        wait_until(|| d.fill().buffered_bytes as usize >= PACKETS_PER_POLL * 1024);
+        assert!(d.has_packet());
     }
 
     #[test]
