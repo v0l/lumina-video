@@ -41,7 +41,7 @@ wgpu-hal = { version = "30", features = ["vulkan"] }
 # Linux zero-copy
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38" }
-cpal = { workspace = true, optional = true, features = ["pulseaudio"] }
+cpal = { workspace = true, optional = true, features = ["pipewire", "pulseaudio"] }
 drm = "0.15"
 libc = { version = "0.2" }
 libloading = "0.8"

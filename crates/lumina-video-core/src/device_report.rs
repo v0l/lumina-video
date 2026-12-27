@@ -70,7 +70,7 @@ mod device {
     }
 
     pub fn host() -> String {
-        cpal::default_host().id().name().to_string()
+        crate::audio_output::system_host().id().name().to_string()
     }
 }
 

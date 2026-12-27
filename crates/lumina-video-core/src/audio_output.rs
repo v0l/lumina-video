@@ -107,7 +107,7 @@ pub fn preferred_output() -> Option<String> {
 }
 
 pub fn output_devices() -> Vec<OutputDevice> {
-    let host = cpal::default_host();
+    let host = system_host();
     let default_id = host
         .default_output_device()
         .and_then(|d| d.id().ok())
@@ -219,6 +219,114 @@ pub fn dead_end_warning(host: &str, choice: &PulseChoice) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+pub const HOST_ORDER: [cpal::HostId; 3] = [
+    cpal::HostId::PipeWire,
+    cpal::HostId::PulseAudio,
+    cpal::HostId::Alsa,
+];
+
+#[cfg(target_os = "linux")]
+fn host_refusal(id: cpal::HostId, pulse: &PulseChoice) -> Option<String> {
+    if id == cpal::HostId::PulseAudio {
+        if let PulseChoice::Unavailable(reasons) = pulse {
+            return Some(format!(
+                "PulseAudio: no server socket ({})",
+                reasons.join("; ")
+            ));
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn absent_reason(id: cpal::HostId) -> &'static str {
+    match id {
+        cpal::HostId::PipeWire => "no pipewire-0 socket in PIPEWIRE_RUNTIME_DIR or XDG_RUNTIME_DIR",
+        cpal::HostId::PulseAudio => "no server socket cpal can write to",
+        _ => "not available on this system",
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_sink_node(listed: &[(String, cpal::DeviceDirection)]) -> bool {
+    listed
+        .iter()
+        .any(|(id, way)| *way == cpal::DeviceDirection::Duplex && id != "pipewire:sink_default")
+}
+
+#[cfg(target_os = "linux")]
+fn open_host(id: cpal::HostId) -> Result<(), String> {
+    let host = cpal::host_from_id(id).map_err(|e| e.to_string())?;
+    if id != cpal::HostId::PipeWire {
+        return Ok(());
+    }
+    let listed: Vec<(String, cpal::DeviceDirection)> = host
+        .devices()
+        .map_err(|e| e.to_string())?
+        .filter_map(|d| Some((d.id().ok()?.to_string(), d.description().ok()?.direction())))
+        .collect();
+    if has_sink_node(&listed) {
+        Ok(())
+    } else {
+        Err("the PipeWire graph has no audio sink".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn surround_node(pulse_default: &str, channels: u16) -> Option<String> {
+    let sink = pulse_default.strip_prefix("pulseaudio:")?;
+    (channels > 2).then(|| format!("pipewire:{sink}"))
+}
+
+#[cfg(target_os = "linux")]
+fn surround_default(host: &cpal::Host) -> Option<cpal::Device> {
+    if host.id() != cpal::HostId::PipeWire {
+        return None;
+    }
+    let pulse = cpal::host_from_id(cpal::HostId::PulseAudio).ok()?;
+    let sink = pulse.default_output_device()?;
+    let channels = sink.default_output_config().ok()?.channels();
+    let node = surround_node(&sink.id().ok()?.to_string(), channels)?;
+    let found = host
+        .output_devices()
+        .ok()?
+        .find(|d| d.id().is_ok_and(|i| i.to_string() == node))?;
+    tracing::info!("default sink has {channels} channels, opening it as {node}");
+    Some(found)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn surround_default(_host: &cpal::Host) -> Option<cpal::Device> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn choose_host(
+    order: &[cpal::HostId],
+    available: &[cpal::HostId],
+    pulse: &PulseChoice,
+    open: impl Fn(cpal::HostId) -> Result<(), String>,
+) -> (cpal::HostId, Vec<String>) {
+    let mut rejected: Vec<String> = Vec::new();
+    for id in order {
+        if let Some(why) = host_refusal(*id, pulse) {
+            rejected.push(why);
+            continue;
+        }
+        if !available.contains(id) {
+            rejected.push(format!("{}: {}", id.name(), absent_reason(*id)));
+            continue;
+        }
+        match open(*id) {
+            Ok(()) => return (*id, rejected),
+            Err(e) => rejected.push(format!("{}: open failed: {e}", id.name())),
+        }
+    }
+    let fallback = order.last().copied().unwrap_or(cpal::HostId::Alsa);
+    (fallback, rejected)
+}
+
+#[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn system_host() -> cpal::Host {
     if let Some(host) = forced_host() {
@@ -238,27 +346,15 @@ pub fn system_host() -> cpal::Host {
             unsafe { std::env::set_var("PULSE_SERVER", format!("unix:{}", path.display())) };
         }
         let hosts = cpal::available_hosts();
-        let mut chosen = cpal::default_host().id();
-        let mut rejected: Vec<String> = Vec::new();
-        {
-            match &choice {
-                PulseChoice::Unavailable(reasons) => {
-                    rejected.push(format!("PulseAudio: no server socket ({})", reasons.join("; ")));
-                }
-                _ => match cpal::host_from_id(cpal::HostId::PulseAudio) {
-                    Ok(_) => chosen = cpal::HostId::PulseAudio,
-                    Err(e) => {
-                        let text = e.to_string();
-                        tracing::error!("PulseAudio host refused to open: {text}");
-                        rejected.push(format!("PulseAudio: server socket found but the host failed to open: {text}"));
-                    }
-                },
-            }
-        }
+        let (chosen, rejected) = choose_host(&HOST_ORDER, &hosts, &choice, open_host);
         let name = chosen.name();
         tracing::info!("Audio host {name} chosen from {hosts:?}, PulseAudio server {choice:?}");
         for r in &rejected {
-            tracing::info!("Audio host rejected: {r}");
+            if r.contains("open failed") {
+                tracing::error!("Audio host rejected: {r}");
+            } else {
+                tracing::info!("Audio host rejected: {r}");
+            }
         }
         if let Some(w) = dead_end_warning(name, &choice) {
             tracing::warn!("{w}");
@@ -283,7 +379,8 @@ pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, Stri
             None => tracing::warn!("audio output {wanted} not found, using the system default"),
         }
     }
-    host.default_output_device()
+    surround_default(host)
+        .or_else(|| host.default_output_device())
         .ok_or_else(|| "No audio output device available".to_string())
 }
 
@@ -312,7 +409,7 @@ pub fn play_test_tone(
     use crate::audio::AudioHandle;
     use crate::audio_ring_buffer::RingBufferConfig;
 
-    let host = cpal::default_host();
+    let host = system_host();
     let device = match device_id {
         Some(id) => host
             .output_devices()
@@ -393,6 +490,97 @@ mod tests {
         assert_eq!(rejected, vec![PulseAudio, Alsa]);
         let mut only = Vec::new();
         assert!(!reject(&mut only, Alsa, &[Alsa]));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn found_pulse() -> PulseChoice {
+        PulseChoice::Found(PathBuf::from("/run/pulse/native"))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_wins_when_available() {
+        use cpal::HostId::{Alsa, PipeWire, PulseAudio};
+        let (chosen, rejected) = choose_host(
+            &HOST_ORDER,
+            &[PipeWire, PulseAudio, Alsa],
+            &found_pulse(),
+            |_| Ok(()),
+        );
+        assert_eq!(chosen, PipeWire);
+        assert!(rejected.is_empty(), "{rejected:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_mix_of_missing_and_failing_hosts_falls_to_the_next_with_its_reason() {
+        use cpal::HostId::{Alsa, PipeWire, PulseAudio};
+        for missing in 0..4u8 {
+            for broken in 0..4u8 {
+                for socket in [true, false] {
+                    let has = |mask: u8, id| match id {
+                        PipeWire => mask & 1 != 0,
+                        PulseAudio => mask & 2 != 0,
+                        _ => false,
+                    };
+                    let available: Vec<cpal::HostId> = HOST_ORDER
+                        .into_iter()
+                        .filter(|id| !has(missing, *id))
+                        .collect();
+                    let pulse = if socket {
+                        found_pulse()
+                    } else {
+                        PulseChoice::Unavailable(vec!["no socket here".into()])
+                    };
+                    let (chosen, rejected) = choose_host(&HOST_ORDER, &available, &pulse, |id| {
+                        if has(broken, id) {
+                            Err("boom".into())
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    let usable = |id| {
+                        !has(missing, id) && !has(broken, id) && (id != PulseAudio || socket)
+                    };
+                    let expected = HOST_ORDER.into_iter().find(|id| usable(*id));
+                    assert_eq!(Some(chosen), expected);
+                    let before = HOST_ORDER.iter().take_while(|id| **id != chosen).count();
+                    assert_eq!(rejected.len(), before, "{rejected:?}");
+                    if chosen != PipeWire {
+                        assert!(rejected[0].starts_with("PipeWire: "), "{rejected:?}");
+                    }
+                    if chosen == Alsa && socket && has(broken, PulseAudio) {
+                        assert!(rejected.iter().any(|r| r.contains("boom")));
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pipewire_graph_without_a_sink_is_not_an_audio_server() {
+        use cpal::DeviceDirection::{Duplex, Output};
+        assert!(!has_sink_node(&[
+            ("pipewire:sink_default".into(), Duplex),
+            ("pipewire:output_default".into(), Output),
+            ("pipewire:some-app-stream".into(), Output),
+        ]));
+        assert!(has_sink_node(&[(
+            "pipewire:alsa_output.usb".into(),
+            Duplex
+        )]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_surround_default_sink_is_opened_as_its_own_node() {
+        assert_eq!(
+            surround_node("pulseaudio:hdmi", 6),
+            Some("pipewire:hdmi".to_string())
+        );
+        assert_eq!(surround_node("pulseaudio:hdmi", 2), None);
+        assert_eq!(surround_node("alsa:default", 8), None);
     }
 
     #[cfg(target_os = "linux")]
