@@ -1,8 +1,10 @@
 const WANTED_HEIGHT: &str = "#height=";
 
 pub fn with_wanted_height(url: &str, height: Option<u32>) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    let playlist = url.starts_with("http") && path.to_ascii_lowercase().ends_with(".m3u8");
     match height {
-        Some(height) if url.starts_with("http") && crate::media_info::is_adaptive_url(url) => {
+        Some(height) if playlist => {
             format!("{url}{WANTED_HEIGHT}{height}")
         }
         _ => url.to_string(),
@@ -55,14 +57,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wanted_height_travels_with_an_adaptive_address_only() {
+    fn a_wanted_height_travels_with_a_playlist_address_only() {
         let tagged = with_wanted_height("http://h/m.m3u8?a=1", Some(480));
         assert_eq!(
             split_wanted_height(&tagged),
             ("http://h/m.m3u8?a=1", Some(480))
         );
         assert!(crate::media_info::is_adaptive_url(&tagged));
-        for url in ["/tmp/a.m3u8", "http://h/a.mp4"] {
+        for url in ["/tmp/a.m3u8", "http://h/a.mp4", "http://h/a.mpd"] {
             assert_eq!(with_wanted_height(url, Some(480)), url);
         }
         assert_eq!(

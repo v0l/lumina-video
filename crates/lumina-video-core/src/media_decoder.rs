@@ -323,82 +323,14 @@ pub fn tracks_from_info(
     });
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct VariantMap {
-    pub variants: Vec<Variant>,
-    pub program_of: Vec<usize>,
-}
-
-pub fn variant_map(info: &ContainerInfo) -> VariantMap {
-    let found: Vec<Variant> = info
-        .programs
-        .iter()
-        .filter(|p| p.bit_rate > 0 && program_video_stream(info, p.index).is_some())
-        .map(|p| Variant {
-            index: 0,
-            bitrate: p.bit_rate,
-            width: p.width,
-            height: p.height,
-            codecs: None,
-            uri: Some(p.index.to_string()),
-        })
-        .collect();
-    let variants = crate::media_info::finish_variants(found);
-    let program_of = variants
-        .iter()
-        .map(|v| {
-            v.uri
-                .as_deref()
-                .and_then(|u| u.parse().ok())
-                .unwrap_or_default()
-        })
-        .collect();
-    let variants = variants
-        .into_iter()
-        .map(|mut v| {
-            v.uri = None;
-            v
-        })
-        .collect();
-    VariantMap {
-        variants,
-        program_of,
-    }
-}
-
-pub fn opening_video_stream(info: &ContainerInfo) -> Option<&StreamInfo> {
-    let map = variant_map(info);
-    match AbrController::new(&map.variants) {
-        Some(abr) => map
-            .program_of
-            .get(abr.current())
-            .and_then(|&p| program_video_stream(info, p))
-            .and_then(|i| info.streams.get(i)),
-        None => info.best(StreamKind::Video),
-    }
-}
-
-fn program_video_stream(info: &ContainerInfo, program: usize) -> Option<usize> {
-    info.programs
-        .get(program)?
-        .streams
-        .iter()
-        .copied()
-        .find(|&i| {
-            info.streams
-                .get(i)
-                .is_some_and(|s| s.kind == StreamKind::Video)
-        })
-}
-
 struct Adaptive {
-    map: VariantMap,
+    variants: Vec<Variant>,
     abr: AbrController,
     pinned: Option<usize>,
     active: usize,
     back_off: SwitchBackOff,
     wanted: Option<Wanted>,
-    control: Option<VariantControl>,
+    control: VariantControl,
     switching: Option<(Wanted, Instant)>,
     rejected: Option<usize>,
 }
@@ -516,22 +448,14 @@ impl MediaVideoDecoder {
             .open_adaptive(url, Arc::clone(&cancel))
             .map_err(video_error)?;
         let info = demuxer.info().clone();
-        let control = demuxer.variants();
-        let map = match &control {
-            Some(control) => VariantMap {
-                variants: control.variants(),
-                program_of: Vec::new(),
-            },
-            None => variant_map(&info),
-        };
-        let adaptive = AbrController::new(&map.variants).map(|mut abr| {
-            if let Some(control) = &control {
-                abr.pin(control.fetching());
-                control.cap_read_ahead();
-            }
+        let adaptive = demuxer.variants().and_then(|control| {
+            let variants = control.variants();
+            let mut abr = AbrController::new(&variants)?;
+            abr.pin(control.fetching());
+            control.cap_read_ahead();
             let active = abr.current();
-            Adaptive {
-                map,
+            Some(Adaptive {
+                variants,
                 abr,
                 pinned: None,
                 active,
@@ -540,20 +464,18 @@ impl MediaVideoDecoder {
                 control,
                 switching: None,
                 rejected: None,
-            }
+            })
         });
-        let video = match adaptive.as_ref().filter(|a| a.control.is_some()) {
-            Some(_) => info.best(StreamKind::Video),
-            None => opening_video_stream(&info),
-        }
-        .cloned()
-        .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
+        let video = info
+            .best(StreamKind::Video)
+            .cloned()
+            .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, url, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
         let mut variants = adaptive
             .as_ref()
-            .map(|a| a.map.variants.clone())
+            .map(|a| a.variants.clone())
             .unwrap_or_default();
         variants.iter_mut().for_each(|v| v.uri = None);
         let active = adaptive.as_ref().map(|a| a.active as u32);
@@ -797,30 +719,13 @@ impl MediaVideoDecoder {
         }
     }
 
-    fn switch_variant(&mut self, wanted: Wanted) -> Result<(), VideoError> {
-        let Some(active) = self.adaptive.as_ref().map(|a| a.active) else {
-            return Ok(());
+    fn switch_variant(&mut self, wanted: Wanted) {
+        let Some(a) = self.adaptive.as_mut() else {
+            return;
         };
-        if let Some(a) = self.adaptive.as_mut() {
-            if let Some(control) = a.control.clone() {
-                control.request(wanted.target);
-                let done = wanted.target == active && wanted.target == control.fetching();
-                a.switching = (!done).then(|| (wanted, Instant::now()));
-                return Ok(());
-            }
-        }
-        if wanted.target == active {
-            return Ok(());
-        }
-        if self.cutting {
-            if let Some(a) = self.adaptive.as_mut() {
-                a.wanted = Some(wanted);
-            }
-            return Ok(());
-        }
-        let started = Instant::now();
-        let switched = self.switch_by_seek(wanted.target);
-        self.settle_switch(&wanted, started, active, switched)
+        a.control.request(wanted.target);
+        let done = wanted.target == a.active && wanted.target == a.control.fetching();
+        a.switching = (!done).then(|| (wanted, Instant::now()));
     }
 
     fn settle_switch(
@@ -829,7 +734,7 @@ impl MediaVideoDecoder {
         started: Instant,
         from: usize,
         switched: Result<(), VideoError>,
-    ) -> Result<(), VideoError> {
+    ) {
         let to = wanted.target;
         let took = started.elapsed();
         let ms = took.as_millis();
@@ -868,7 +773,6 @@ impl MediaVideoDecoder {
             at: self.last_pts,
             refused: switched.as_ref().err().map(|e| e.to_string()),
         });
-        switched
     }
 
     fn refused_switch(&mut self, to: usize, why: VideoError) {
@@ -885,7 +789,7 @@ impl MediaVideoDecoder {
                 Instant::now(),
             )
         });
-        let _ = self.settle_switch(&wanted, started, from, Err(why));
+        self.settle_switch(&wanted, started, from, Err(why));
         if let Some(a) = self.adaptive.as_mut() {
             if a.pinned.take().is_some() {
                 self.media.update(|m| m.selected_variant = None);
@@ -932,9 +836,7 @@ impl MediaVideoDecoder {
             Err(e) => {
                 let active = a.active;
                 let to = tag.variant;
-                if let Some(control) = a.control.as_ref() {
-                    control.request(active);
-                }
+                a.control.request(active);
                 self.refused_switch(to, e);
                 if let Some(a) = self.adaptive.as_mut() {
                     a.rejected = Some(to);
@@ -973,7 +875,7 @@ impl MediaVideoDecoder {
                 )
             }
         };
-        let _ = self.settle_switch(&wanted, started, from, Ok(()));
+        self.settle_switch(&wanted, started, from, Ok(()));
     }
 
     fn adopt_new_stream(&mut self) {
@@ -994,7 +896,7 @@ impl MediaVideoDecoder {
 
     fn next_input(&mut self) -> Result<Input, VideoError> {
         if let Some(wanted) = self.adaptive.as_mut().and_then(|a| a.wanted.take()) {
-            let _ = self.switch_variant(wanted);
+            self.switch_variant(wanted);
         }
         loop {
             let input = match self.held.take() {
@@ -1016,7 +918,7 @@ impl MediaVideoDecoder {
     }
 
     fn follow_variants(&mut self) {
-        let Some(control) = self.adaptive.as_ref().and_then(|a| a.control.clone()) else {
+        let Some(control) = self.adaptive.as_ref().map(|a| a.control.clone()) else {
             return;
         };
         if let Some((to, why)) = control.take_refused() {
@@ -1034,50 +936,6 @@ impl MediaVideoDecoder {
                 .record_segment(sample.bytes, sample.waited, sample.media);
             a.decided(decision);
         }
-    }
-
-    fn switch_by_seek(&mut self, variant: usize) -> Result<(), VideoError> {
-        let Some(adaptive) = self.adaptive.as_ref() else {
-            return Ok(());
-        };
-        let stream = adaptive
-            .map
-            .program_of
-            .get(variant)
-            .and_then(|&p| program_video_stream(&self.info, p))
-            .and_then(|i| self.info.streams.get(i))
-            .cloned()
-            .ok_or_else(|| VideoError::Generic(format!("no variant {variant}")))?;
-        let (decoder, path) =
-            Self::pick_decoder(&self.providers, &stream, &self.url, self.hardware_disabled)?;
-        if !self.software_fallback && path.is_software() {
-            return Err(software_not_allowed(variant));
-        }
-        let previous = (
-            std::mem::replace(&mut self.video, stream),
-            std::mem::replace(&mut self.decoder, decoder),
-            std::mem::replace(&mut self.path, path),
-            std::mem::replace(&mut self.eof_sent, false),
-        );
-        let resume = self.last_pts.or(self.discard_until).unwrap_or_default();
-        let applied = self.apply_active_streams().and_then(|()| {
-            self.demuxer
-                .seek(resume.saturating_add(self.origin))
-                .map_err(video_error)
-        });
-        if let Err(e) = applied {
-            let (video, decoder, path, eof_sent) = previous;
-            self.video = video;
-            self.decoder = decoder;
-            self.path = path;
-            self.eof_sent = eof_sent;
-            let _ = self.apply_active_streams();
-            self.decoder.flush();
-            self.discard_until = self.last_pts.or(self.discard_until);
-            return Err(e);
-        }
-        self.adopt_new_stream();
-        Ok(())
     }
 
     fn subtitle_packet(&mut self, packet: &Packet) {
@@ -1116,12 +974,7 @@ impl MediaVideoDecoder {
     }
 
     fn read_packet(&mut self) -> Result<Input, VideoError> {
-        let started = Instant::now();
         let packet = self.demuxer.read().map_err(video_error)?;
-        let read_time = self
-            .demuxer
-            .last_read_elapsed()
-            .unwrap_or_else(|| started.elapsed());
         let live = self.demuxer.is_live();
         let seek_refused = !self.demuxer.can_seek();
         if (live, seek_refused) != (self.live, self.seek_refused) {
@@ -1133,19 +986,6 @@ impl MediaVideoDecoder {
             });
         }
         self.follow_variants();
-        if let (Some(p), Some(a)) = (&packet, self.adaptive.as_mut()) {
-            if a.pinned.is_none() && a.control.is_none() {
-                let bytes = p.bytes().len();
-                let decision = if live {
-                    let media =
-                        ticks_to_duration(p.duration, self.video.time_base).unwrap_or_default();
-                    a.abr.record_live_read(bytes, read_time, media, p.keyframe)
-                } else {
-                    a.abr.record_read(bytes, read_time)
-                };
-                a.decided(decision);
-            }
-        }
         Ok(packet.map_or(Input::End, Input::Packet))
     }
 }
@@ -1510,41 +1350,28 @@ impl VideoDecoderBackend for MediaVideoDecoder {
     }
 
     fn select_variant(&mut self, index: Option<u32>) -> Result<(), VideoError> {
-        let Some(adaptive) = self.adaptive.as_ref() else {
+        let Some(adaptive) = self.adaptive.as_mut() else {
             return Err(VideoError::UnsupportedFormat(
                 "stream is not adaptive".to_string(),
             ));
         };
-        let previous = (adaptive.pinned, self.media.snapshot().selected_variant);
-        let Some(adaptive) = self.adaptive.as_mut() else {
-            return Ok(());
-        };
         match index {
             None => adaptive.pinned = None,
             Some(i) => {
-                if adaptive.map.variants.get(i as usize).is_none() {
+                if adaptive.variants.get(i as usize).is_none() {
                     return Err(VideoError::Generic(format!("no variant {i}")));
                 }
                 adaptive.pinned = Some(i as usize);
                 adaptive.abr.pin(i as usize);
+                adaptive.wanted = None;
             }
         }
         self.media.update(|m| m.selected_variant = index);
         if let Some(i) = index {
-            if let Some(a) = self.adaptive.as_mut() {
-                a.wanted = None;
-            }
-            let wanted = Wanted {
+            self.switch_variant(Wanted {
                 target: i as usize,
                 why: CHOSEN_BY_HAND.into(),
-            };
-            if let Err(e) = self.switch_variant(wanted) {
-                if let Some(a) = self.adaptive.as_mut() {
-                    a.pinned = previous.0;
-                }
-                self.media.update(|m| m.selected_variant = previous.1);
-                return Err(e);
-            }
+            });
         }
         Ok(())
     }
@@ -1804,7 +1631,7 @@ impl MediaAudioDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media_backend::ProgramInfo;
+    use crate::media_backend::{ProgramInfo, VariantStream};
 
     fn video(index: usize, h: u32) -> StreamInfo {
         StreamInfo {
@@ -1833,53 +1660,6 @@ mod tests {
         }
     }
 
-    fn hls_info() -> ContainerInfo {
-        ContainerInfo {
-            streams: vec![video(0, 360), video(1, 180), video(2, 270)],
-            programs: vec![
-                ProgramInfo {
-                    index: 0,
-                    bit_rate: 1_500_000,
-                    width: Some(640),
-                    height: Some(360),
-                    streams: vec![0],
-                },
-                ProgramInfo {
-                    index: 1,
-                    bit_rate: 400_000,
-                    width: Some(320),
-                    height: Some(180),
-                    streams: vec![1],
-                },
-                ProgramInfo {
-                    index: 2,
-                    bit_rate: 800_000,
-                    width: Some(480),
-                    height: Some(270),
-                    streams: vec![2],
-                },
-            ],
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn variants_are_ordered_by_height_and_map_back_to_programs() {
-        let map = variant_map(&hls_info());
-        let heights: Vec<_> = map.variants.iter().map(|v| v.height).collect();
-        assert_eq!(heights, vec![Some(360), Some(270), Some(180)]);
-        assert_eq!(map.program_of, vec![0, 2, 1]);
-        assert!(map.variants.iter().all(|v| v.uri.is_none()));
-        assert_eq!(map.variants[1].index, 1);
-    }
-
-    #[test]
-    fn program_video_stream_finds_the_video_of_a_program() {
-        let info = hls_info();
-        assert_eq!(program_video_stream(&info, 2), Some(2));
-        assert_eq!(program_video_stream(&info, 9), None);
-    }
-
     fn audio(index: usize) -> StreamInfo {
         StreamInfo {
             kind: StreamKind::Audio,
@@ -1905,28 +1685,6 @@ mod tests {
             height,
             streams,
         }
-    }
-
-    #[test]
-    fn an_audio_only_program_is_not_a_video_variant() {
-        let info = ContainerInfo {
-            streams: vec![audio(0), video(1, 360), audio(2), video(3, 180), audio(4)],
-            programs: vec![
-                program(0, 64_000, None, vec![0]),
-                program(1, 1_500_000, Some(360), vec![1, 2]),
-                program(2, 400_000, Some(180), vec![3, 4]),
-            ],
-            ..Default::default()
-        };
-        let map = variant_map(&info);
-        assert_eq!(map.program_of, vec![1, 2]);
-        assert!(map
-            .program_of
-            .iter()
-            .all(|&p| program_video_stream(&info, p).is_some()));
-        let abr = AbrController::new(&map.variants).expect("two video variants");
-        let start = map.program_of[abr.current()];
-        assert!(program_video_stream(&info, start).is_some());
     }
 
     #[test]
@@ -1986,9 +1744,12 @@ mod tests {
         assert_eq!(initial_audio_stream(&info).map(|s| s.index), Some(4));
     }
 
-    struct BytesPayload(Vec<u8>);
+    struct BytesPayload(Vec<u8>, Option<VariantStream>);
 
     impl crate::media_backend::PacketPayload for BytesPayload {
+        fn variant(&self) -> Option<&VariantStream> {
+            self.1.as_ref()
+        }
         fn bytes(&self) -> &[u8] {
             &self.0
         }
@@ -2008,9 +1769,39 @@ mod tests {
         first_key_at: u64,
         key_every: u64,
         active: Arc<std::sync::Mutex<Vec<usize>>>,
+        control: Option<VariantControl>,
+        tag: Option<VariantStream>,
+    }
+
+    impl FakeDemuxer {
+        fn follow_requests(&mut self) {
+            let Some(control) = self.control.as_ref() else {
+                return;
+            };
+            let Some(wanted) = control.wanted() else {
+                return;
+            };
+            if !self.seek_works {
+                control.refuse(wanted, "the playlist is gone".into());
+                return;
+            }
+            control.switched(wanted);
+            let height = control
+                .variants()
+                .get(wanted)
+                .and_then(|v| v.height)
+                .unwrap_or_default();
+            self.tag = Some(VariantStream {
+                variant: wanted,
+                stream: video(0, height),
+            });
+        }
     }
 
     impl Demuxer for FakeDemuxer {
+        fn variants(&self) -> Option<VariantControl> {
+            self.control.clone()
+        }
         fn can_seek(&self) -> bool {
             !self.live
         }
@@ -2019,6 +1810,7 @@ mod tests {
         }
         fn read(&mut self) -> Result<Option<Packet>, crate::media_backend::MediaError> {
             self.read_count += 1;
+            self.follow_requests();
             let stream = self
                 .active
                 .lock()
@@ -2031,7 +1823,7 @@ mod tests {
                 duration: 40,
                 keyframe: self.read_count >= self.first_key_at
                     && (self.read_count - self.first_key_at).is_multiple_of(self.key_every),
-                payload: Box::new(BytesPayload(vec![0u8; 64])),
+                payload: Box::new(BytesPayload(vec![0u8; 64], self.tag.clone())),
             }))
         }
         fn seek(&mut self, _: Duration) -> Result<(), crate::media_backend::MediaError> {
@@ -2537,7 +2329,7 @@ mod tests {
     #[test]
     fn no_action_on_a_live_stream_seeks_it() {
         let sites = functions_that_seek();
-        assert!(sites.contains("media_decoder::switch_by_seek"), "{sites:?}");
+        assert!(sites.contains("media_decoder::seek_raw"), "{sites:?}");
         for site in sites {
             let exempt = COVERED_BY_THE_PACKET_PLAYER_TESTS
                 .iter()
@@ -2560,9 +2352,6 @@ mod tests {
                 "media_decoder::hand_over_to_software" => {
                     live_plays_on(|d| d.hand_over_to_software("lost".into()).unwrap())
                 }
-                "media_decoder::switch_by_seek" => live_plays_on(|d| {
-                    assert!(d.select_variant(Some(0)).is_err());
-                }),
                 "media_decoder::reopen_after" => {
                     let mut d = live_audio();
                     let heard: Vec<_> = (0..3)
@@ -2590,30 +2379,26 @@ mod tests {
     #[test]
     fn a_refused_live_switch_opens_no_decoder_and_is_not_tried_again_at_once() {
         let mut decoder =
-            MediaVideoDecoder::open(LIVE_EDGE, fake_providers(two_variant_info(), true))
+            MediaVideoDecoder::open(LIVE_EDGE, fake_providers(two_variant_info(), false))
                 .expect("open");
         let media = decoder.media_info().unwrap();
         let mut pts = pull_pts(&mut decoder, 2);
         let before: *const dyn VideoDecode = &*decoder.decoder;
-        let control = VariantControl::new(media.snapshot().variants, 1, Duration::from_secs(2));
-        if let Some(a) = decoder.adaptive.as_mut() {
-            a.control = Some(control.clone());
-        }
+        let deadline = Instant::now() + Duration::from_secs(30);
         for _ in 0..5 {
             if let Some(a) = decoder.adaptive.as_mut() {
                 a.decided(AbrDecision::Switch(0));
             }
             pts.extend(pull_pts(&mut decoder, 3));
-            if control.wanted() == Some(0) {
-                control.refuse(0, "the playlist is gone".into());
+            while media.variant_switches().refused == 0 {
+                assert!(Instant::now() < deadline, "never refused");
+                pts.extend(pull_pts(&mut decoder, 100));
             }
-            pts.extend(pull_pts(&mut decoder, 3));
         }
         let switches = media.variant_switches();
         assert_eq!((switches.switched, switches.refused), (0, 1));
         let refused = switches.recent[0].refused.clone().unwrap();
         assert!(refused.contains("the playlist is gone"), "{refused}");
-        assert_eq!(control.wanted(), None);
         assert!(std::ptr::addr_eq(before, &*decoder.decoder));
         assert_eq!(decoder.active_variant(), Some(1));
         assert_eq!(decoder.abr_current(), Some(1));
@@ -2636,8 +2421,32 @@ mod tests {
             "fake"
         }
         fn open(&self, url: &str) -> Result<Box<dyn Demuxer>, crate::media_backend::MediaError> {
-            let first = program_video_stream(&self.info, 1).unwrap_or(0);
+            let first = self.info.best(StreamKind::Video).map_or(0, |s| s.index);
+            let variants: Vec<Variant> = self
+                .info
+                .programs
+                .iter()
+                .enumerate()
+                .map(|(i, p)| Variant {
+                    index: i as u32,
+                    bitrate: p.bit_rate,
+                    width: p.width,
+                    height: p.height,
+                    codecs: None,
+                    uri: None,
+                })
+                .collect();
+            let cheapest = variants.iter().min_by_key(|v| v.bitrate);
+            let control = cheapest.map(|v| {
+                VariantControl::new(
+                    variants.clone(),
+                    v.index as usize,
+                    Duration::from_millis(10),
+                )
+            });
             Ok(Box::new(FakeDemuxer {
+                control,
+                tag: None,
                 live: url == LIVE_EDGE,
                 info: self.info.clone(),
                 seek_works: self.seek_works,
@@ -2668,13 +2477,27 @@ mod tests {
 
     fn two_variant_info() -> ContainerInfo {
         ContainerInfo {
-            streams: vec![video(0, 360), video(1, 180)],
+            streams: vec![video(0, 180)],
             programs: vec![
                 program(0, 1_500_000, Some(360), vec![0]),
-                program(1, 400_000, Some(180), vec![1]),
+                program(1, 400_000, Some(180), vec![0]),
             ],
             ..Default::default()
         }
+    }
+
+    fn pull_until(decoder: &mut MediaVideoDecoder, done: impl Fn(&MediaVideoDecoder) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done(decoder) {
+            assert!(Instant::now() < deadline, "it never happened");
+            decoder.decode_next().expect("decode").expect("frame");
+        }
+    }
+
+    fn refused(decoder: &MediaVideoDecoder) -> bool {
+        decoder
+            .media_info()
+            .is_some_and(|m| m.variant_switches().refused > 0)
     }
 
     fn pull_frames(decoder: &mut MediaVideoDecoder, n: usize) {
@@ -2885,6 +2708,7 @@ mod tests {
         decoder.hardware_silent_packets = HARDWARE_MAX_PACKETS_WITHOUT_OUTPUT - 1;
         decoder.hardware_errors = HARDWARE_MAX_CONSECUTIVE_ERRORS - 1;
         decoder.select_variant(Some(0)).expect("switch");
+        pull_until(&mut decoder, |d| d.active_variant() == Some(0));
         assert_eq!(decoder.hardware_silent_packets, 0);
         assert_eq!(decoder.hardware_errors, 0);
     }
@@ -3073,18 +2897,15 @@ mod tests {
         if let Some(p) = Arc::get_mut(&mut providers) {
             p.software_video = Arc::new(SlowProvider);
         }
-        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
         pull_frames(&mut decoder, 2);
         assert_eq!(decoder.active_variant(), Some(1));
         if let Some(a) = decoder.adaptive.as_mut() {
             a.abr.pin(0);
         }
-        decoder
-            .switch_variant(wanted(0))
-            .expect("to the larger variant");
-        assert_eq!(decoder.active_variant(), Some(0));
-        pull_frames(&mut decoder, 6);
-        assert_eq!(decoder.active_variant(), Some(1));
+        decoder.switch_variant(wanted(0));
+        pull_until(&mut decoder, |d| d.active_variant() == Some(0));
+        pull_until(&mut decoder, |d| d.active_variant() == Some(1));
     }
 
     #[test]
@@ -3102,31 +2923,20 @@ mod tests {
         if let Some(a) = decoder.adaptive.as_mut() {
             a.abr.pin(0);
         }
-        decoder
-            .switch_variant(wanted(0))
-            .expect("to the larger variant");
-        pull_frames(&mut decoder, 1);
+        decoder.switch_variant(wanted(0));
+        pull_until(&mut decoder, |d| d.active_variant() == Some(0));
         decoder.discard_until = decoder.last_pts.map(|at| at + Duration::from_secs(8));
         pull_frames(&mut decoder, 4);
         assert_eq!(decoder.active_variant(), Some(0));
     }
 
     #[test]
-    fn a_refused_switch_does_not_show_played_frames_again() {
-        let providers = fake_providers(two_variant_info(), false);
-        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
-        pull_frames(&mut decoder, 3);
-        assert!(decoder.switch_variant(wanted(0)).is_err());
-        assert!(decoder.last_pts.is_some());
-        assert_eq!(decoder.discard_until, decoder.last_pts);
-    }
-
-    #[test]
     fn a_refused_manual_switch_does_not_leave_the_stream_pinned() {
         let providers = fake_providers(two_variant_info(), false);
-        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
         pull_frames(&mut decoder, 2);
-        assert!(decoder.select_variant(Some(0)).is_err());
+        decoder.select_variant(Some(0)).expect("asked");
+        pull_until(&mut decoder, refused);
         let snap = decoder.media_info().expect("media").snapshot();
         assert_eq!(snap.selected_variant, None);
         assert_eq!(snap.active_variant, Some(1));
@@ -3163,7 +2973,8 @@ mod tests {
             a.abr.pin(0);
         }
         assert_eq!(decoder.abr_current(), Some(0));
-        assert!(decoder.switch_variant(wanted(0)).is_err());
+        decoder.switch_variant(wanted(0));
+        pull_until(&mut decoder, refused);
         assert_eq!(decoder.active_variant(), Some(1));
         assert_eq!(decoder.abr_current(), Some(1));
     }
@@ -3205,46 +3016,32 @@ mod tests {
     }
 
     #[test]
-    fn a_variant_switch_whose_seek_is_refused_keeps_the_current_variant() {
+    fn a_variant_that_cannot_be_fetched_keeps_the_current_one_and_playback_goes_on() {
         let providers = fake_providers(two_variant_info(), false);
-        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
         assert_eq!(decoder.active_variant(), Some(1));
         pull_frames(&mut decoder, 3);
         let before = decoder.metadata().height;
-        let switched = decoder.select_variant(Some(0));
-        assert!(switched.is_err());
+        decoder.switch_variant(wanted(0));
+        pull_until(&mut decoder, refused);
+        pull_frames(&mut decoder, 5);
         assert_eq!(decoder.active_variant(), Some(1));
+        assert_eq!(decoder.abr_current(), Some(1));
         assert_eq!(decoder.metadata().height, before);
-        decoder.decode_next().expect("decode").expect("frame");
-        assert_eq!(
-            decoder
-                .media_info()
-                .expect("media")
-                .snapshot()
-                .active_variant,
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn a_variant_switch_with_a_working_seek_moves_to_the_new_variant() {
-        let providers = fake_providers(two_variant_info(), true);
-        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
-        pull_frames(&mut decoder, 3);
-        decoder.select_variant(Some(0)).expect("switch");
-        assert_eq!(decoder.active_variant(), Some(0));
-        assert_eq!(decoder.metadata().height, 360);
+        let snap = decoder.media_info().expect("media").snapshot();
+        assert_eq!(snap.active_variant, Some(1));
     }
 
     #[test]
     fn a_variant_switch_drops_the_old_stream_metadata_only_when_it_succeeds() {
         let mastering = Some(crate::colour::MasteringDisplay::default());
         let mut decoder =
-            MediaVideoDecoder::open("fake://live", fake_providers(two_variant_info(), false))
+            MediaVideoDecoder::open("fake://vod", fake_providers(two_variant_info(), false))
                 .expect("open");
         pull_frames(&mut decoder, 2);
         decoder.last_side.mastering = mastering;
-        assert!(decoder.switch_variant(wanted(0)).is_err());
+        decoder.switch_variant(wanted(0));
+        pull_until(&mut decoder, refused);
         assert_eq!(decoder.last_side.mastering, mastering);
 
         let mut decoder =
@@ -3253,32 +3050,9 @@ mod tests {
         pull_frames(&mut decoder, 3);
         decoder.last_side.mastering = mastering;
         decoder.select_variant(Some(0)).expect("switch");
+        pull_until(&mut decoder, |d| d.active_variant() == Some(0));
+        assert_eq!(decoder.metadata().height, 360);
         assert_eq!(decoder.last_side.mastering, None);
-    }
-
-    #[test]
-    fn a_refused_automatic_switch_does_not_stop_playback() {
-        let providers = fake_providers(two_variant_info(), false);
-        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
-        pull_frames(&mut decoder, 2);
-        let target = decoder.adaptive.as_ref().map(|a| a.map.variants.len() - 1);
-        assert_eq!(target, Some(1));
-        if let Some(a) = decoder.adaptive.as_mut() {
-            a.abr.pin(0);
-        }
-        let result = decoder.switch_variant(wanted(0));
-        assert!(result.is_err());
-        pull_frames(&mut decoder, 5);
-        assert_eq!(decoder.active_variant(), Some(1));
-    }
-
-    #[test]
-    fn the_abr_is_told_to_go_back_when_a_switch_fails() {
-        let providers = fake_providers(two_variant_info(), false);
-        let mut decoder = MediaVideoDecoder::open("fake://live", providers).expect("open");
-        pull_frames(&mut decoder, 2);
-        let _ = decoder.select_variant(Some(0));
-        assert_eq!(decoder.abr_current(), Some(1));
     }
 
     #[test]
@@ -3300,15 +3074,6 @@ mod tests {
             twice, once,
             "a second pass eats the text, so the pipeline must strip once"
         );
-    }
-
-    #[test]
-    fn programs_without_a_bitrate_are_not_variants() {
-        let mut info = hls_info();
-        for p in &mut info.programs {
-            p.bit_rate = 0;
-        }
-        assert!(variant_map(&info).variants.is_empty());
     }
 
     struct Costed<P> {

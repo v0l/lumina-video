@@ -753,10 +753,10 @@ pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, Stri
     let url = crate::hls_open::with_wanted_height(&url_of(source), options.variant_height);
     let mut demuxer = providers
         .demuxer
-        .open(&url)
+        .open_adaptive(&url, Default::default())
         .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
     let info = demuxer.info().clone();
-    let video_stream = crate::media_decoder::opening_video_stream(&info);
+    let video_stream = info.best(StreamKind::Video);
     let colour = video_stream.and_then(crate::ffmpeg_media::stream_colour);
     let video = video_stream.map(|s| VideoSource {
         codec: s.codec.clone(),

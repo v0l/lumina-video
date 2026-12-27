@@ -8,8 +8,6 @@ const EWMA_WEIGHT: f64 = 0.5;
 const DOWN_HEADROOM: f64 = 1.15;
 const FAST_HEADROOM: f64 = 2.0;
 const UP_MARGIN: f64 = 0.5;
-const MIN_SAMPLE_BYTES: usize = 8 * 1024;
-const MAX_WINDOW: Duration = Duration::from_millis(1500);
 const PROBE_SECONDS_BASE: f64 = 4.0;
 const PROBE_SECONDS_MAX: f64 = 64.0;
 
@@ -27,41 +25,10 @@ pub struct AbrController {
     decode_interval: Option<Duration>,
     current: usize,
     estimate_bps: Option<f64>,
-    window_bytes: usize,
-    window_time: Duration,
     unblocked_bytes: u64,
     probe_seconds: f64,
     probing: bool,
-    live: LiveWindow,
     why: String,
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct LiveWindow {
-    bytes: usize,
-    time: Duration,
-    wait_bytes: usize,
-    wait: Duration,
-    media: Duration,
-}
-
-impl LiveWindow {
-    fn add(&mut self, bytes: usize, elapsed: Duration, media: Duration) {
-        self.media += media;
-        self.bytes += bytes;
-        self.time += elapsed;
-        if elapsed >= self.wait {
-            self.wait = elapsed;
-            self.wait_bytes = bytes;
-        }
-    }
-
-    fn transfer(&self) -> (usize, Duration) {
-        (
-            self.bytes.saturating_sub(self.wait_bytes),
-            self.time.saturating_sub(self.wait),
-        )
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -115,12 +82,9 @@ impl AbrController {
             decode_interval: None,
             current: lowest,
             estimate_bps: None,
-            window_bytes: 0,
-            window_time: Duration::ZERO,
             unblocked_bytes: 0,
             probe_seconds: PROBE_SECONDS_BASE,
             probing: false,
-            live: LiveWindow::default(),
             why: String::new(),
         })
     }
@@ -150,10 +114,7 @@ impl AbrController {
     }
 
     fn reset_window(&mut self) {
-        self.window_bytes = 0;
-        self.window_time = Duration::ZERO;
         self.unblocked_bytes = 0;
-        self.live = LiveWindow::default();
     }
 
     fn rate_of(&self, index: usize) -> u64 {
@@ -213,44 +174,6 @@ impl AbrController {
             }
             None => AbrDecision::Stay,
         }
-    }
-
-    pub fn record_read(&mut self, bytes: usize, elapsed: Duration) -> AbrDecision {
-        if bytes == 0 {
-            return AbrDecision::Stay;
-        }
-        self.window_bytes += bytes;
-        self.window_time += elapsed;
-        let current_rate = self.rate_of(self.current) as f64;
-        let window_target = ((current_rate / 8.0) as usize).max(MIN_SAMPLE_BYTES);
-        if self.window_bytes < window_target && self.window_time < MAX_WINDOW {
-            return AbrDecision::Stay;
-        }
-        let window = (self.window_bytes, self.window_time);
-        self.window_bytes = 0;
-        self.window_time = Duration::ZERO;
-        self.judge(window.0, window.1, false)
-    }
-
-    pub fn record_live_read(
-        &mut self,
-        bytes: usize,
-        elapsed: Duration,
-        media: Duration,
-        keyframe: bool,
-    ) -> AbrDecision {
-        let (transferred, took) = self.live.transfer();
-        let decision = if transferred > 0 && (keyframe || took >= MAX_WINDOW) {
-            let arrived = std::mem::take(&mut self.live).media;
-            let keeps_up = took.mul_f64(DOWN_HEADROOM) < arrived;
-            self.judge(transferred, took, keeps_up)
-        } else {
-            AbrDecision::Stay
-        };
-        if decision == AbrDecision::Stay {
-            self.live.add(bytes, elapsed, media);
-        }
-        decision
     }
 
     pub fn record_segment(
@@ -386,17 +309,20 @@ mod tests {
             .collect()
     }
 
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn fetched(c: &mut AbrController, bytes: usize, waited: Duration) -> AbrDecision {
+        c.record_segment(bytes, waited, SECOND)
+    }
+
     fn unblocked(c: &mut AbrController, seconds_of_media: f64) -> Vec<AbrDecision> {
         let bytes = (c.bitrates[c.current] as f64 / 8.0 * seconds_of_media) as usize;
-        let chunks = 20;
-        (0..chunks)
-            .map(|_| c.record_read(bytes / chunks, Duration::ZERO))
-            .collect()
+        vec![fetched(c, bytes, Duration::ZERO)]
     }
 
     fn blocked_at(c: &mut AbrController, bytes_per_sec: usize, seconds: usize) -> Vec<AbrDecision> {
-        (0..seconds * 5)
-            .map(|_| c.record_read(bytes_per_sec / 5, Duration::from_millis(200)))
+        (0..seconds)
+            .map(|_| fetched(c, bytes_per_sec, SECOND))
             .collect()
     }
 
@@ -461,7 +387,7 @@ mod tests {
         for _ in 0..200 {
             let bytes = (c.bitrates[c.current] as f64 / 8.0) as usize / 4;
             assert!(!matches!(
-                c.record_read(bytes, Duration::ZERO),
+                fetched(&mut c, bytes, Duration::ZERO),
                 AbrDecision::Switch(0)
             ));
         }
@@ -489,7 +415,7 @@ mod tests {
         let mut c = AbrController::new(&variants()).expect("controller");
         c.current = 99;
         assert_eq!(c.rate_of(99), 0);
-        let decision = c.record_read(1_000_000, Duration::from_millis(200));
+        let decision = fetched(&mut c, 1_000_000, Duration::from_millis(200));
         assert!(matches!(
             decision,
             AbrDecision::Stay | AbrDecision::Switch(_)
@@ -569,20 +495,6 @@ mod tests {
     }
 
     #[test]
-    fn short_blocks_on_a_fast_link_are_not_congestion() {
-        let mut c = AbrController::new(&variants()).unwrap();
-        c.pin(0);
-        for _ in 0..200 {
-            assert_eq!(
-                c.record_read(64_000, Duration::from_millis(1)),
-                AbrDecision::Stay
-            );
-        }
-        assert_eq!(c.current(), 0);
-        assert!(c.estimate_bps().is_none());
-    }
-
-    #[test]
     fn pinning_overrides_the_current_choice() {
         let mut c = AbrController::new(&variants()).unwrap();
         c.pin(0);
@@ -609,10 +521,8 @@ mod tests {
         assert_eq!(c.current(), 0);
         let measured_bytes_per_sec = 700_000 / 8;
         let mut switched = false;
-        for _ in 0..(40 * 5) {
-            if c.record_read(measured_bytes_per_sec / 5, Duration::from_millis(200))
-                == AbrDecision::Switch(1)
-            {
+        for _ in 0..40 {
+            if fetched(&mut c, measured_bytes_per_sec, SECOND) == AbrDecision::Switch(1) {
                 switched = true;
                 break;
             }
@@ -624,71 +534,17 @@ mod tests {
         assert_eq!(c.current(), 1);
     }
 
-    fn live_segments(
-        c: &mut AbrController,
-        segments: usize,
-        publish_wait: Duration,
-        bytes_per_sec: Option<f64>,
-    ) -> Vec<AbrDecision> {
-        let frames = 50;
-        let mut out = Vec::new();
-        for _ in 0..segments {
-            for frame in 0..frames {
-                let bytes = c.bitrates[c.current] as usize / 8 * 2 / frames;
-                let transfer = bytes_per_sec.map_or(Duration::ZERO, |r| {
-                    Duration::from_secs_f64(bytes as f64 / r)
-                });
-                let wait = if frame == frames - 1 {
-                    publish_wait
-                } else {
-                    Duration::ZERO
-                };
-                out.push(c.record_live_read(bytes, transfer + wait, FRAME, frame == 0));
-            }
-        }
-        out
-    }
-
     #[test]
-    fn waiting_for_the_next_live_segment_is_not_a_slow_link() {
+    fn a_segment_that_arrives_slower_than_the_link_allows_but_in_time_keeps_the_variant() {
         let mut c = AbrController::new(&variants()).unwrap();
         c.pin(0);
-        let decisions = live_segments(&mut c, 20, Duration::from_millis(1950), None);
-        assert!(decisions.iter().all(|d| *d == AbrDecision::Stay));
-        assert_eq!(c.current(), 0);
-    }
-
-    #[test]
-    fn small_live_segments_that_arrive_in_time_are_not_a_slow_link() {
-        let mut c = AbrController::new(&variants()).unwrap();
-        c.pin(0);
+        let two_seconds = 1_500_000 / 8 * 2;
         for _ in 0..20 {
-            for frame in 0..50 {
-                let request = match frame {
-                    0 => Duration::from_millis(1100),
-                    1 | 2 => Duration::from_millis(300),
-                    _ => Duration::ZERO,
-                };
-                let decision = c.record_live_read(400, request, FRAME, frame == 0);
-                assert_eq!(decision, AbrDecision::Stay, "{}", c.why());
-            }
+            assert_eq!(
+                c.record_segment(two_seconds, SECOND * 17 / 10, SECOND * 2),
+                AbrDecision::Stay
+            );
         }
-    }
-
-    #[test]
-    fn a_live_stream_climbs_on_a_fast_link() {
-        let mut c = AbrController::new(&variants()).unwrap();
-        live_segments(&mut c, 20, Duration::from_millis(1950), None);
-        assert_eq!(c.current(), 0);
-    }
-
-    #[test]
-    fn a_live_stream_steps_down_on_a_slow_link() {
-        let mut c = AbrController::new(&variants()).unwrap();
-        c.pin(0);
-        let decisions = live_segments(&mut c, 4, Duration::ZERO, Some(60_000.0));
-        assert!(decisions.contains(&AbrDecision::Switch(1)), "{decisions:?}");
-        assert!(c.why().contains("480 kbit/s"), "{}", c.why());
     }
 
     #[test]
@@ -711,6 +567,6 @@ mod tests {
     #[test]
     fn empty_reads_change_nothing() {
         let mut c = AbrController::new(&variants()).unwrap();
-        assert_eq!(c.record_read(0, Duration::from_secs(1)), AbrDecision::Stay);
+        assert_eq!(fetched(&mut c, 0, SECOND), AbrDecision::Stay);
     }
 }
