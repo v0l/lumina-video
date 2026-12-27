@@ -686,6 +686,7 @@ impl PlayerConfig {
                 name: o.route.name().to_string(),
                 state: o.state,
                 reason: o.reason.clone(),
+                cost: None,
             })
             .collect()
     }
@@ -731,6 +732,7 @@ impl PlayerConfig {
             name: "The platform's own player".to_string(),
             state: OptionState::Chosen,
             reason: "this platform decodes inside its own player and reports what it chose once it plays".to_string(),
+            cost: None,
         }];
         #[cfg(target_os = "android")]
         options.extend(

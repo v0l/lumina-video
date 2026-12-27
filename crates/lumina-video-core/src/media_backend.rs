@@ -429,6 +429,9 @@ pub trait VideoDecoderProvider: Send + Sync {
     fn frame_route_note(&self, _stream: &StreamInfo) -> Option<String> {
         None
     }
+    fn decoder_caps(&self, _stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        None
+    }
     fn supports(&self, stream: &StreamInfo) -> Result<(), String>;
     fn supports_raw(&self, codec: RawCodec) -> Result<(), String>;
     fn open_raw(&self, spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError>;
@@ -462,6 +465,8 @@ pub struct MediaProviders {
     pub software_video: Arc<dyn VideoDecoderProvider>,
     pub audio: Arc<dyn AudioDecoderProvider>,
     pub subtitle: Arc<dyn SubtitleDecoderProvider>,
+    pub decoder_override: Option<crate::playback_plan::DecoderOverride>,
+    pub gpu: Option<crate::playback_plan::GpuCaps>,
 }
 
 #[cfg(all(

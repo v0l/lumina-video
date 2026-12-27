@@ -336,23 +336,37 @@ fn split_contiguous(mut first: HwPlane, height: usize) -> Result<(HwPlane, HwPla
 
 pub struct HwmediaVideoProvider {
     backend: OnceLock<Arc<dyn Backend>>,
+    gpu: Option<crate::playback_plan::GpuCaps>,
 }
 
 impl HwmediaVideoProvider {
     pub fn new() -> Self {
         Self {
             backend: OnceLock::new(),
+            gpu: None,
         }
     }
 
     pub fn with_backend(backend: Arc<dyn Backend>) -> Self {
         let cell = OnceLock::new();
         let _ = cell.set(backend);
-        Self { backend: cell }
+        Self {
+            backend: cell,
+            gpu: None,
+        }
+    }
+
+    pub fn with_gpu_caps(mut self, gpu: crate::playback_plan::GpuCaps) -> Self {
+        self.gpu = Some(gpu);
+        self
     }
 
     fn backend(&self) -> &Arc<dyn Backend> {
         self.backend.get_or_init(hwmedia::default_backend)
+    }
+
+    fn gpu(&self) -> Option<crate::playback_plan::GpuCaps> {
+        self.gpu.clone().or_else(crate::capabilities::opened_gpu)
     }
 
     fn capable(&self, plan: &Plan) -> Result<(), String> {
@@ -381,7 +395,8 @@ impl HwmediaVideoProvider {
 
     fn frame_route(&self, plan: &Plan) -> Result<FrameRoute, String> {
         let decoder = self.chosen_decoder(plan)?;
-        let gpu = crate::capabilities::opened_gpu()
+        let gpu = self
+            .gpu()
             .ok_or("no GPU has been opened yet, so the frame import routes were not read")?;
         frame_route(&decoder, &gpu, plan.config.bit_depth)
     }
@@ -406,16 +421,16 @@ impl HwmediaVideoProvider {
             .ok_or_else(|| "the entry is not a hardware video decoder".to_string())
     }
 
-    fn too_slow_for(&self, plan: &Plan, frame_rate: Option<f32>) -> Option<String> {
-        let decoder = self.chosen_decoder(plan).ok()?;
-        let gpu = crate::capabilities::opened_gpu()?;
-        crate::playback_plan::detile_refusal(
-            &decoder,
-            plan.config.width,
-            plan.config.height,
-            frame_rate?,
-            &gpu,
-        )
+    fn offer_for(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        if let Ok(plan) = plan_for(stream) {
+            if let Ok(caps) = self.chosen_decoder(&plan) {
+                return Some(caps);
+            }
+        }
+        crate::capabilities::hardware_decoders(&self.backend().capabilities())
+            .into_iter()
+            .filter(|d| d.hardware)
+            .find(|d| d.codec.eq_ignore_ascii_case(&stream.codec))
     }
 }
 
@@ -432,17 +447,17 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
 
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
         let plan = plan_for(stream)?;
-        self.capable(&plan)?;
-        match self.too_slow_for(&plan, stream.frame_rate) {
-            Some(why) => Err(why),
-            None => Ok(()),
-        }
+        self.capable(&plan)
     }
 
     fn hardware_label(&self, stream: &StreamInfo) -> Option<String> {
         let plan = plan_for(stream).ok()?;
         let (_, provider) = self.chosen_entry(&plan)?;
         Some(format!("hwmedia:{provider}"))
+    }
+
+    fn decoder_caps(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        self.offer_for(stream)
     }
 
     fn frame_route_note(&self, stream: &StreamInfo) -> Option<String> {
@@ -661,6 +676,57 @@ mod tests {
             };
             assert_eq!(plan.config.bit_depth, planned, "{depth} bit");
             assert_eq!(cpu_format_for(plan.config.bit_depth), format, "{depth} bit");
+        }
+    }
+
+    fn gpu_with_detile(name: &str, ms_per_megapixel: f64) -> crate::playback_plan::GpuCaps {
+        crate::playback_plan::GpuCaps {
+            name: name.into(),
+            texture_format_16bit_norm: true,
+            rgb10a2_surface: true,
+            max_texture_dimension: 8192,
+            dmabuf_import: Ok(()),
+            detile_ms_per_megapixel: Some(ms_per_megapixel),
+            detile_spread_ms_per_megapixel: Some(0.0),
+            upload_8bit_ms_per_megapixel: None,
+            upload_8bit_spread_ms_per_megapixel: None,
+            upload_10bit_ms_per_megapixel: None,
+            upload_10bit_spread_ms_per_megapixel: None,
+            draw_ms_per_megapixel: None,
+            draw_spread_ms_per_megapixel: None,
+            pci_bus_id: None,
+        }
+    }
+
+    fn dmabuf_provider(detile_ms_per_megapixel: f64) -> HwmediaVideoProvider {
+        let mut caps = Capabilities::empty("fake");
+        let mut entry = CodecCaps::new(
+            Media::Video,
+            Direction::Decode,
+            Codec::Hevc,
+            Implementation::Hardware,
+        );
+        entry.provider = "v4l2-stateless".into();
+        entry.bit_depths = vec![8, 10];
+        entry.max_width = 4096;
+        entry.max_height = 4096;
+        entry.native = vec![hwmedia::NativeKind::DmaBuf];
+        caps.entries.push(entry);
+        HwmediaVideoProvider::with_backend(FakeBackend::shared(Script::new(caps)))
+            .with_gpu_caps(gpu_with_detile("V3D 7.1.7.0", detile_ms_per_megapixel))
+    }
+
+    #[test]
+    fn a_slow_de_tile_never_makes_supports_refuse_the_hardware_decoder() {
+        for ms_per_megapixel in [0.01, 11.464, 100.0] {
+            let mut stream = hevc(10);
+            stream.frame_rate = Some(23.976);
+            let result = dmabuf_provider(ms_per_megapixel).supports(&stream);
+            assert_eq!(
+                result,
+                Ok(()),
+                "de-tile {ms_per_megapixel} ms per megapixel: supports refused"
+            );
         }
     }
 

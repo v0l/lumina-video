@@ -134,6 +134,7 @@ pub fn dolby_vision_row(
         name: route.sent().label(),
         state,
         reason,
+        cost: None,
     }
 }
 

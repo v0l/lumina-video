@@ -10,7 +10,7 @@ use lumina_video_core::probe::{
     read_rate, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|read SOURCE|measure-audio|dmabuf-probe|hdr-colours [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it. hdr-colours draws red, green, blue and white as NV12 and P010 through the renderer into an Rgb10a2Unorm Bt2100Pq target and prints the 10 bit codes against the CPU reference, exiting 1 when one differs by more than 2 codes.";
+const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|read SOURCE|measure-audio|dmabuf-probe|hdr-colours [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--hardware] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it. hdr-colours draws red, green, blue and white as NV12 and P010 through the renderer into an Rgb10a2Unorm Bt2100Pq target and prints the 10 bit codes against the CPU reference, exiting 1 when one differs by more than 2 codes.";
 
 struct Parsed {
     command: String,
@@ -19,6 +19,7 @@ struct Parsed {
     seconds: f64,
     null_audio: bool,
     software: bool,
+    hardware: bool,
     pause_for: Option<f64>,
     prepared: bool,
     history: Option<std::path::PathBuf>,
@@ -56,6 +57,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         seconds: 3.0,
         null_audio: false,
         software: false,
+        hardware: false,
         pause_for: None,
         prepared: false,
         history: None,
@@ -81,6 +83,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" => p.json = true,
             "--null-audio" => p.null_audio = true,
             "--software" => p.software = true,
+            "--hardware" => p.hardware = true,
             "--prepared" => p.prepared = true,
             "--variant-height" => {
                 p.variant_height = Some(
@@ -257,6 +260,11 @@ fn run(p: Parsed) -> ExitCode {
         drm_dir: Some(p.drm_dir.clone()),
         asound_dir: Some(p.asound_dir.clone()),
         preference: p.preference,
+        decoder_override: match (p.software, p.hardware) {
+            (true, false) => Some(lumina_video_core::playback_plan::DecoderOverride::Software),
+            (false, true) => Some(lumina_video_core::playback_plan::DecoderOverride::Hardware),
+            _ => None,
+        },
         ..ProbeOptions::default()
     };
     let source = p.source.clone().unwrap_or_default();
@@ -281,6 +289,7 @@ fn run(p: Parsed) -> ExitCode {
                 seconds: p.seconds,
                 null_audio: p.null_audio,
                 software: p.software,
+                hardware: p.hardware,
                 pause_for: p.pause_for,
                 prepared: p.prepared,
                 switch_audio: None,

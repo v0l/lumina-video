@@ -33,6 +33,7 @@ pub struct ProbeOptions {
     pub output_size: Option<(u32, u32)>,
     pub field_route: Option<crate::gpu_video::FieldRoute>,
     pub null_audio_frames: Option<u32>,
+    pub decoder_override: Option<crate::playback_plan::DecoderOverride>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,6 +42,7 @@ pub struct CheckOptions {
     pub seconds: f64,
     pub null_audio: bool,
     pub software: bool,
+    pub hardware: bool,
     pub pause_for: Option<f64>,
     pub prepared: bool,
     pub switch_audio: Option<AudioSwitch>,
@@ -125,16 +127,57 @@ pub fn route_json(route: &crate::audio_passthrough::PassthroughRoute) -> Value {
     })
 }
 
+pub fn cost_json(cost: Option<&crate::playback_plan::RouteCost>) -> Value {
+    match cost {
+        Some(cost) => json!({
+            "estimate_ms": cost.ms_per_frame(),
+            "estimate_spread_ms": cost.spread_ms(),
+            "cpu_share": match cost.cpu_share {
+                Some(share) => json!(share),
+                None => json!(crate::playback_plan::COST_UNKNOWN),
+            },
+            "estimate_source": cost.text(),
+            "stages": cost
+                .stages
+                .iter()
+                .map(|s| {
+                    json!({
+                        "stage": s.name.label(),
+                        "ms_per_frame": s.ms_per_frame,
+                        "spread_ms": s.spread_ms,
+                        "source": s.source,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        }),
+        None => json!({
+            "estimate_ms": crate::playback_plan::COST_UNKNOWN,
+            "estimate_spread_ms": crate::playback_plan::COST_UNKNOWN,
+            "cpu_share": crate::playback_plan::COST_UNKNOWN,
+            "estimate_source": crate::playback_plan::COST_UNKNOWN,
+            "stages": Vec::<Value>::new(),
+        }),
+    }
+}
+
 pub fn options_json(options: &[crate::playback_plan::PlanOption]) -> Value {
     options
         .iter()
         .map(|o| {
-            json!({
+            let mut entry = json!({
                 "stage": o.stage,
                 "option": o.name,
                 "state": o.state.label(),
                 "reason": o.reason,
-            })
+            });
+            if let (Some(map), Value::Object(cost)) =
+                (entry.as_object_mut(), cost_json(o.cost.as_ref()))
+            {
+                for (k, v) in cost {
+                    map.insert(k, v);
+                }
+            }
+            entry
         })
         .collect()
 }

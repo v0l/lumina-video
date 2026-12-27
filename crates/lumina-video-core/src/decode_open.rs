@@ -218,6 +218,10 @@ impl VideoDecoderProvider for Recording {
             .map(|l| format!("{l} on {}", self.candidate.device.label()))
     }
 
+    fn decoder_caps(&self, stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
+        self.inner().decoder_caps(stream)
+    }
+
     fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
         let key = attempt_key(&self.candidate.device, stream);
         let result = if self
@@ -498,6 +502,25 @@ pub fn force_hardware() {
     FORCE.store(FORCE_HARD, std::sync::atomic::Ordering::SeqCst);
 }
 
+pub fn hardware_forced() -> bool {
+    FORCE.load(std::sync::atomic::Ordering::SeqCst) == FORCE_HARD
+}
+
+fn session_override(pin: &Pin) -> Option<crate::playback_plan::DecoderOverride> {
+    use crate::playback_plan::DecoderOverride;
+    let backend_env = std::env::var("LUMINA_VIDEO_BACKEND").ok();
+    match pin {
+        Pin::Software => Some(DecoderOverride::Software),
+        Pin::Device(_) => None,
+        Pin::Any if software_forced() => Some(DecoderOverride::Software),
+        Pin::Any if hardware_forced() => Some(DecoderOverride::Hardware),
+        Pin::Any if crate::player::ffmpeg_requested(backend_env.as_deref()) => {
+            Some(DecoderOverride::HardwareDisabled)
+        }
+        Pin::Any => None,
+    }
+}
+
 pub fn software_forced() -> bool {
     match FORCE.load(std::sync::atomic::Ordering::SeqCst) {
         FORCE_SOFT => true,
@@ -531,8 +554,13 @@ pub fn options_from(
     software: &[crate::playback_plan::DecoderCaps],
 ) -> DecodeOptions {
     let accepts = |d: &crate::playback_plan::DecoderCaps| {
-        d.refusal_for(&need.codec, need.bit_depth, need.width, need.height)
-            .is_none()
+        d.refusal_for(
+            &need.codec,
+            crate::playback_plan::known_depth(Some(need.bit_depth)),
+            need.width,
+            need.height,
+        )
+        .is_none()
     };
     let mut candidates: Vec<_> = hardware
         .iter()
@@ -612,35 +640,35 @@ pub fn open_session(
     pin: &Pin,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Opened, String> {
-    let software = software_forced()
-        || crate::player::ffmpeg_requested(std::env::var("LUMINA_VIDEO_BACKEND").ok().as_deref());
+    let request = session_override(pin);
+    let hardware_kept = request.is_none_or(|r| r.keeps(true));
     match pin {
-        Pin::Software => open_with(url, Vec::new(), true, true, cancel),
-        Pin::Any if software => open_with(url, Vec::new(), true, true, cancel),
-        Pin::Any => open_with(url, hardware_candidates(), false, true, cancel),
         Pin::Device(key) => {
             let chosen: Vec<Candidate> = hardware_candidates()
                 .into_iter()
                 .filter(|c| c.device.key() == *key)
                 .collect();
-            open_with(url, chosen, false, false, cancel)
+            open_with(url, chosen, request, false, cancel)
         }
+        _ if hardware_kept => open_with(url, hardware_candidates(), request, true, cancel),
+        _ => open_with(url, Vec::new(), request, true, cancel),
     }
 }
 
 fn open_with(
     url: &str,
     candidates: Vec<Candidate>,
-    hardware_disabled: bool,
+    request: Option<crate::playback_plan::DecoderOverride>,
     software_fallback: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Opened, String> {
+    let hardware_disabled = request.is_some_and(|r| !r.keeps(true));
     let attempts = Arc::new(Attempts::default());
     let offered: Vec<Device> = candidates.iter().map(|c| c.device.clone()).collect();
-    let providers = Arc::new(
-        providers(candidates, attempts.clone())
-            .ok_or("no media backend is built, enable the ffmpeg feature")?,
-    );
+    let mut providers_with_override = providers(candidates, attempts.clone())
+        .ok_or("no media backend is built, enable the ffmpeg feature")?;
+    providers_with_override.decoder_override = request;
+    let providers = Arc::new(providers_with_override);
     let mut decoder = crate::media_decoder::MediaVideoDecoder::open_with_cancel(
         url,
         providers,
@@ -682,8 +710,10 @@ pub fn reason_text(reason: &DecodePathReason) -> String {
         DecodePathReason::HardwareFailedDuringPlayback(why) => {
             format!("hardware failed while playing: {why}")
         }
-        DecodePathReason::HardwareDisabledByHost => "hardware decode is off for this play".into(),
-        DecodePathReason::Requested => "software requested".into(),
+        DecodePathReason::HardwareDisabledByHost => {
+            crate::playback_plan::HARDWARE_DECODE_OFF.into()
+        }
+        DecodePathReason::Requested => crate::playback_plan::SOFTWARE_REQUESTED.into(),
     }
 }
 
@@ -956,6 +986,10 @@ mod tests {
                 bit_depths: vec![],
                 native: Vec::new(),
                 pci_bus_id: None,
+                decode_ms_per_frame: None,
+                decode_spread_ms: None,
+                decode_source: None,
+                cpu_share: None,
             })
             .collect();
         let need = |codec: &str| StreamNeed {

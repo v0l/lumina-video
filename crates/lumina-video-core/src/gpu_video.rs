@@ -258,6 +258,33 @@ fn plane_sizes(format: PixelFormat, w: u32, h: u32) -> [(u32, u32); 3] {
     }
 }
 
+fn bytes_per_texel(format: PixelFormat, plane: usize) -> usize {
+    match (format, plane) {
+        (PixelFormat::Nv12, 1) => 2,
+        (PixelFormat::P010, 1) => 4,
+        (PixelFormat::P010 | PixelFormat::Yuv420p10, _) => 2,
+        (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb24, 0) => 4,
+        _ => 1,
+    }
+}
+
+fn sample_cpu_frame(format: PixelFormat, width: u32, height: u32) -> CpuFrame {
+    let sizes = plane_sizes(format, width, height);
+    let planes = sizes
+        .iter()
+        .take(format.num_planes())
+        .enumerate()
+        .map(|(i, &(w, h))| {
+            let stride = w as usize * bytes_per_texel(format, i);
+            Plane {
+                data: vec![0u8; stride * h as usize],
+                stride,
+            }
+        })
+        .collect();
+    CpuFrame::new(format, width, height, planes)
+}
+
 pub fn plane_formats(format: PixelFormat, float_planes: bool) -> [wgpu::TextureFormat; 3] {
     use crate::playback_plan::{ten_bit_layout, PlaneFormat as P};
     use wgpu::TextureFormat as F;
@@ -854,6 +881,89 @@ impl VideoRenderer {
         run()
     }
 
+    pub fn measure_upload_ms(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+    ) -> Result<f64, GpuVideoError> {
+        let frame = sample_cpu_frame(format, width, height);
+        let run = || {
+            let started = std::time::Instant::now();
+            let tex = self.upload_cpu(device, queue, &frame, None);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| GpuVideoError::Import(format!("upload measure: {e}")))?;
+            let took = started.elapsed();
+            drop(tex);
+            Ok::<f64, GpuVideoError>(took.as_secs_f64() * crate::playback_plan::MS_PER_SECOND)
+        };
+        run()?;
+        run()
+    }
+
+    pub fn measure_draw_ms(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        target_format: wgpu::TextureFormat,
+    ) -> Result<f64, GpuVideoError> {
+        let frame = sample_cpu_frame(format, width, height);
+        let tex = self.upload_cpu(device, queue, &frame, None);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lumina_video_draw_measure"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let run = || {
+            let started = std::time::Instant::now();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("lumina_video_draw_measure"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                self.draw(&mut pass, &tex);
+            }
+            queue.submit([encoder.finish()]);
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|e| GpuVideoError::Import(format!("draw measure: {e}")))?;
+            Ok::<f64, GpuVideoError>(
+                started.elapsed().as_secs_f64() * crate::playback_plan::MS_PER_SECOND,
+            )
+        };
+        run()?;
+        run()
+    }
+
     pub fn render_field_picture(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -957,13 +1067,7 @@ impl VideoRenderer {
         let tex = reusable
             .unwrap_or_else(|| self.allocate(device, frame.width, frame.height, frame.format));
         let sizes = plane_sizes(frame.format, frame.width, frame.height);
-        let bytes_per_texel = |i: usize| match (frame.format, i) {
-            (PixelFormat::Nv12, 1) => 2usize,
-            (PixelFormat::P010, 1) => 4,
-            (PixelFormat::P010 | PixelFormat::Yuv420p10, _) => 2,
-            (PixelFormat::Rgba | PixelFormat::Bgra | PixelFormat::Rgb24, 0) => 4,
-            _ => 1,
-        };
+        let bytes_per_texel = |i: usize| bytes_per_texel(frame.format, i);
         let rgb24_converted: Option<Vec<u8>> = (frame.format == PixelFormat::Rgb24)
             .then(|| frame.plane(0))
             .flatten()
