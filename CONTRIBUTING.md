@@ -32,7 +32,7 @@ Be respectful and constructive. We're all here to build great software.
                     libswresample-dev libclang-dev libasound2-dev pkg-config
 
    # Fedora
-   sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel
+   sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel pipewire-devel
    ```
    To build against the same LGPL only FFmpeg the releases ship, run `scripts/build-ffmpeg.sh <prefix>` and set `PKG_CONFIG_PATH=<prefix>/lib/pkgconfig`. A prefix outside the system library directories also needs `LD_LIBRARY_PATH=<prefix>/lib` (`DYLD_LIBRARY_PATH` on macOS) when you run `cargo test` or the binary, because Cargo does not add it to the runtime search path. The script needs `nasm`, `pkg-config`, `libgnutls28-dev`, `libdav1d-dev` and `libxml2-dev` (Debian names) installed first, and a relative prefix is resolved against the directory you run it from.
 

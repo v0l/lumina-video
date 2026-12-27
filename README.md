@@ -79,7 +79,7 @@ cargo build
 #### Fedora
 
 ```bash
-sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel
+sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel pipewire-devel
 cargo build
 ```
 

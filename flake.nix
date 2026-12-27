@@ -59,6 +59,7 @@
           # VA-API drivers for hardware decoding
           intel-media-driver  # Intel iHD driver
           libva  # VA-API runtime
+          pipewire
         ] ++ mediaDeps;
 
         rustToolchain = pkgs.rust-bin.stable.latest.default.override {

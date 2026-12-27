@@ -15,6 +15,7 @@ BuildRequires:  cmake
 BuildRequires:  ffmpeg-free-devel
 BuildRequires:  clang-devel
 BuildRequires:  alsa-lib-devel
+BuildRequires:  pipewire-devel
 BuildRequires:  vulkan-headers
 BuildRequires:  vulkan-loader-devel
 BuildRequires:  wayland-devel
