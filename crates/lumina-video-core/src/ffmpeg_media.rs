@@ -457,7 +457,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         if let Some(input) = open_ranged(location, &cancel) {
             let input = input?;
             let info = container_info(&input);
-            return Ok(Box::new(FfmpegDemuxer { input, info }));
+            return Ok(Box::new(FfmpegDemuxer::new(input, info)));
         }
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
@@ -471,7 +471,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
             ))
         })?;
         let info = container_info(&input);
-        Ok(Box::new(FfmpegDemuxer { input, info }))
+        Ok(Box::new(FfmpegDemuxer::new(input, info)))
     }
 
     fn open_variant(
@@ -488,6 +488,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
 struct FfmpegDemuxer {
     input: ffmpeg::format::context::Input,
     info: ContainerInfo,
+    read_up_to_us: Option<i64>,
 }
 
 fn is_end_of_stream(error: &ffmpeg::Error) -> bool {
@@ -503,14 +504,17 @@ impl Demuxer for FfmpegDemuxer {
     fn read(&mut self) -> Result<Option<Packet>, MediaError> {
         let mut packet = ffmpeg::Packet::empty();
         match packet.read(&mut self.input) {
-            Ok(()) => Ok(Some(Packet {
-                stream: packet.stream(),
-                pts: packet.pts(),
-                dts: packet.dts(),
-                duration: packet.duration(),
-                keyframe: packet.is_key(),
-                payload: Box::new(FfPacket(packet)),
-            })),
+            Ok(()) => {
+                self.note_video_read(packet.stream(), packet.dts().or(packet.pts()));
+                Ok(Some(Packet {
+                    stream: packet.stream(),
+                    pts: packet.pts(),
+                    dts: packet.dts(),
+                    duration: packet.duration(),
+                    keyframe: packet.is_key(),
+                    payload: Box::new(FfPacket(packet)),
+                }))
+            }
             Err(ffmpeg::Error::Eof) => Ok(None),
             Err(e) if is_end_of_stream(&e) => Ok(None),
             Err(e) => Err(MediaError::Decode(format!("read: {e}"))),
@@ -518,11 +522,7 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn is_live(&self) -> bool {
-        // SAFETY: self.input owns an opened AVFormatContext and iformat is set for every opened input.
-        let format = unsafe {
-            std::ffi::CStr::from_ptr((*(*self.input.as_ptr()).iformat).name).to_string_lossy()
-        };
-        let playlist = matches!(format.as_ref(), "hls" | "dash");
+        let playlist = matches!(self.format_name().as_ref(), "hls" | "dash");
         !self.can_seek() || (playlist && self.info.duration.is_none())
     }
 
@@ -551,15 +551,7 @@ impl Demuxer for FfmpegDemuxer {
         if !self.can_seek() {
             return Err(crate::read_ahead::live_seek_refused());
         }
-        let ts = position.as_micros() as i64;
-        let kept = self.enable_every_stream();
-        let result = self
-            .input
-            .seek(ts, ..ts)
-            .or_else(|_| self.input.seek(ts, ..))
-            .map_err(|e| MediaError::Seek(format!("{e}")));
-        self.restore_streams(kept);
-        result
+        self.seek_micros(position.as_micros() as i64)
     }
 
     fn bytes_read(&self) -> Option<u64> {
@@ -571,6 +563,10 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
+        let rejoin_at =
+            (self.format_name() == "hls" && self.can_seek() && self.starts_a_video_stream(streams))
+                .then_some(self.read_up_to_us)
+                .flatten();
         // SAFETY: self.input owns an opened AVFormatContext whose streams table has
         // nb_streams valid entries, and discard is a plain field avformat reads per packet.
         unsafe {
@@ -584,11 +580,110 @@ impl Demuxer for FfmpegDemuxer {
                 };
             }
         }
+        if let Some(micros) = rejoin_at {
+            self.rejoin(micros)?;
+        }
         Ok(())
     }
 }
 
 impl FfmpegDemuxer {
+    fn new(input: ffmpeg::format::context::Input, info: ContainerInfo) -> Self {
+        Self {
+            input,
+            info,
+            read_up_to_us: None,
+        }
+    }
+
+    fn format_name(&self) -> std::borrow::Cow<'_, str> {
+        // SAFETY: self.input owns an opened AVFormatContext and iformat is set for every opened input.
+        unsafe {
+            std::ffi::CStr::from_ptr((*(*self.input.as_ptr()).iformat).name).to_string_lossy()
+        }
+    }
+
+    fn note_video_read(&mut self, index: usize, ts: Option<i64>) {
+        let Some(base) = self
+            .input
+            .stream(index)
+            .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
+            .map(|s| ffi::AVRational::from(s.time_base()))
+        else {
+            return;
+        };
+        if let Some(ts) = ts {
+            // SAFETY: av_rescale_q is arithmetic on its arguments.
+            self.read_up_to_us = Some(unsafe { ffi::av_rescale_q(ts, base, ffi::AV_TIME_BASE_Q) });
+        }
+    }
+
+    fn starts_a_video_stream(&self, streams: &[usize]) -> bool {
+        self.input.streams().any(|stream| {
+            // SAFETY: the stream belongs to self.input, which is open, and discard is a plain field.
+            let discarded = unsafe { (*stream.as_ptr()).discard } == ffi::AVDiscard::AVDISCARD_ALL;
+            discarded
+                && streams.contains(&stream.index())
+                && stream.parameters().medium() == ffmpeg::media::Type::Video
+        })
+    }
+
+    fn rejoin(&mut self, micros: i64) -> Result<(), MediaError> {
+        self.seek_micros(micros)?;
+        self.read()?;
+        self.seek_micros(micros)
+    }
+
+    fn seek_micros(&mut self, micros: i64) -> Result<(), MediaError> {
+        let (stream, ts) = self.seek_stream(micros);
+        let kept = self.enable_every_stream();
+        let result = self
+            .seek_file(stream, ts, ts)
+            .or_else(|_| self.seek_file(stream, ts, i64::MAX))
+            .map_err(|e| MediaError::Seek(format!("{e}")));
+        self.restore_streams(kept);
+        if result.is_ok() {
+            self.read_up_to_us = Some(micros);
+        }
+        result
+    }
+
+    fn seek_stream(&self, micros: i64) -> (i32, i64) {
+        let mut read = self.input.streams().filter(|stream| {
+            // SAFETY: the stream belongs to self.input, which is open, and discard and disposition are plain fields.
+            let (discard, disposition) = unsafe {
+                let stream = stream.as_ptr();
+                ((*stream).discard, (*stream).disposition)
+            };
+            stream.parameters().medium() == ffmpeg::media::Type::Video
+                && discard != ffi::AVDiscard::AVDISCARD_ALL
+                && disposition & ffi::AV_DISPOSITION_ATTACHED_PIC == 0
+        });
+        match (read.next(), read.next()) {
+            (Some(only), None) => {
+                let base = only.time_base();
+                // SAFETY: av_rescale_q is arithmetic on its arguments.
+                let ts = unsafe {
+                    ffi::av_rescale_q(micros, ffi::AV_TIME_BASE_Q, ffi::AVRational::from(base))
+                };
+                (only.index() as i32, ts)
+            }
+            _ => (-1, micros),
+        }
+    }
+
+    fn seek_file(&mut self, stream: i32, ts: i64, max: i64) -> Result<(), ffmpeg::Error> {
+        // SAFETY: self.input owns an opened AVFormatContext and stream is -1 or one of its stream indexes.
+        let code = unsafe {
+            ffi::avformat_seek_file(self.input.as_mut_ptr(), stream, i64::MIN, ts, max, 0)
+        };
+        if code < 0 {
+            Err(ffmpeg::Error::from(code))
+        } else {
+            Ok(())
+        }
+    }
+
     fn enable_every_stream(&mut self) -> Vec<ffi::AVDiscard> {
         // SAFETY: self.input owns an opened AVFormatContext whose streams table has nb_streams valid entries, and discard is a plain field avformat reads per packet.
         unsafe {

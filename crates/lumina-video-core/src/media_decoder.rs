@@ -1213,6 +1213,8 @@ impl MediaVideoDecoder {
             self.path = path;
             self.eof_sent = eof_sent;
             let _ = self.apply_active_streams();
+            self.decoder.flush();
+            self.discard_until = self.last_pts.or(self.discard_until);
             return Err(e);
         }
         self.adopt_new_stream();
@@ -1478,9 +1480,12 @@ impl MediaVideoDecoder {
             decode_time += received_at.elapsed();
             match received {
                 Receive::Finished | Receive::NeedInput if self.cutting => self.finish_join(),
-                Receive::Item(frame) if self.past_the_cut(frame.pts) => {}
                 Receive::Item(mut frame) => {
-                    self.note_decode_time(decode_time);
+                    let spent = std::mem::take(&mut decode_time);
+                    if self.past_the_cut(frame.pts) {
+                        continue;
+                    }
+                    self.note_decode_time(spent);
                     self.hardware_errors = 0;
                     self.hardware_silent_packets = 0;
                     frame.side.hdr10_plus = self.hdr10_plus_by_pts.remove(&frame.pts);
@@ -3213,6 +3218,40 @@ mod tests {
         assert_eq!(decoder.active_variant(), Some(0));
         pull_frames(&mut decoder, 6);
         assert_eq!(decoder.active_variant(), Some(1));
+    }
+
+    #[test]
+    fn frames_discarded_after_a_seek_are_not_counted_as_one_slow_frame() {
+        let mut info = two_variant_info();
+        info.streams
+            .iter_mut()
+            .for_each(|s| s.frame_rate = Some(25.0));
+        let mut providers = fake_providers(info, true);
+        if let Some(p) = Arc::get_mut(&mut providers) {
+            p.software_video = Arc::new(SlowProvider);
+        }
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        pull_frames(&mut decoder, 2);
+        if let Some(a) = decoder.adaptive.as_mut() {
+            a.abr.pin(0);
+        }
+        decoder
+            .switch_variant(wanted(0))
+            .expect("to the larger variant");
+        pull_frames(&mut decoder, 1);
+        decoder.discard_until = decoder.last_pts.map(|at| at + Duration::from_millis(1200));
+        pull_frames(&mut decoder, 4);
+        assert_eq!(decoder.active_variant(), Some(0));
+    }
+
+    #[test]
+    fn a_refused_switch_does_not_show_played_frames_again() {
+        let providers = fake_providers(two_variant_info(), false);
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        pull_frames(&mut decoder, 3);
+        assert!(decoder.switch_variant(wanted(0)).is_err());
+        assert!(decoder.last_pts.is_some());
+        assert_eq!(decoder.discard_until, decoder.last_pts);
     }
 
     #[test]

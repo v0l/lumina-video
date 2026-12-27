@@ -421,6 +421,7 @@ impl PacketAudio {
 pub(crate) struct NullOutput {
     playing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sink: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(any(
@@ -443,7 +444,7 @@ impl NullOutput {
         let (p, s) = (playing.clone(), stop.clone());
         let per_sec = f64::from(OUTPUT_RATE) * f64::from(speed.max(0.01));
         handle.bound_to_wall_clock();
-        let _ = std::thread::Builder::new()
+        let sink = std::thread::Builder::new()
             .name("lumina-null-audio".into())
             .spawn(move || {
                 let tap_handle = handle.clone();
@@ -473,7 +474,11 @@ impl NullOutput {
                     }
                 }
             });
-        NullOutput { playing, stop }
+        NullOutput {
+            playing,
+            stop,
+            sink: sink.ok(),
+        }
     }
 }
 
@@ -504,6 +509,9 @@ impl Transport for NullOutput {
 impl Drop for NullOutput {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(sink) = self.sink.take() {
+            let _ = sink.join();
+        }
     }
 }
 
@@ -517,6 +525,37 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     struct Bytes;
+
+    #[cfg(any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android"
+    ))]
+    #[test]
+    fn a_dropped_null_output_has_delivered_its_last_block() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let handle = AudioHandle::new();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let finished = Arc::new(AtomicUsize::new(0));
+        let (seen, done) = (entered.clone(), finished.clone());
+        handle.set_played_tap(Some(Arc::new(move |_: &[f32], _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            done.fetch_add(1, Ordering::SeqCst);
+        })));
+        let (_producer, consumer) = audio_ring_buffer(PacketAudio::ring_config());
+        let output = NullOutput::spawn(consumer, handle, 1.0, NULL_OUTPUT_PERIOD);
+        while entered.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(output);
+        assert_eq!(
+            finished.load(Ordering::SeqCst),
+            entered.load(Ordering::SeqCst),
+            "the null output was still delivering after it was dropped"
+        );
+    }
 
     impl PacketPayload for Bytes {
         fn bytes(&self) -> &[u8] {

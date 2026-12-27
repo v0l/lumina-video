@@ -205,9 +205,10 @@ jobs:
         run: |
           Invoke-WebRequest -UseBasicParsing -Uri 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile fixture-encoder.zip
           Expand-Archive -Path fixture-encoder.zip -DestinationPath fixture-encoder-x
-          $bin = Get-ChildItem fixture-encoder-x -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          $bin = (Get-ChildItem fixture-encoder-x -Recurse -Filter ffmpeg.exe | Select-Object -First 1).DirectoryName
           New-Item -ItemType Directory -Force fixture-encoder | Out-Null
-          Move-Item $bin.FullName fixture-encoder\ffmpeg.exe
+          Move-Item "$bin\ffmpeg.exe" fixture-encoder\ffmpeg.exe
+          Move-Item "$bin\ffprobe.exe" fixture-encoder\ffprobe.exe
       - name: Build
         run: cargo build --package lumina-video-core --features windows-native-video --lib
       - name: Run the FFmpeg and HLS suites with the fixture encoder first on PATH
