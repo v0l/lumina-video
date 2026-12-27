@@ -4,10 +4,10 @@ use std::sync::mpsc::{
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::media_backend::{ContainerInfo, Demuxer, MediaError, Packet};
+use crate::media_backend::{ContainerInfo, Demuxer, MediaError, Packet, StreamKind};
 
-pub const READ_AHEAD_PACKETS: usize = 8192;
-pub const READ_AHEAD_BYTES: usize = 32 << 20;
+const MEMORY_SHARE: u64 = 4;
+const UNKNOWN_MEMORY_BUDGET: u64 = 32 << 20;
 const ROOM_POLL: Duration = Duration::from_millis(20);
 
 type Reply = SyncSender<Result<(), MediaError>>;
@@ -23,10 +23,148 @@ type Item = (u64, Read, Duration);
 #[derive(Default)]
 struct Fill {
     bytes: usize,
+    queued: usize,
     read: u64,
     closed: bool,
     live: bool,
     fixed: bool,
+    finished: bool,
+    arrivals: u64,
+    incoming: Timeline,
+    outgoing: Timeline,
+    mark: Duration,
+    busy: Duration,
+    longest_read: Duration,
+    reading_since: Option<Instant>,
+}
+
+#[derive(Default)]
+struct Timeline {
+    stream: Option<usize>,
+    last_us: Option<i64>,
+    total: Duration,
+}
+
+impl Timeline {
+    fn add(&mut self, packet: &Packet, info: &ContainerInfo) {
+        let Some(stream) = info.streams.get(packet.stream) else {
+            return;
+        };
+        let clock = if info.best(StreamKind::Video).is_some() {
+            StreamKind::Video
+        } else {
+            StreamKind::Audio
+        };
+        if stream.kind != clock || *self.stream.get_or_insert(packet.stream) != packet.stream {
+            return;
+        }
+        let Some(ticks) = packet.dts.or(packet.pts) else {
+            return;
+        };
+        let Some(us) = crate::media_backend::ticks_to_us(ticks, stream.time_base) else {
+            return;
+        };
+        if let Some(last) = self.last_us.replace(us) {
+            self.total += Duration::from_micros(us.saturating_sub(last).max(0) as u64);
+        }
+    }
+
+    fn relock(&mut self) {
+        self.stream = None;
+        self.last_us = None;
+    }
+}
+
+impl Fill {
+    fn held(&self) -> usize {
+        self.bytes
+            .saturating_add(self.queued.saturating_mul(std::mem::size_of::<Item>()))
+    }
+
+    fn forget_timeline(&mut self) {
+        self.finished = false;
+        self.incoming = Timeline::default();
+        self.outgoing = Timeline::default();
+        self.mark = Duration::ZERO;
+        self.busy = Duration::ZERO;
+        self.longest_read = Duration::ZERO;
+    }
+
+    fn arrival(&self) -> Arrival {
+        Arrival {
+            buffered: self.incoming.total.saturating_sub(self.outgoing.total),
+            arrived: self.incoming.total.saturating_sub(self.mark),
+            busy: self.busy,
+            longest_gap: self
+                .reading_since
+                .map_or(Duration::ZERO, |s| s.elapsed())
+                .max(self.longest_read),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Arrival {
+    pub buffered: Duration,
+    pub arrived: Duration,
+    pub busy: Duration,
+    pub longest_gap: Duration,
+}
+
+pub fn refill_target(arrival: &Arrival, remaining: Option<Duration>) -> Duration {
+    let share = if arrival.busy.is_zero() {
+        1.0
+    } else {
+        (arrival.arrived.as_secs_f64() / arrival.busy.as_secs_f64()).min(1.0)
+    };
+    let shortfall = remaining.unwrap_or_default().mul_f64(1.0 - share);
+    arrival.longest_gap.saturating_add(shortfall)
+}
+
+pub fn read_ahead_budget(available: Option<u64>, stream_bytes: Option<u64>) -> usize {
+    let share = available
+        .filter(|a| *a > 0)
+        .map_or(UNKNOWN_MEMORY_BUDGET, |a| a / MEMORY_SHARE);
+    let budget = stream_bytes.map_or(share, |s| s.min(share));
+    usize::try_from(budget).unwrap_or(usize::MAX).max(1)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn available_memory() -> Option<u64> {
+    let mut system = sysinfo::System::new().ok()?;
+    system.refresh_memory();
+    Some(system.available_memory()).filter(|a| *a > 0)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn available_memory() -> Option<u64> {
+    None
+}
+
+fn stream_bytes(info: &ContainerInfo) -> Option<u64> {
+    let seconds = info.duration?.as_secs_f64();
+    let mut bits = 0u64;
+    for stream in info
+        .streams
+        .iter()
+        .filter(|s| matches!(s.kind, StreamKind::Video | StreamKind::Audio))
+    {
+        if stream.bit_rate == 0 {
+            return None;
+        }
+        bits = bits.saturating_add(stream.bit_rate);
+    }
+    (bits > 0).then(|| (bits as f64 / 8.0 * seconds) as u64)
+}
+
+fn budget_for(info: &ContainerInfo) -> usize {
+    let available = available_memory();
+    let stream = stream_bytes(info);
+    let budget = read_ahead_budget(available, stream);
+    tracing::info!(
+        "read ahead budget {budget} bytes (available memory {available:?}, stream {stream:?} bytes)"
+    );
+    budget
 }
 
 type Gauge = Arc<(Mutex<Fill>, Condvar)>;
@@ -36,6 +174,7 @@ pub struct ReadAheadFill {
     pub buffered_bytes: u64,
     pub read_bytes: u64,
     pub dry: u64,
+    pub budget_bytes: u64,
 }
 
 fn size_of(item: &Read) -> usize {
@@ -51,7 +190,7 @@ fn lock(gauge: &Gauge) -> std::sync::MutexGuard<'_, Fill> {
 
 fn wait_for_room(gauge: &Gauge, budget: usize) -> bool {
     let mut fill = lock(gauge);
-    while fill.bytes >= budget && !fill.closed {
+    while fill.held() >= budget && !fill.closed {
         fill = gauge
             .1
             .wait_timeout(fill, ROOM_POLL)
@@ -64,10 +203,11 @@ fn wait_for_room(gauge: &Gauge, budget: usize) -> bool {
 fn run(
     mut demuxer: Box<dyn Demuxer>,
     cmds: Receiver<Cmd>,
-    out: SyncSender<Item>,
+    out: Sender<Item>,
     gauge: Gauge,
     budget: usize,
 ) {
+    let info = demuxer.info().clone();
     let mut epoch = 0;
     let mut done = false;
     loop {
@@ -88,6 +228,13 @@ fn run(
                 Cmd::Seek(g, to, reply) => (g, demuxer.seek(to), reply),
                 Cmd::Active(g, streams, reply) => (g, demuxer.set_active_streams(&streams), reply),
             };
+            if generation != epoch {
+                lock(&gauge).forget_timeline();
+            } else {
+                let mut fill = lock(&gauge);
+                fill.incoming.relock();
+                fill.outgoing.relock();
+            }
             epoch = generation;
             done = false;
             match reply {
@@ -109,15 +256,25 @@ fn run(
             return;
         }
         let started = Instant::now();
+        lock(&gauge).reading_since = Some(started);
         let item = demuxer.read();
         let elapsed = started.elapsed();
         done = !matches!(item, Ok(Some(_)));
         {
             let mut fill = lock(&gauge);
             fill.bytes += size_of(&item);
+            fill.queued += 1;
             fill.read += size_of(&item) as u64;
             fill.live = demuxer.is_live();
             fill.fixed = !demuxer.can_seek();
+            fill.reading_since = None;
+            fill.busy += elapsed;
+            fill.longest_read = fill.longest_read.max(elapsed);
+            fill.arrivals += 1;
+            fill.finished = done;
+            if let Ok(Some(p)) = &item {
+                fill.incoming.add(p, &info);
+            }
         }
         if out.send((epoch, item, elapsed)).is_err() {
             return;
@@ -138,15 +295,19 @@ pub struct ReadAhead {
     starved: u64,
     checked: bool,
     last_elapsed: Duration,
+    budget: usize,
+    refilling: bool,
+    ran_dry: bool,
 }
 
 impl ReadAhead {
     pub fn spawn(inner: Box<dyn Demuxer>) -> ReadAhead {
-        Self::with_budget(inner, READ_AHEAD_BYTES)
+        let budget = budget_for(inner.info());
+        Self::with_budget(inner, budget)
     }
 
     pub fn spawn_checked(inner: Box<dyn Demuxer>) -> ReadAhead {
-        let mut ahead = Self::with_budget(inner, READ_AHEAD_BYTES);
+        let mut ahead = Self::spawn(inner);
         ahead.checked = true;
         ahead
     }
@@ -154,7 +315,7 @@ impl ReadAhead {
     pub fn with_budget(inner: Box<dyn Demuxer>, budget: usize) -> ReadAhead {
         let info = inner.info().clone();
         let (cmd_tx, cmd_rx) = channel();
-        let (out_tx, out_rx) = sync_channel(READ_AHEAD_PACKETS);
+        let (out_tx, out_rx) = channel();
         let fill = Fill {
             live: inner.is_live(),
             fixed: !inner.can_seek(),
@@ -179,6 +340,9 @@ impl ReadAhead {
             starved: 0,
             checked: false,
             last_elapsed: Duration::ZERO,
+            budget,
+            refilling: false,
+            ran_dry: false,
         }
     }
 
@@ -188,7 +352,66 @@ impl ReadAhead {
             buffered_bytes: fill.bytes as u64,
             read_bytes: fill.read,
             dry: self.starved,
+            budget_bytes: self.budget as u64,
         }
+    }
+
+    pub fn arrivals(&self) -> u64 {
+        lock(&self.gauge).arrivals
+    }
+
+    pub fn rebuffer(&mut self) {
+        if !self.ran_dry {
+            self.ran_dry = true;
+            let mut fill = lock(&self.gauge);
+            fill.mark = fill.incoming.total;
+            fill.busy = Duration::ZERO;
+        }
+        self.refilling = true;
+    }
+
+    pub fn refill(&mut self) -> Option<u8> {
+        if !self.refilling {
+            return None;
+        }
+        let (arrival, bytes, held, finished, live, taken) = {
+            let fill = lock(&self.gauge);
+            (
+                fill.arrival(),
+                fill.bytes,
+                fill.held(),
+                fill.finished,
+                fill.live,
+                fill.outgoing.last_us,
+            )
+        };
+        let remaining = self.info.duration.filter(|_| !live).map(|d| {
+            let at = taken.map_or(Duration::ZERO, |us| {
+                Duration::from_micros(us.max(0) as u64).saturating_sub(self.info.origin())
+            });
+            d.saturating_sub(at)
+        });
+        let target = refill_target(&arrival, remaining);
+        let room = held as f64 / self.budget as f64;
+        let media = if arrival.buffered.is_zero() {
+            0.0
+        } else {
+            arrival.buffered.as_secs_f64() / target.as_secs_f64()
+        };
+        let progress = media.max(room);
+        if finished || self.gone || progress >= 1.0 {
+            self.refilling = false;
+            tracing::info!(
+                "refilled {:.2} s ({bytes} bytes) for a target of {:.2} s: longest gap {:.2} s, {:.2} s of media in {:.2} s of reading",
+                arrival.buffered.as_secs_f64(),
+                target.as_secs_f64(),
+                arrival.longest_gap.as_secs_f64(),
+                arrival.arrived.as_secs_f64(),
+                arrival.busy.as_secs_f64(),
+            );
+            return None;
+        }
+        Some((progress * 100.0).clamp(1.0, 99.0) as u8)
     }
 
     pub fn try_read(&mut self) -> Option<Read> {
@@ -218,6 +441,7 @@ impl ReadAhead {
     fn release(&self, bytes: usize) {
         let mut fill = lock(&self.gauge);
         fill.bytes = fill.bytes.saturating_sub(bytes);
+        fill.queued = fill.queued.saturating_sub(1);
         self.gauge.1.notify_one();
     }
 
@@ -238,6 +462,9 @@ impl ReadAhead {
                 Ok((generation, item, elapsed)) => {
                     self.release(size_of(&item));
                     if generation == self.epoch {
+                        if let Ok(Some(p)) = &item {
+                            lock(&self.gauge).outgoing.add(p, &self.info);
+                        }
                         self.ended = !matches!(item, Ok(Some(_)));
                         self.last_elapsed = elapsed;
                         return Some(item);
@@ -256,6 +483,8 @@ impl ReadAhead {
         self.epoch += 1;
         self.peeked = None;
         self.ended = false;
+        self.refilling = false;
+        self.ran_dry = false;
         while let Ok((_, item, _)) = self.out.try_recv() {
             self.release(size_of(&item));
         }
@@ -521,6 +750,56 @@ mod tests {
         }
         fn set_active_streams(&mut self, _: &[usize]) -> Result<(), MediaError> {
             Err(MediaError::Open("refused".into()))
+        }
+    }
+
+    #[test]
+    fn the_refill_target_covers_the_gaps_and_the_shortfall_of_every_measured_link() {
+        let secs = Duration::from_secs_f64;
+        for share in [0.1, 0.5, 0.9, 1.0, 3.0] {
+            for gap in [0.0, 0.05, 1.0, 8.0] {
+                for remaining in [None, Some(0.0), Some(30.0), Some(7200.0)] {
+                    let arrival = Arrival {
+                        buffered: Duration::ZERO,
+                        arrived: secs(10.0 * share),
+                        busy: secs(10.0),
+                        longest_gap: secs(gap),
+                    };
+                    let target = refill_target(&arrival, remaining.map(secs)).as_secs_f64();
+                    let shortfall = remaining.unwrap_or(0.0) * (1.0 - f64::min(share, 1.0));
+                    assert!(
+                        (target - gap - shortfall).abs() < 1e-6,
+                        "share {share} gap {gap} remaining {remaining:?}: {target}"
+                    );
+                }
+            }
+        }
+        assert_eq!(refill_target(&Arrival::default(), None), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_budget_follows_the_memory_and_the_stream() {
+        let gib = 1u64 << 30;
+        for available in [None, Some(0), Some(gib / 8), Some(gib), Some(64 * gib)] {
+            for stream in [None, Some(1 << 20), Some(60 * gib)] {
+                let budget = read_ahead_budget(available, stream) as u64;
+                let share = available
+                    .filter(|a| *a > 0)
+                    .map_or(UNKNOWN_MEMORY_BUDGET, |a| a / MEMORY_SHARE);
+                assert_eq!(budget, stream.map_or(share, |s| s.min(share)));
+            }
+        }
+        assert!(read_ahead_budget(Some(4 * gib), Some(60 * gib)) > 32 << 20);
+    }
+
+    #[test]
+    fn a_refill_ends_when_the_budget_is_full_whatever_the_target_is() {
+        let mut d = ReadAhead::with_budget(Box::new(Counting::endless(1024)), 64 * 1024);
+        d.rebuffer();
+        let until = Instant::now() + Duration::from_secs(5);
+        while d.refill().is_some() {
+            assert!(Instant::now() < until);
+            std::thread::yield_now();
         }
     }
 

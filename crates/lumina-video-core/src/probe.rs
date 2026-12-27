@@ -1447,6 +1447,47 @@ fn check_probe_options(options: &CheckOptions) -> ProbeOptions {
     probe
 }
 
+struct Rebuffers {
+    shortest: Duration,
+    since: Option<Instant>,
+    counted: bool,
+    count: u32,
+    ended: Duration,
+}
+
+impl Rebuffers {
+    fn new(frame_rate: Option<f32>) -> Rebuffers {
+        Rebuffers {
+            shortest: frame_rate
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map_or(Duration::ZERO, |f| Duration::from_secs_f32(1.0 / f)),
+            since: None,
+            counted: false,
+            count: 0,
+            ended: Duration::ZERO,
+        }
+    }
+
+    fn observe(&mut self, dry: bool, now: Instant) {
+        if !dry {
+            self.ended = self.total(now);
+            self.since = None;
+            self.counted = false;
+            return;
+        }
+        let since = *self.since.get_or_insert(now);
+        if !self.counted && now.saturating_duration_since(since) > self.shortest {
+            self.counted = true;
+            self.count += 1;
+        }
+    }
+
+    fn total(&self, now: Instant) -> Duration {
+        let open = self.since.filter(|_| self.counted);
+        self.ended + open.map_or(Duration::ZERO, |s| now.saturating_duration_since(s))
+    }
+}
+
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let first = first_sound(source, options.probe.variant_height).unwrap_or(None);
     let prepared = options
@@ -1609,6 +1650,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut tap_info = crate::audio_tap::TapInfo::default();
     let mut pause_state = PauseWalk::new(options.pause_for);
     let mut switch_state = SwitchWalk::new(options.switch_audio.clone());
+    let mut rebuffers = Rebuffers::new(player.frame_rate());
     while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
         pause_state.step(&mut player, play_start.elapsed());
         switch_state.step(&mut player, play_start.elapsed());
@@ -1640,7 +1682,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             }
         }
         let pull_started = Instant::now();
-        let Some(frame) = player.poll_new_frame() else {
+        let polled = player.poll_new_frame();
+        let dry = player.scheduler().is_stalled() || player.is_audio_stall();
+        rebuffers.observe(dry && first_frame_ms.is_some(), Instant::now());
+        let Some(frame) = polled else {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         };
@@ -1852,6 +1897,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     report.json["audio"]["played"] = played_json(&player);
     report.json["decoder"] = decoder_pair;
     report.json["hls"] = hls_json(player.media_info().hls);
+    report.json["rebuffers"] = json!(rebuffers.count);
+    report.json["rebuffer_seconds"] = json!(rebuffers.total(Instant::now()).as_secs_f64());
     Ok(report)
 }
 

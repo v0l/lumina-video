@@ -125,6 +125,7 @@ ffmpeg-next = { workspace = true, optional = true }
 # Native-only dependencies (not available on wasm32)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 crossbeam-channel = "0.5"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }

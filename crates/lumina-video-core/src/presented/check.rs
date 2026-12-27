@@ -13,6 +13,9 @@ const POLL: Duration = Duration::from_millis(5);
 struct Seen {
     tracks: Vec<Track>,
     buffering_changes: u32,
+    rebuffers: u32,
+    rebuffered: Duration,
+    waiting_since: Option<Instant>,
     failure: Option<String>,
     ended: bool,
 }
@@ -22,7 +25,19 @@ impl Seen {
         for event in session.poll() {
             match event {
                 PlayerEvent::Tracks(t) => self.tracks = t,
-                PlayerEvent::Buffering(_) => self.buffering_changes += 1,
+                PlayerEvent::Buffering(percent) => {
+                    let waiting = percent < 100;
+                    if waiting != self.waiting_since.is_some() {
+                        self.buffering_changes += 1;
+                        match self.waiting_since.take() {
+                            Some(since) => self.rebuffered += since.elapsed(),
+                            None => {
+                                self.rebuffers += 1;
+                                self.waiting_since = Some(Instant::now());
+                            }
+                        }
+                    }
+                }
                 PlayerEvent::Failed(why) => self.failure = Some(why),
                 PlayerEvent::Ended { .. } | PlayerEvent::Exited => self.ended = true,
                 _ => {}
@@ -30,9 +45,15 @@ impl Seen {
         }
     }
 
+    fn rebuffer_time(&self) -> Duration {
+        self.rebuffered + self.waiting_since.map_or(Duration::ZERO, |s| s.elapsed())
+    }
+
     fn play(&mut self, session: &mut PresentedSession, length: Duration) -> Value {
         let began = Instant::now();
         let changes = self.buffering_changes;
+        let rebuffers = self.rebuffers;
+        let rebuffered = self.rebuffer_time();
         let from = session.reading();
         while began.elapsed() < length && !self.ended && self.failure.is_none() {
             self.take(session);
@@ -54,6 +75,8 @@ impl Seen {
             "video_frames_sent": to.feed.as_ref().map(|f| f.sent),
             "underruns": to.audio_health.as_ref().and_then(|h| h.underruns),
             "buffering_changes": self.buffering_changes - changes,
+            "rebuffers": self.rebuffers - rebuffers,
+            "rebuffer_seconds": self.rebuffer_time().saturating_sub(rebuffered).as_secs_f64(),
         })
     }
 }
