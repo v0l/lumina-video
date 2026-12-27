@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockDecryptMut, KeyIvInit};
+use base64::Engine;
 use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
@@ -27,6 +28,7 @@ use crate::ranged_http::{
 const JOIN_SEGMENTS_FROM_EDGE: usize = 3;
 const OPEN_END: u64 = i64::MAX as u64;
 const AES_BLOCK: usize = 16;
+const KEPT_MASTER: &str = "#master;base64,";
 
 pub type Renditions = Vec<(HlsSession, Rendition)>;
 
@@ -327,6 +329,12 @@ fn without_query(url: &str) -> String {
 }
 
 fn fetch_playlist(http: &Http, url: &str) -> Result<Playlist, String> {
+    if let Some((base, kept)) = url.split_once(KEPT_MASTER) {
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(kept)
+            .map_err(|e| format!("the kept master cannot be read: {e}"))?;
+        return parse(base, &body);
+    }
     let (final_url, body) = Transfer::new("playlist".into(), url.to_string(), None, false)
         .whole(http)
         .map_err(|e| format!("playlist {}: {e}", without_query(url)))?;
@@ -378,6 +386,21 @@ pub fn handles(url: &str) -> bool {
     (url.starts_with("http://") || url.starts_with("https://"))
         && is_adaptive_url(url)
         && !path.to_ascii_lowercase().ends_with(".mpd")
+}
+
+pub fn keep_master(url: &str, deadline: Duration, cancel: Arc<AtomicBool>) -> String {
+    let fetched = handles(url).then(|| {
+        let open_by = (Instant::now() + deadline, deadline);
+        let http = Http::new(deadline, open_by, cancel, HlsCounters::default()).ok()?;
+        let (address, body) = Transfer::new("playlist".into(), url.to_string(), None, false)
+            .whole(&http)
+            .ok()?;
+        matches!(parse(&address, &body), Ok(Playlist::Master(_))).then(|| {
+            let kept = base64::engine::general_purpose::STANDARD.encode(body);
+            format!("{address}{KEPT_MASTER}{kept}")
+        })
+    });
+    fetched.flatten().unwrap_or_else(|| url.to_string())
 }
 
 fn variants_of(master: &MasterPlaylist) -> Vec<Variant> {

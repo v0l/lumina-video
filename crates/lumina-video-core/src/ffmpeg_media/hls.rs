@@ -135,7 +135,7 @@ fn read_session(
     let duration = session.duration();
     let control = session.control();
     let session = Arc::new(Mutex::new(session));
-    let location = url.to_string();
+    let location = url.split('#').next().unwrap_or(url).to_string();
     let input = period_input(&session, &location, cancel)?;
     lock(&session).opened().map_err(open_error)?;
     let mut info = container_info(&input);

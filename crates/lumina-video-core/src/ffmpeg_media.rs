@@ -552,8 +552,8 @@ fn open_demuxer(
         }
         let interrupted = Arc::clone(&cancel);
         let playlist = crate::media_info::is_adaptive_url(location);
-        let by = (playlist && is_network_location(location))
-            .then(|| Instant::now() + REQUEST_DEADLINE);
+        let by =
+            (playlist && is_network_location(location)).then(|| Instant::now() + REQUEST_DEADLINE);
         let opening_done = Arc::new(AtomicBool::new(true));
         let still_opening = Arc::clone(&opening_done);
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(

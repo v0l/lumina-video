@@ -331,7 +331,7 @@ struct Adaptive {
     back_off: SwitchBackOff,
     wanted: Option<Wanted>,
     control: VariantControl,
-    switching: Option<(Wanted, Instant)>,
+    switching: Vec<(Wanted, Instant)>,
     rejected: Option<usize>,
 }
 
@@ -342,6 +342,19 @@ struct Wanted {
 }
 
 impl Adaptive {
+    fn take_asked(&mut self, variant: usize) -> (Wanted, Instant) {
+        match self.switching.iter().position(|(w, _)| w.target == variant) {
+            Some(at) => self.switching.remove(at),
+            None => (
+                Wanted {
+                    target: variant,
+                    why: self.abr.why().to_string(),
+                },
+                Instant::now(),
+            ),
+        }
+    }
+
     fn decided(&mut self, decision: AbrDecision) {
         let AbrDecision::Switch(target) = decision else {
             return;
@@ -462,7 +475,7 @@ impl MediaVideoDecoder {
                 back_off: SwitchBackOff::default(),
                 wanted: None,
                 control,
-                switching: None,
+                switching: Vec::new(),
                 rejected: None,
             })
         });
@@ -723,9 +736,14 @@ impl MediaVideoDecoder {
         let Some(a) = self.adaptive.as_mut() else {
             return;
         };
+        let fetching = a.control.fetching();
         a.control.request(wanted.target);
-        let done = wanted.target == a.active && wanted.target == a.control.fetching();
-        a.switching = (!done).then(|| (wanted, Instant::now()));
+        a.switching
+            .retain(|(w, _)| w.target == fetching && fetching != a.active);
+        let there = wanted.target == a.active && wanted.target == fetching;
+        if !there && !a.switching.iter().any(|(w, _)| w.target == wanted.target) {
+            a.switching.push((wanted, Instant::now()));
+        }
     }
 
     fn settle_switch(
@@ -780,15 +798,7 @@ impl MediaVideoDecoder {
             return;
         };
         let from = a.active;
-        let (wanted, started) = a.switching.take().unwrap_or_else(|| {
-            (
-                Wanted {
-                    target: to,
-                    why: a.abr.why().to_string(),
-                },
-                Instant::now(),
-            )
-        });
+        let (wanted, started) = a.take_asked(to);
         self.settle_switch(&wanted, started, from, Err(why));
         if let Some(a) = self.adaptive.as_mut() {
             if a.pinned.take().is_some() {
@@ -862,19 +872,7 @@ impl MediaVideoDecoder {
         };
         let from = a.active;
         a.rejected = None;
-        let (wanted, started) = match a.switching.take() {
-            Some(asked) if asked.0.target == next.variant => asked,
-            other => {
-                a.switching = other;
-                (
-                    Wanted {
-                        target: next.variant,
-                        why: a.abr.why().to_string(),
-                    },
-                    Instant::now(),
-                )
-            }
-        };
+        let (wanted, started) = a.take_asked(next.variant);
         self.settle_switch(&wanted, started, from, Ok(()));
     }
 
@@ -3053,6 +3051,36 @@ mod tests {
         pull_until(&mut decoder, |d| d.active_variant() == Some(0));
         assert_eq!(decoder.metadata().height, 360);
         assert_eq!(decoder.last_side.mastering, None);
+    }
+
+    #[test]
+    fn a_second_ask_before_the_first_switch_arrives_keeps_the_firsts_reason() {
+        let mut info = two_variant_info();
+        info.programs.push(program(2, 800_000, Some(270), vec![0]));
+        let providers = fake_providers(info, true);
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        let media = decoder.media_info().expect("media");
+        pull_frames(&mut decoder, 2);
+        let ask = |target, why: &str| Wanted {
+            target,
+            why: why.into(),
+        };
+        decoder.switch_variant(ask(2, "first"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while decoder.adaptive.as_ref().map(|a| a.control.fetching()) != Some(2) {
+            assert!(Instant::now() < deadline, "never fetched");
+            pull_frames(&mut decoder, 1);
+        }
+        assert_eq!(decoder.active_variant(), Some(1), "already arrived");
+        decoder.switch_variant(ask(0, "second"));
+        pull_until(&mut decoder, |d| d.active_variant() == Some(0));
+        let switches = media.variant_switches();
+        let reasons: Vec<_> = switches
+            .recent
+            .iter()
+            .map(|s| (s.to, s.why.as_str(), s.took > Duration::ZERO))
+            .collect();
+        assert_eq!(reasons, [(2, "first", true), (0, "second", true)]);
     }
 
     #[test]

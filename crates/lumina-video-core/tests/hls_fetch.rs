@@ -870,12 +870,7 @@ fn a_stuck_open_errors_by_the_request_deadline() {
         ("live segments", "live.m3u8", "v0.ts", false),
         ("live fmp4 init segment", "live-f.m3u8", "init.mp4", false),
         ("master, stuck variant", "two.m3u8", "v.m3u8", false),
-        (
-            "master, trickled segment",
-            "two.m3u8",
-            "v0.ts",
-            true,
-        ),
+        ("master, trickled segment", "two.m3u8", "v0.ts", true),
     ];
     let (done, results) = std::sync::mpsc::channel();
     let mut servers = Vec::new();
