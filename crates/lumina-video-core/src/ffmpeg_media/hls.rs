@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -10,9 +11,24 @@ use crate::hls_stream::{route, HlsSession, Opening, PeriodReader, PeriodStart};
 use crate::media_backend::{
     ContainerInfo, MediaError, StreamInfo, StreamKind, VariantStream, REQUEST_DEADLINE,
 };
-use crate::media_info::{redact_credentials, HlsCounters, VariantControl};
+use crate::media_info::{redact_credentials, HlsCounters, VariantControl, BUFFERED_TARGETS};
 
 pub(super) type Stream = (ffmpeg::format::context::Input, ContainerInfo, HlsInput);
+
+type Timeline = Arc<Mutex<BTreeMap<u64, i64>>>;
+
+fn period_offset(timeline: &Timeline, start: &PeriodStart, own_us: i64) -> i64 {
+    let mut offsets = timeline.lock().unwrap_or_else(|e| e.into_inner());
+    let bound = start.target.saturating_mul(BUFFERED_TARGETS).as_micros();
+    let shared = offsets
+        .get(&start.period)
+        .copied()
+        .filter(|shared| u128::from(shared.abs_diff(own_us)) <= bound);
+    shared.unwrap_or_else(|| {
+        offsets.insert(start.period, own_us);
+        own_us
+    })
+}
 
 pub(super) struct Opened {
     pub(super) main: Stream,
@@ -35,6 +51,7 @@ pub(super) struct HlsInput {
     from_us: i64,
     control: Option<VariantControl>,
     variant: Option<Arc<VariantStream>>,
+    timeline: Timeline,
 }
 
 fn lock(session: &Mutex<HlsSession>) -> MutexGuard<'_, HlsSession> {
@@ -91,11 +108,12 @@ pub(super) fn open_within(
         counters.clone(),
     )
     .map_err(open_error)?;
-    let main = read_session(session, url, cancel, &counters)?;
+    let timeline = Timeline::default();
+    let main = read_session(session, url, cancel, &counters, &timeline)?;
     let audio = audio
         .into_iter()
         .map(|(session, rendition)| {
-            let stream = read_session(session, &rendition.uri, cancel, &counters)?;
+            let stream = read_session(session, &rendition.uri, cancel, &counters, &timeline)?;
             Ok((stream, rendition))
         })
         .collect::<Result<_, MediaError>>()?;
@@ -107,6 +125,7 @@ fn read_session(
     url: &str,
     cancel: &Arc<AtomicBool>,
     counters: &HlsCounters,
+    timeline: &Timeline,
 ) -> Result<Stream, MediaError> {
     let open_error = |why: String| {
         MediaError::Open(format!("Failed to open {}: {why}", redact_credentials(url)))
@@ -137,6 +156,7 @@ fn read_session(
         from_us: i64::MIN,
         control,
         variant: None,
+        timeline: Arc::clone(timeline),
     };
     Ok((input, info, hls))
 }
@@ -254,7 +274,7 @@ impl HlsInput {
                 u128::from(apart.unsigned_abs()) <= c.target().as_micros()
             });
         if !carried_on {
-            self.offset_us = at_us - origin_us;
+            self.offset_us = period_offset(&self.timeline, &start, at_us - origin_us);
         }
         self.end_us = at_us;
         if let Some(variant) = start.variant {

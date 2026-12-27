@@ -1105,6 +1105,68 @@ fn each_audio_rendition_is_a_track_and_only_the_chosen_one_is_fetched_on_from_th
     server.assert_only_lumina();
 }
 
+#[test]
+fn split_audio_and_video_stay_together_across_a_discontinuity() {
+    let dir = common::scratch_dir("hls-fetch-split-disc");
+    let vod = |seconds, name: &str, only: &str| {
+        hls(&dir, seconds, name, &["-hls_playlist_type", "vod", only]);
+    };
+    vod(2, "va", "-an");
+    vod(2, "vb", "-an");
+    vod(3, "aa", "-vn");
+    vod(2, "ab", "-vn");
+    for (name, first, second) in [("video", "va", "vb"), ("audio", "aa", "ab")] {
+        let tail: String = lines_of(&dir, &format!("{second}.m3u8"))
+            .lines()
+            .skip_while(|l| !l.starts_with("#EXTINF"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let joined = lines_of(&dir, &format!("{first}.m3u8"))
+            .replace("#EXT-X-ENDLIST\n", &format!("#EXT-X-DISCONTINUITY\n{tail}"));
+        std::fs::write(dir.join(format!("{name}.m3u8")), joined).unwrap();
+    }
+    std::fs::write(
+        dir.join("master.m3u8"),
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"a\"\nvideo.m3u8\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("master.m3u8"));
+    let streams = demuxer.info().streams.clone();
+    let mut times = [Vec::new(), Vec::new()];
+    while let Some(p) = demuxer.read().expect("read") {
+        if let Some(ticks) = p.pts {
+            let at = ticks_to_duration(ticks, streams[p.stream].time_base).expect("time");
+            times[p.stream].push(at.as_secs_f64());
+        }
+    }
+    let after_the_gap = |times: &[f64]| {
+        times
+            .windows(2)
+            .find(|w| w[1] - w[0] > 0.5 || w[1] < w[0] - 0.5)
+            .map(|w| w[1])
+    };
+    let video_start = times[0][0];
+    let video_resumed = times[0]
+        .iter()
+        .copied()
+        .find(|t| *t >= video_start + 1.999)
+        .expect("video goes on");
+    let audio_resumed = after_the_gap(&times[1]).unwrap_or_else(|| {
+        times[1]
+            .iter()
+            .copied()
+            .find(|t| *t >= times[1][0] + 2.999)
+            .expect("audio goes on")
+    });
+    assert!(
+        (audio_resumed - video_resumed).abs() < 0.1,
+        "after the discontinuity video resumes at {video_resumed} s and audio at {audio_resumed} s"
+    );
+}
+
 fn encrypt_file(path: &Path, key: [u8; 16], iv: [u8; 16]) {
     use aes::cipher::generic_array::GenericArray;
     use aes::cipher::{BlockEncryptMut, KeyIvInit};

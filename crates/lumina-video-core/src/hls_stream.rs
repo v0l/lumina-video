@@ -367,6 +367,8 @@ pub struct HlsSession {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeriodStart {
     pub at: Duration,
+    pub period: u64,
+    pub target: Duration,
     pub variant: Option<usize>,
     pub same_timeline: bool,
 }
@@ -906,9 +908,12 @@ impl HlsSession {
             self.queue.push_back(transfer);
         }
         let at = self.time_of(segment.sequence);
+        let period = segment.period;
         self.take(segment)?;
         Ok(Some(PeriodStart {
             at,
+            period,
+            target: self.playlist.target,
             variant,
             same_timeline,
         }))
