@@ -19,7 +19,7 @@ use crate::media_backend::{
     ticks_to_duration, DecodedVideo, DecoderOptions, MediaError, Packet, RawCodec, RawVideoDecoder,
     RawVideoSpec, Receive, StreamInfo, VideoDecode, VideoDecoderProvider,
 };
-use crate::playback_plan::{frame_route, FrameRoute};
+use crate::playback_plan::{frame_route, FrameRoute, CUDA_DEVICE};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::video::MacOSGpuSurface;
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
@@ -82,37 +82,72 @@ fn hw_codec(kind: Kind) -> Codec {
 
 struct Plan {
     config: VideoDecoderConfig,
-    annex_b: AnnexB,
+    annex_b: Option<AnnexB>,
+}
+
+fn av1_sequence_header(extradata: &[u8]) -> Vec<u8> {
+    match extradata {
+        [0x81, _, _, _, obus @ ..] => obus.to_vec(),
+        other => other.to_vec(),
+    }
+}
+
+fn chroma_refusal(stream: &StreamInfo) -> Option<String> {
+    let other = match stream.codec.as_str() {
+        "vp9" => matches!(stream.profile.as_deref(), Some("VP9(_1)" | "VP9(_3)")),
+        "av1" => {
+            matches!(stream.extradata[..], [0x81, _, layout, ..] if layout & 0x1c != 0x0c)
+        }
+        _ => false,
+    };
+    other.then(|| format!("hwmedia route plays {} in 4:2:0 only", stream.codec))
 }
 
 fn plan_for(stream: &StreamInfo) -> Result<Plan, String> {
-    let kind = Kind::of(&stream.codec)
-        .ok_or_else(|| format!("hwmedia route plays H.264 and HEVC, not {}", stream.codec))?;
-    let headers = headers_of(kind, &stream.extradata);
+    let nal = Kind::of(&stream.codec);
+    let codec = match (nal, stream.codec.as_str()) {
+        (Some(kind), _) => hw_codec(kind),
+        (None, "vp9") => Codec::Vp9,
+        (None, "av1") => Codec::Av1,
+        _ => {
+            return Err(format!(
+                "hwmedia route plays H.264, HEVC, VP9 and AV1, not {}",
+                stream.codec
+            ))
+        }
+    };
+    let headers = nal.and_then(|kind| headers_of(kind, &stream.extradata));
     let depth = headers
         .as_ref()
         .map_or(0, |h| h.bit_depth)
         .max(stream.bit_depth.unwrap_or(8));
+    if let Some(why) = chroma_refusal(stream) {
+        return Err(why);
+    }
     let (bit_depth, _) = route_format_for(depth)?;
-    let sets = headers.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
+    let side_data = match (&headers, &codec) {
+        (Some(h), _) if !h.sets.is_empty() => vec![SideData::ParameterSets(h.sets.clone())],
+        (None, Codec::Av1) if !stream.extradata.is_empty() => {
+            vec![SideData::SequenceHeader(av1_sequence_header(
+                &stream.extradata,
+            ))]
+        }
+        _ => Vec::new(),
+    };
     let config = VideoDecoderConfig {
-        codec: hw_codec(kind),
+        codec,
         width: stream.width,
         height: stream.height,
         bit_depth,
         packaging: Packaging::AnnexB,
-        side_data: if sets.is_empty() {
-            Vec::new()
-        } else {
-            vec![SideData::ParameterSets(sets)]
-        },
+        side_data,
         output: output_for(bit_depth, false),
         allow_not_hardware: false,
         ..Default::default()
     };
     Ok(Plan {
         config,
-        annex_b: AnnexB::new(kind, headers.as_ref()),
+        annex_b: nal.map(|kind| AnnexB::new(kind, headers.as_ref())),
     })
 }
 
@@ -373,7 +408,19 @@ impl HwmediaVideoProvider {
         self.backend()
             .capabilities()
             .check(Media::Video, Direction::Decode, &plan.config)
-            .map_err(|e| format!("hwmedia: {e}"))
+            .map_err(|e| format!("hwmedia: {e}"))?;
+        if plan.annex_b.is_some() {
+            return Ok(());
+        }
+        let decoder = self.chosen_decoder(plan)?;
+        if decoder.native.iter().any(|k| k == CUDA_DEVICE) {
+            Ok(())
+        } else {
+            Err(format!(
+                "hwmedia route plays VP9 and AV1 through CUDA frames only, {} gives none",
+                decoder.name
+            ))
+        }
     }
 
     fn chosen_entry(&self, plan: &Plan) -> Option<(hwmedia::CodecCaps, String)> {
@@ -510,7 +557,7 @@ struct HwmediaVideoDecode {
     pending: VecDeque<Chunk>,
     flush: Option<FlushId>,
     draining: bool,
-    annex_b: AnnexB,
+    annex_b: Option<AnnexB>,
     time_base: (i32, i32),
     #[cfg(target_os = "linux")]
     shares_dmabuf: bool,
@@ -531,10 +578,12 @@ impl HwmediaVideoDecode {
         let ticks = packet.pts.or(packet.dts).unwrap_or(0);
         let pts_us = ticks_to_duration(ticks, self.time_base)
             .map_or(0, |d| d.as_micros().min(i64::MAX as u128) as i64);
-        let (data, key) = self
-            .annex_b
-            .access_unit(packet.bytes(), packet.keyframe)
-            .map_err(MediaError::Decode)?;
+        let (data, key) = match &self.annex_b {
+            Some(annex_b) => annex_b
+                .access_unit(packet.bytes(), packet.keyframe)
+                .map_err(MediaError::Decode)?,
+            None => (packet.bytes().to_vec(), packet.keyframe),
+        };
         Ok(Chunk::new(data, pts_us, key))
     }
 
@@ -645,17 +694,79 @@ mod tests {
     }
 
     fn provider_offering(depths: &[u8]) -> HwmediaVideoProvider {
+        provider_of("nvdec", Codec::Hevc, depths)
+    }
+
+    fn provider_of(name: &str, codec: Codec, depths: &[u8]) -> HwmediaVideoProvider {
         let mut caps = Capabilities::empty("fake");
         let mut entry = CodecCaps::new(
             Media::Video,
             Direction::Decode,
-            Codec::Hevc,
+            codec,
             Implementation::Hardware,
         );
-        entry.provider = "nvdec".into();
+        entry.provider = name.into();
         entry.bit_depths = depths.to_vec();
         caps.entries.push(entry);
         HwmediaVideoProvider::with_backend(FakeBackend::shared(Script::new(caps)))
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn every_codec_nvdec_decodes_at_ten_bit_plays_on_the_nvdec_route() {
+        for (name, codec) in [
+            ("hevc", Codec::Hevc),
+            ("vp9", Codec::Vp9),
+            ("av1", Codec::Av1),
+        ] {
+            let stream = StreamInfo {
+                codec: name.into(),
+                ..hevc(10)
+            };
+            let nvdec = provider_of("nvidia", codec.clone(), &[8, 10]);
+            assert_eq!(nvdec.supports(&stream), Ok(()), "{name} on nvdec");
+            let other = provider_of("vaapi", codec, &[8, 10]).supports(&stream);
+            if name == "hevc" {
+                assert_eq!(other, Ok(()), "{name} on vaapi");
+            } else {
+                let Err(why) = other else {
+                    panic!("{name} opened on vaapi");
+                };
+                assert!(why.contains("CUDA"), "{why}");
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn chroma_layouts_other_than_4_2_0_are_refused_before_vp9_or_av1_opens() {
+        let av1c = |layout: u8| vec![0x81, 0x04, layout, 0x00];
+        for (name, codec, profile, extradata, plays) in [
+            ("vp9", Codec::Vp9, Some("VP9(_0)"), Vec::new(), true),
+            ("vp9", Codec::Vp9, Some("VP9(_1)"), Vec::new(), false),
+            ("vp9", Codec::Vp9, Some("VP9(_2)"), Vec::new(), true),
+            ("vp9", Codec::Vp9, Some("VP9(_3)"), Vec::new(), false),
+            ("av1", Codec::Av1, None, av1c(0x4c), true),
+            ("av1", Codec::Av1, None, av1c(0x48), false),
+            ("av1", Codec::Av1, None, av1c(0x40), false),
+            ("av1", Codec::Av1, None, av1c(0x5c), false),
+        ] {
+            let stream = StreamInfo {
+                codec: name.into(),
+                profile: profile.map(str::to_string),
+                extradata: extradata.clone(),
+                ..hevc(10)
+            };
+            let result = provider_of("nvidia", codec, &[8, 10]).supports(&stream);
+            assert_eq!(
+                result.is_ok(),
+                plays,
+                "{name} {profile:?} {extradata:x?}: {result:?}"
+            );
+            if let Err(why) = result {
+                assert!(why.contains("4:2:0"), "{why}");
+            }
+        }
     }
 
     #[test]
@@ -699,6 +810,7 @@ mod tests {
         crate::playback_plan::GpuCaps {
             name: name.into(),
             texture_format_16bit_norm: true,
+            external_memory_fd: true,
             rgb10a2_surface: true,
             max_texture_dimension: 8192,
             dmabuf_import: Ok(()),

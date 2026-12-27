@@ -22,6 +22,7 @@ pub enum PlaneFormat {
 pub struct GpuCaps {
     pub name: String,
     pub texture_format_16bit_norm: bool,
+    pub external_memory_fd: bool,
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
@@ -43,6 +44,7 @@ impl GpuCaps {
         GpuCaps {
             name: String::new(),
             texture_format_16bit_norm: false,
+            external_memory_fd: false,
             rgb10a2_surface: false,
             max_texture_dimension: 0,
             dmabuf_import: Err("no GPU has been opened yet".into()),
@@ -153,7 +155,7 @@ pub struct DecoderCaps {
 pub const DMABUF: &str = "DmaBuf";
 pub const CUDA_DEVICE: &str = "CudaDevice";
 pub const SAND_DETILE: &str = "SandDetile";
-pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 8;
+pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 10;
 
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
 pub const MS_PER_SECOND: f64 = 1000.0;
@@ -350,7 +352,19 @@ fn cuda_bridge_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Optio
     }
     if depth > CUDA_BRIDGE_BIT_DEPTH {
         return Some(format!(
-            "cuda bridge carries {CUDA_BRIDGE_BIT_DEPTH} bit NV12, the stream is {depth} bit"
+            "cuda bridge carries up to {CUDA_BRIDGE_BIT_DEPTH} bit P010, the stream is {depth} bit"
+        ));
+    }
+    if depth > 8 && !gpu.texture_format_16bit_norm {
+        return Some(format!(
+            "cuda bridge refused: {depth} bit planes need 16 bit normalised textures, {} lacks them",
+            gpu.name
+        ));
+    }
+    if !gpu.external_memory_fd {
+        return Some(format!(
+            "cuda bridge refused: {} was opened without VULKAN_EXTERNAL_MEMORY_FD, so frames would be copied",
+            gpu.name
         ));
     }
     match (&decoder.pci_bus_id, &gpu.pci_bus_id) {

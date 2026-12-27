@@ -34,9 +34,9 @@ fn hdr10_clip(tag: &str) -> Option<std::path::PathBuf> {
     ok.then_some(path)
 }
 
-fn ten_bit_av1_clip(tag: &str) -> Option<std::path::PathBuf> {
+fn ten_bit_444_clip(tag: &str) -> Option<std::path::PathBuf> {
     let path = std::env::temp_dir().join(format!(
-        "lumina-probe-av1-10bit-{tag}-{}.mkv",
+        "lumina-probe-vp9-444-10bit-{tag}-{}.webm",
         std::process::id()
     ));
     let ok = Command::new("ffmpeg")
@@ -52,11 +52,13 @@ fn ten_bit_av1_clip(tag: &str) -> Option<std::path::PathBuf> {
         .arg("testsrc2=s=320x180:r=25:d=1")
         .args([
             "-c:v",
-            "libsvtav1",
+            "libvpx-vp9",
             "-pix_fmt",
-            "yuv420p10le",
-            "-preset",
-            "12",
+            "yuv444p10le",
+            "-deadline",
+            "realtime",
+            "-cpu-used",
+            "8",
         ])
         .arg(&path)
         .status()
@@ -535,8 +537,8 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
 #[test]
 fn check_of_a_ten_bit_clip_no_hardware_decoder_takes_names_why_hardware_was_passed_over() {
     lavapipe();
-    let Some(clip) = ten_bit_av1_clip("reason") else {
-        common::fixture_failed("ffmpeg could not make a 10 bit AV1 clip");
+    let Some(clip) = ten_bit_444_clip("reason") else {
+        common::fixture_failed("ffmpeg could not make a 10 bit 4:4:4 VP9 clip");
         return;
     };
     let report = check(

@@ -1,19 +1,19 @@
 #![cfg(all(target_os = "linux", feature = "hwmedia", feature = "ffmpeg"))]
 
+mod common;
+#[path = "common/playback.rs"]
+mod playback;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use hwmedia::{Codec, Direction, EmptyBackend, Media};
 use lumina_video_core::decode_path::{DecodePath, DecodePathReason};
 use lumina_video_core::gpu_video::{ColorParams, VideoRenderer};
-use lumina_video_core::hwmedia_video::HwmediaVideoProvider;
-use lumina_video_core::media_backend::{default_providers, MediaProviders};
 use lumina_video_core::media_decoder::MediaVideoDecoder;
-use lumina_video_core::video::{DecodedFrame, VideoDecoderBackend, VideoState};
+use lumina_video_core::video::{DecodedFrame, PixelFormat, VideoDecoderBackend, VideoState};
+use playback::{providers, providers_with_backend, render, FRAMES, H, W};
 
-const W: u32 = 320;
-const H: u32 = 240;
-const FRAMES: usize = 30;
 const TARGET: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 const STREAMS: [(&str, u64); 2] = [
@@ -65,20 +65,6 @@ fn scripted_hevc_backend(bit_depths: Vec<u8>) -> Arc<dyn hwmedia::Backend> {
     FakeBackend::shared(Script::new(caps))
 }
 
-fn providers() -> Arc<MediaProviders> {
-    Arc::new(default_providers().expect("providers"))
-}
-
-fn providers_with_backend(backend: Arc<dyn hwmedia::Backend>) -> Arc<MediaProviders> {
-    let mut p = providers();
-    let inner = Arc::get_mut(&mut p).expect("unique providers");
-    inner.hardware_video.clear();
-    inner
-        .hardware_video
-        .push(Arc::new(HwmediaVideoProvider::with_backend(backend)));
-    p
-}
-
 fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     std::env::set_var("VK_ICD_FILENAMES", "/usr/share/vulkan/icd.d/lvp_icd.json");
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -92,87 +78,6 @@ fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     .ok()?;
     assert!(adapter.get_info().name.to_lowercase().contains("llvmpipe"));
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
-}
-
-fn render(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    renderer: &VideoRenderer,
-    tex: &lumina_video_core::gpu_video::VideoTexture,
-) -> Vec<u8> {
-    let target = device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: TARGET,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let readback = device.create_buffer(&wgpu::BufferDescriptor {
-        label: None,
-        size: u64::from(W * 4 * H),
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut enc = device.create_command_encoder(&Default::default());
-    {
-        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: None,
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        renderer.draw(&mut pass, tex);
-    }
-    enc.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: &target,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(W * 4),
-                rows_per_image: Some(H),
-            },
-        },
-        wgpu::Extent3d {
-            width: W,
-            height: H,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([enc.finish()]);
-    let slice = readback.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        tx.send(r).ok();
-    });
-    device
-        .poll(wgpu::PollType::wait_indefinitely())
-        .expect("poll");
-    rx.recv().expect("map").expect("map ok");
-    slice.get_mapped_range().expect("mapped").to_vec()
 }
 
 #[test]
@@ -388,6 +293,107 @@ fn core_player_plays_through_hwmedia_and_reports_the_decode_path() {
     assert!(counters.windows(2).all(|w| w[1] > w[0]), "{counters:?}");
 }
 
+#[cfg(target_pointer_width = "64")]
+fn codes(frame: &DecodedFrame) -> Vec<u16> {
+    let DecodedFrame::Cpu(cpu) = frame else {
+        panic!("expected a CPU frame");
+    };
+    let (bytes, shift) = match cpu.format {
+        PixelFormat::Nv12 | PixelFormat::Yuv420p => (1, 0),
+        PixelFormat::P010 => (2, 6),
+        PixelFormat::Yuv420p10 => (2, 0),
+        other => panic!("{other:?}"),
+    };
+    let plane = |index: usize, width: u32, height: u32| -> Vec<u16> {
+        let p = cpu.plane(index).expect("plane");
+        (0..height as usize)
+            .flat_map(|y| p.data[y * p.stride..][..width as usize * bytes].chunks(bytes))
+            .map(|c| c.iter().rev().fold(0u16, |v, b| (v << 8) | u16::from(*b)) >> shift)
+            .collect()
+    };
+    let (cw, ch) = (cpu.width.div_ceil(2), cpu.height.div_ceil(2));
+    let mut out = plane(0, cpu.width, cpu.height);
+    match cpu.format {
+        PixelFormat::Nv12 | PixelFormat::P010 => out.extend(plane(1, cw * 2, ch)),
+        _ => out.extend(
+            plane(1, cw, ch)
+                .into_iter()
+                .zip(plane(2, cw, ch))
+                .flat_map(|(u, v)| [u, v]),
+        ),
+    }
+    out
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn vp9_and_av1_on_nvdec_give_the_software_path_s_pixels_when_no_gpu_was_opened() {
+    let Ok(backend) = hwmedia::NvidiaBackend::probe_ordinal(0) else {
+        eprintln!("no NVIDIA GPU here, skipping");
+        return;
+    };
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let nvdec = providers_with_backend(Arc::new(backend));
+    let software = providers_with_backend(Arc::new(EmptyBackend::new("none")));
+    let dir = common::scratch_dir("nvdec-cpu-output");
+    for (name, encoder, pix_fmt) in [
+        ("vp9-8.webm", "libvpx-vp9", "yuv420p"),
+        ("vp9-10.webm", "libvpx-vp9", "yuv420p10le"),
+        ("av1-8.mkv", "libsvtav1", "yuv420p"),
+        ("av1-10.mkv", "libsvtav1", "yuv420p10le"),
+    ] {
+        let clip = dir.join(name);
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=size={W}x{H}:rate=30"))
+            .args(["-frames:v", &FRAMES.to_string(), "-pix_fmt", pix_fmt])
+            .args(["-c:v", encoder, "-g", "10"])
+            .arg(&clip)
+            .status()
+            .expect("ffmpeg");
+        assert!(status.success(), "{name}");
+        let clip = clip.to_string_lossy().into_owned();
+        let mut hardware = MediaVideoDecoder::open(&clip, nvdec.clone()).expect("nvdec");
+        let mut reference = MediaVideoDecoder::open(&clip, software.clone()).expect("cpu");
+        let mut frames = 0;
+        while let Some(frame) = hardware.decode_next().expect("nvdec decode") {
+            let expected = reference
+                .decode_next()
+                .expect("cpu decode")
+                .expect("the software path ended early");
+            assert_eq!(frame.pts, expected.pts, "{name}");
+            assert!(codes(&frame.frame) == codes(&expected.frame), "{name}");
+            frames += 1;
+        }
+        assert_eq!(frames, FRAMES, "{name}");
+        let middle = std::time::Duration::from_millis(500);
+        hardware.seek(middle).expect("nvdec seek");
+        reference.seek(middle).expect("cpu seek");
+        let mut after = 0;
+        while let Some(frame) = hardware.decode_next().expect("nvdec decode") {
+            let expected = reference
+                .decode_next()
+                .expect("cpu decode")
+                .expect("the software path ended early");
+            assert_eq!(frame.pts, expected.pts, "{name} after a seek");
+            assert!(
+                codes(&frame.frame) == codes(&expected.frame),
+                "{name} after a seek"
+            );
+            after += 1;
+        }
+        assert!(after >= FRAMES / 2, "{name}: {after} frames after the seek");
+        assert!(
+            matches!(hardware.decode_path().path, DecodePath::Hardware { .. }),
+            "{name}: {:?}",
+            hardware.decode_path()
+        );
+    }
+    std::fs::remove_dir_all(dir).ok();
+}
+
 #[test]
 fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
     if !hardware_h264_hevc() {
@@ -445,7 +451,7 @@ fn decoded_counter_and_checksum_match_on_hardware_and_lavapipe() {
                 let tex = r
                     .import_frame(device, queue, &frame.frame, None)
                     .expect("import");
-                let px = render(device, queue, r, &tex);
+                let px = render(device, queue, r, TARGET, &tex);
                 rendered.push(counter_from_luma(|x, yy| px[((yy * W + x) * 4) as usize]));
             }
         }

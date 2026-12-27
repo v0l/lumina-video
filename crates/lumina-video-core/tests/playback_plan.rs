@@ -127,6 +127,7 @@ fn gpus() -> Vec<GpuCaps> {
                 out.push(GpuCaps {
                     name: format!("gpu norm16={norm16} rgb10={rgb10} side={side}"),
                     texture_format_16bit_norm: norm16,
+                    external_memory_fd: true,
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
                     dmabuf_import: Err("no import".into()),
@@ -1700,7 +1701,14 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
         for dec_bus in buses {
             for gpu_bus in buses {
                 for import in &imports {
-                    for (depth, wide) in [(8u8, false), (8, true), (10, false), (10, true)] {
+                    for (depth, wide, shares) in [
+                        (8u8, false, true),
+                        (8, true, true),
+                        (8, true, false),
+                        (10, false, true),
+                        (10, true, true),
+                        (10, true, false),
+                    ] {
                         cells += 1;
                         let v = sources()
                             .into_iter()
@@ -1715,12 +1723,13 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
                         inputs.gpu.dmabuf_import = import.clone();
                         inputs.gpu.pci_bus_id = gpu_bus.map(str::to_string);
                         inputs.gpu.texture_format_16bit_norm = wide;
-                        let label = format!("{native:?} dec={dec_bus:?} gpu={gpu_bus:?} import={import:?} depth={depth} wide={wide}");
+                        inputs.gpu.external_memory_fd = shares;
+                        let label = format!("{native:?} dec={dec_bus:?} gpu={gpu_bus:?} import={import:?} depth={depth} wide={wide} fd={shares}");
                         let planned = plan(&inputs, &[]);
                         let video = planned.video.clone().expect(&label).expect(&label);
                         let cuda = native.contains(&"CudaDevice");
                         let same = dec_bus.is_some() && dec_bus == gpu_bus;
-                        let bridge = cuda && same && depth == 8;
+                        let bridge = cuda && same && shares && (depth == 8 || wide);
                         let elsewhere = dec_bus.zip(gpu_bus).is_some_and(|(d, g)| d != g);
                         let dmabuf = native.contains(&"DmaBuf")
                             && import.is_ok()
@@ -1744,10 +1753,15 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
                             if cuda {
                                 assert!(why.contains("cuda bridge"), "{label}: {why}");
                             }
-                            if cuda && depth > 8 {
-                                assert!(why.contains("10 bit"), "{label}: {why}");
+                            if cuda && depth > 8 && !wide {
+                                assert!(why.contains("16 bit normalised"), "{label}: {why}");
                             } else if cuda && !same {
                                 assert!(why.contains("refused"), "{label}: {why}");
+                            } else if cuda && !shares {
+                                assert!(
+                                    why.contains("VULKAN_EXTERNAL_MEMORY_FD"),
+                                    "{label}: {why}"
+                                );
                             }
                         } else {
                             assert!(frames_reason.is_none(), "{label}: {frames_reason:?}");
@@ -1757,7 +1771,7 @@ fn every_cuda_bridge_cell_plans_a_route_and_names_why_the_bridge_was_not_taken()
             }
         }
     }
-    assert_eq!(cells, 4 * 3 * 3 * 2 * 4);
+    assert_eq!(cells, 4 * 3 * 3 * 2 * 6);
 }
 
 fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> PlaybackInputs {

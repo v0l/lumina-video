@@ -697,6 +697,22 @@ pub struct CudaSurface {
     pub frame: hwmedia::VideoFrame,
 }
 
+#[cfg(all(target_os = "linux", feature = "hwmedia"))]
+impl CudaSurface {
+    pub fn format(&self) -> PixelFormat {
+        match &self.frame.data {
+            hwmedia::FrameData::Native(native)
+                if native
+                    .cuda()
+                    .is_some_and(|c| c.format == hwmedia::PixelFormat::P010) =>
+            {
+                PixelFormat::P010
+            }
+            _ => PixelFormat::Nv12,
+        }
+    }
+}
+
 /// Represents the current state of video playback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoState {
@@ -940,7 +956,7 @@ impl DecodedFrame {
             #[cfg(target_os = "linux")]
             DecodedFrame::Linux(surface) => surface.format,
             #[cfg(all(target_os = "linux", feature = "hwmedia"))]
-            DecodedFrame::Cuda(_) => PixelFormat::Nv12,
+            DecodedFrame::Cuda(surface) => surface.format(),
         }
     }
 
@@ -1547,6 +1563,30 @@ impl Default for VideoPlayerHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    #[test]
+    fn a_cuda_frame_reports_the_format_the_decoder_gave_it() {
+        for (native, format) in [
+            (hwmedia::PixelFormat::Nv12, PixelFormat::Nv12),
+            (hwmedia::PixelFormat::P010, PixelFormat::P010),
+        ] {
+            let device =
+                hwmedia::CudaDeviceFrame::new(0x1000, 512, native, Vec::new(), Box::new(()));
+            let frame = DecodedFrame::Cuda(CudaSurface {
+                frame: hwmedia::VideoFrame {
+                    width: 64,
+                    height: 32,
+                    pts_us: 0,
+                    duration_us: None,
+                    color: Default::default(),
+                    hdr: None,
+                    data: hwmedia::FrameData::Native(hwmedia::NativeFrame::cuda_device(device)),
+                },
+            });
+            assert_eq!(frame.format(), format);
+        }
+    }
 
     #[test]
     fn test_video_state_position() {
