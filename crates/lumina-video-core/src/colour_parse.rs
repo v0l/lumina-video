@@ -482,7 +482,7 @@ pub struct StreamColourTags<'a> {
 fn rational(d: &[u8], at: usize) -> Option<f32> {
     let num = i32::from_ne_bytes(d.get(at..at + 4)?.try_into().ok()?);
     let den = i32::from_ne_bytes(d.get(at + 4..at + 8)?.try_into().ok()?);
-    (den != 0).then(|| num as f32 / den as f32)
+    (den != 0).then_some(num as f32 / den as f32)
 }
 
 pub fn parse_ffmpeg_mastering(d: &[u8]) -> Result<MasteringDisplay, ParseError> {

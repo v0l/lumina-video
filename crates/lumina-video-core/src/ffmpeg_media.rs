@@ -167,7 +167,7 @@ fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
         width,
         height,
         frame_rate: (fps.is_finite() && fps > 0.0).then_some(fps),
-        pixel_aspect_ratio: (sar.num > 0 && sar.den > 0).then(|| sar.num as f32 / sar.den as f32),
+        pixel_aspect_ratio: (sar.num > 0 && sar.den > 0).then_some(sar.num as f32 / sar.den as f32),
         channels,
         sample_rate,
         bit_rate: params.bit_rate().max(0) as u64,

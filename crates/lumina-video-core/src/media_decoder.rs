@@ -18,6 +18,7 @@ use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
     Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant, VariantSwitch,
 };
+#[cfg(not(target_arch = "wasm32"))]
 use crate::playback_plan::DecoderCaps;
 use crate::read_ahead::ReadAhead;
 use crate::video::{HwAccelType, VideoDecoderBackend, VideoError, VideoFrame, VideoMetadata};
@@ -94,6 +95,39 @@ pub fn stream_params(stream: &StreamInfo) -> StreamParams {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn provider_name(
+    provider: &dyn VideoDecoderProvider,
+    stream: &StreamInfo,
+    hardware: bool,
+) -> String {
+    provider_caps(provider, stream, hardware).name
+}
+
+fn open_software(
+    providers: &MediaProviders,
+    video: &StreamInfo,
+    options: DecoderOptions,
+    reason: DecodePathReason,
+) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
+    let software = providers.software_video.as_ref();
+    let decoder = software.open(video, options).map_err(video_error)?;
+    let name = provider_name(software, video, false);
+    Ok((decoder, DecodePathInfo::software(reason).named(name)))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn provider_name(
+    provider: &dyn VideoDecoderProvider,
+    stream: &StreamInfo,
+    _hardware: bool,
+) -> String {
+    provider
+        .hardware_label(stream)
+        .unwrap_or_else(|| provider.name().to_string())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn provider_caps(
     provider: &dyn VideoDecoderProvider,
     stream: &StreamInfo,
@@ -658,6 +692,7 @@ impl MediaVideoDecoder {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn pick_decoder(
         providers: &MediaProviders,
         video: &StreamInfo,
@@ -772,10 +807,22 @@ impl MediaVideoDecoder {
             ));
         }
         tracing::info!("software decode path: {reason:?}");
-        let software = providers.software_video.as_ref();
-        let decoder = software.open(video, options).map_err(video_error)?;
-        let name = provider_caps(software, video, false).name;
-        Ok((decoder, DecodePathInfo::software(reason).named(name)))
+        open_software(providers, video, options, reason)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn pick_decoder(
+        providers: &MediaProviders,
+        video: &StreamInfo,
+        _url: &str,
+        hardware_disabled: bool,
+    ) -> Result<(Box<dyn VideoDecode>, DecodePathInfo), VideoError> {
+        let reason = if hardware_disabled {
+            DecodePathReason::HardwareDisabledByHost
+        } else {
+            DecodePathReason::CapabilityQuery("decoder ranking is not compiled on wasm32".into())
+        };
+        open_software(providers, video, decoder_options(), reason)
     }
 
     fn selected_subtitle_stream(&self) -> Option<usize> {
@@ -1305,9 +1352,11 @@ impl MediaVideoDecoder {
             path: crate::decode_path::DecodePath::Software,
             reason: DecodePathReason::HardwareFailedDuringPlayback(why),
             switched_at: resume,
-            decoder: Some(
-                provider_caps(self.providers.software_video.as_ref(), &self.video, false).name,
-            ),
+            decoder: Some(provider_name(
+                self.providers.software_video.as_ref(),
+                &self.video,
+                false,
+            )),
         };
         self.path_handle.set(self.path.clone());
         Ok(())

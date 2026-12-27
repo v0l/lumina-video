@@ -591,16 +591,18 @@ pub fn options_for(need: &StreamNeed) -> DecodeOptions {
                 (d, caps)
             })
             .collect();
-        let mut options = options_from(need, hardware, &crate::capabilities::software_decoders());
+        let options = options_from(need, hardware, &crate::capabilities::software_decoders());
         #[cfg(target_os = "linux")]
-        {
+        let options = {
+            let mut options = options;
             options.devices = physical_reports(
                 crate::gpu_memory::cuda_devices(),
                 crate::gpu_memory::visible_indices(
                     std::env::var("CUDA_VISIBLE_DEVICES").ok().as_deref(),
                 ),
             );
-        }
+            options
+        };
         options
     }
     #[cfg(not(all(feature = "hwmedia", ffmpeg_backend)))]

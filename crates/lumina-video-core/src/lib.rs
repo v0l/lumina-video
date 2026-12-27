@@ -162,6 +162,7 @@ pub mod frame_order;
 pub mod frame_queue;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_scheduler;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod handle_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;

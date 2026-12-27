@@ -429,6 +429,7 @@ pub trait VideoDecoderProvider: Send + Sync {
     fn frame_route_note(&self, _stream: &StreamInfo) -> Option<String> {
         None
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn decoder_caps(&self, _stream: &StreamInfo) -> Option<crate::playback_plan::DecoderCaps> {
         None
     }
@@ -465,7 +466,9 @@ pub struct MediaProviders {
     pub software_video: Arc<dyn VideoDecoderProvider>,
     pub audio: Arc<dyn AudioDecoderProvider>,
     pub subtitle: Arc<dyn SubtitleDecoderProvider>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub decoder_override: Option<crate::playback_plan::DecoderOverride>,
+    #[cfg(not(target_arch = "wasm32"))]
     pub gpu: Option<crate::playback_plan::GpuCaps>,
 }
 

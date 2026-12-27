@@ -184,6 +184,7 @@ impl Heard {
 fn start_after_prepare_opens_nothing_and_the_first_sound_callback_follows_start() {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let Some(track) = long_track() else { return };
+    #[cfg(target_os = "linux")]
     let threads_before = null_output_threads();
     let thread = prepare(&track.url);
     let heard = listen(&thread);
