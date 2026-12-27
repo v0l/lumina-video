@@ -568,6 +568,7 @@ static DECODE_RATES: std::sync::Mutex<Vec<(String, SoftwareDecodeRate)>> =
     std::sync::Mutex::new(Vec::new());
 
 fn decode_key(url: &str, stream: &crate::media_backend::StreamInfo) -> String {
+    let url = url.split('#').next().unwrap_or(url);
     format!(
         "{url}|{}|{}x{}|{}",
         stream.codec,

@@ -3340,6 +3340,28 @@ mod tests {
     }
 
     #[test]
+    fn a_decode_rate_is_found_again_under_the_address_the_player_opens() {
+        let stream = video(0, 1081);
+        let rate = crate::capabilities::SoftwareDecodeRate {
+            ms_per_frame: 7.0,
+            spread_ms: 1.0,
+            source: "test".into(),
+        };
+        let url = "http://h/kept/master.m3u8";
+        crate::capabilities::remember_decode_rate(url, &stream, rate.clone());
+        for opened in [
+            format!("{url}#master;base64,I0VYVE0zVQo="),
+            format!("{url}#master;base64,I0VYVE0zVQo=#height=720"),
+        ] {
+            assert_eq!(
+                crate::capabilities::decode_rate(&opened, &stream),
+                Some(rate.clone()),
+                "{opened}"
+            );
+        }
+    }
+
+    #[test]
     fn a_decode_rate_measured_for_a_source_ranks_the_next_open_of_that_source_only() {
         let unmeasured = RouteRates {
             software_decode: None,
