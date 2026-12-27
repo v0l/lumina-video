@@ -76,6 +76,13 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
         detile_ms_per_megapixel: None,
+        detile_spread_ms_per_megapixel: None,
+        upload_8bit_ms_per_megapixel: None,
+        upload_8bit_spread_ms_per_megapixel: None,
+        upload_10bit_ms_per_megapixel: None,
+        upload_10bit_spread_ms_per_megapixel: None,
+        draw_ms_per_megapixel: None,
+        draw_spread_ms_per_megapixel: None,
         pci_bus_id: pci_bus_id(&adapter.get_info().device_pci_bus_id),
     }
 }
@@ -92,7 +99,7 @@ pub fn pci_bus_id(text: &str) -> Option<String> {
 }
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
-pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64, String> {
+pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(f64, f64), String> {
     use hwmedia::sand::SandLayout;
     use hwmedia::wgpu_import::sand::{SandDetile, WideSamples};
     let side = device.limits().max_texture_dimension_2d / MEASURE_SIDE_DIVISOR;
@@ -101,18 +108,36 @@ pub fn measure_detile(device: &wgpu::Device, queue: &wgpu::Queue) -> Result<f64,
         col_height: side as usize,
     };
     let pass = SandDetile::new(device).map_err(|e| e.to_string())?;
-    let took = pass
-        .measure(
-            device,
-            queue,
-            layout,
-            side,
-            side,
-            WideSamples::for_device(device),
-        )
-        .map_err(|e| e.to_string())?;
     let megapixels = f64::from(side) * f64::from(side) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
-    Ok(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels)
+    let mut samples = Vec::new();
+    for _ in 0..MEASURE_REPEATS {
+        let took = pass
+            .measure(
+                device,
+                queue,
+                layout,
+                side,
+                side,
+                WideSamples::for_device(device),
+            )
+            .map_err(|e| e.to_string())?;
+        samples.push(took.as_secs_f64() * MEASURE_MS_PER_SECOND / megapixels);
+    }
+    Ok(rate_and_range(&samples))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn rate_and_range(samples: &[f64]) -> (f64, f64) {
+    let rate = samples.iter().sum::<f64>() / samples.len() as f64;
+    let high = samples.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
+    let low = samples.iter().fold(f64::INFINITY, |m, v| m.min(*v));
+    (rate, high - low)
 }
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
@@ -122,12 +147,17 @@ pub fn gpu_caps_measured(
     queue: &wgpu::Queue,
 ) -> crate::playback_plan::GpuCaps {
     let mut caps = gpu_caps(adapter, device);
-    if caps.dmabuf_import.is_ok() {
+    merge_cached_rates(&mut caps);
+    if caps.dmabuf_import.is_ok() && caps.detile_ms_per_megapixel.is_none() {
         match measure_detile(device, queue) {
-            Ok(rate) => caps.detile_ms_per_megapixel = Some(rate),
+            Ok((rate, spread)) => {
+                caps.detile_ms_per_megapixel = Some(rate);
+                caps.detile_spread_ms_per_megapixel = Some(spread);
+            }
             Err(why) => tracing::warn!("de-tile cost not measured: {why}"),
         }
     }
+    remember_rates(&caps);
     caps
 }
 
@@ -143,15 +173,229 @@ pub fn gpu_caps_measured(
     device: &wgpu::Device,
     _queue: &wgpu::Queue,
 ) -> crate::playback_plan::GpuCaps {
-    gpu_caps(adapter, device)
+    let mut caps = gpu_caps(adapter, device);
+    merge_cached_rates(&mut caps);
+    caps
 }
 
-#[cfg(all(target_os = "linux", feature = "hwmedia"))]
-const MEASURE_SIDE_DIVISOR: u32 = 4;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+static MEASURED_RATES: std::sync::Mutex<Vec<(String, crate::playback_plan::GpuCaps)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn rate_key(gpu: &crate::playback_plan::GpuCaps) -> String {
+    format!("{}|{}", gpu.name, gpu.pci_bus_id.as_deref().unwrap_or(""))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn merge_cached_rates(gpu: &mut crate::playback_plan::GpuCaps) {
+    let key = rate_key(gpu);
+    let cached = MEASURED_RATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, g)| g.clone());
+    let Some(from) = cached else { return };
+    let pairs = [
+        (
+            &from.detile_ms_per_megapixel,
+            &mut gpu.detile_ms_per_megapixel,
+        ),
+        (
+            &from.detile_spread_ms_per_megapixel,
+            &mut gpu.detile_spread_ms_per_megapixel,
+        ),
+        (
+            &from.upload_8bit_ms_per_megapixel,
+            &mut gpu.upload_8bit_ms_per_megapixel,
+        ),
+        (
+            &from.upload_8bit_spread_ms_per_megapixel,
+            &mut gpu.upload_8bit_spread_ms_per_megapixel,
+        ),
+        (
+            &from.upload_10bit_ms_per_megapixel,
+            &mut gpu.upload_10bit_ms_per_megapixel,
+        ),
+        (
+            &from.upload_10bit_spread_ms_per_megapixel,
+            &mut gpu.upload_10bit_spread_ms_per_megapixel,
+        ),
+        (&from.draw_ms_per_megapixel, &mut gpu.draw_ms_per_megapixel),
+        (
+            &from.draw_spread_ms_per_megapixel,
+            &mut gpu.draw_spread_ms_per_megapixel,
+        ),
+    ];
+    for (value, slot) in pairs {
+        if let Some(v) = value {
+            *slot = Some(*v);
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn remember_rates(gpu: &crate::playback_plan::GpuCaps) {
+    let key = rate_key(gpu);
+    let mut cache = MEASURED_RATES.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, entry)) => *entry = gpu.clone(),
+        None => cache.push((key, gpu.clone())),
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 const MEASURE_BIT_DEPTH: u8 = 10;
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 const MEASURE_MS_PER_SECOND: f64 = 1000.0;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+const MEASURE_REPEATS: usize = 3;
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+const MEASURE_SIDE_DIVISOR: u32 = 4;
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+fn sample_rate(
+    device: &wgpu::Device,
+    mut run: impl FnMut() -> Result<f64, crate::gpu_video::GpuVideoError>,
+) -> Result<(f64, f64), String> {
+    let mut samples = Vec::new();
+    for _ in 0..MEASURE_REPEATS {
+        let memory = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let sample = run();
+        let refused = [validation, memory]
+            .into_iter()
+            .filter_map(|scope| pollster::block_on(scope.pop()))
+            .last();
+        if let Some(error) = refused {
+            return Err(format!("the GPU refused the sample: {error}"));
+        }
+        samples.push(sample.map_err(|e| e.to_string())?);
+    }
+    Ok(rate_and_range(&samples))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "android",
+    target_os = "ios"
+))]
+pub fn measure_route_rates(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    gpu: &mut crate::playback_plan::GpuCaps,
+    colour: Option<&crate::colour::ColourInfo>,
+    display: &crate::colour::DisplayCaps,
+) {
+    use crate::gpu_video::VideoRenderer;
+    use crate::video::PixelFormat;
+    merge_cached_rates(gpu);
+    if gpu.upload_8bit_ms_per_megapixel.is_some()
+        && gpu.upload_10bit_ms_per_megapixel.is_some()
+        && gpu.draw_ms_per_megapixel.is_some()
+    {
+        return;
+    }
+    let renderer = match VideoRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("route stage costs not measured: {e}");
+            return;
+        }
+    };
+    if let Some(params) =
+        colour.and_then(|c| crate::gpu_video::ColorParams::from_colour(c, display).ok())
+    {
+        renderer.set_color_params(queue, params);
+    }
+    let side = device.limits().max_texture_dimension_2d / MEASURE_SIDE_DIVISOR;
+    let megapixels = f64::from(side) * f64::from(side) / crate::playback_plan::PIXELS_PER_MEGAPIXEL;
+    if megapixels <= 0.0 {
+        return;
+    }
+    let upload = |format| {
+        sample_rate(device, || {
+            renderer.measure_upload_ms(device, queue, side, side, format)
+        })
+    };
+    match upload(PixelFormat::Nv12) {
+        Ok((ms, range)) => {
+            gpu.upload_8bit_ms_per_megapixel = Some(ms / megapixels);
+            gpu.upload_8bit_spread_ms_per_megapixel = Some(range / megapixels);
+        }
+        Err(why) => tracing::warn!("8 bit upload cost not measured: {why}"),
+    }
+    match upload(PixelFormat::P010) {
+        Ok((ms, range)) => {
+            gpu.upload_10bit_ms_per_megapixel = Some(ms / megapixels);
+            gpu.upload_10bit_spread_ms_per_megapixel = Some(range / megapixels);
+        }
+        Err(why) => tracing::warn!("10 bit upload cost not measured: {why}"),
+    }
+    match sample_rate(device, || {
+        renderer.measure_draw_ms(
+            device,
+            queue,
+            side,
+            side,
+            PixelFormat::P010,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }) {
+        Ok((ms, range)) => {
+            gpu.draw_ms_per_megapixel = Some(ms / megapixels);
+            gpu.draw_spread_ms_per_megapixel = Some(range / megapixels);
+        }
+        Err(why) => tracing::warn!("draw cost not measured: {why}"),
+    }
+    remember_rates(gpu);
+}
 
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
@@ -290,6 +534,52 @@ pub fn opened_gpu() -> Option<crate::playback_plan::GpuCaps> {
     OPENED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoftwareDecodeRate {
+    pub ms_per_frame: f64,
+    pub spread_ms: f64,
+    pub source: String,
+}
+
+static DECODE_RATES: std::sync::Mutex<Vec<(String, SoftwareDecodeRate)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn decode_key(url: &str, stream: &crate::media_backend::StreamInfo) -> String {
+    format!(
+        "{url}|{}|{}x{}|{}",
+        stream.codec,
+        stream.width,
+        stream.height,
+        stream.bit_depth.unwrap_or(8)
+    )
+}
+
+pub fn remember_decode_rate(
+    url: &str,
+    stream: &crate::media_backend::StreamInfo,
+    rate: SoftwareDecodeRate,
+) {
+    let key = decode_key(url, stream);
+    let mut cache = DECODE_RATES.lock().unwrap_or_else(|e| e.into_inner());
+    match cache.iter_mut().find(|(k, _)| *k == key) {
+        Some((_, entry)) => *entry = rate,
+        None => cache.push((key, rate)),
+    }
+}
+
+pub fn decode_rate(
+    url: &str,
+    stream: &crate::media_backend::StreamInfo,
+) -> Option<SoftwareDecodeRate> {
+    let key = decode_key(url, stream);
+    DECODE_RATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, rate)| rate.clone())
+}
+
 pub fn ten_bit_native() -> bool {
     opened_gpu().is_none_or(|g| g.texture_format_16bit_norm)
 }
@@ -345,6 +635,10 @@ pub fn hardware_decoders(caps: &hwmedia::Capabilities) -> Vec<DecoderCaps> {
                 .as_ref()
                 .and_then(|d| d.pci_bus_id.as_deref())
                 .and_then(pci_bus_id),
+            decode_ms_per_frame: None,
+            decode_spread_ms: None,
+            decode_source: None,
+            cpu_share: Some(crate::playback_plan::HARDWARE_DECODE_CPU_SHARE),
         })
         .collect()
 }
@@ -365,11 +659,13 @@ pub fn decoders_not_offered(
                 "hwmedia lists it as {:?}, only verified hardware is offered",
                 e.implementation
             ),
+            cost: None,
         });
     let missing = absent.iter().map(|e| crate::playback_plan::Rejected {
         stage: "decoder",
         option: "hwmedia backend".into(),
         reason: e.message.clone(),
+        cost: None,
     });
     entries.chain(missing).collect()
 }
@@ -400,47 +696,76 @@ pub fn hwmedia_backend_report() -> (hwmedia::Capabilities, Vec<hwmedia::Error>) 
 }
 
 #[cfg(ffmpeg_backend)]
-pub fn software_decoders() -> Vec<DecoderCaps> {
+const SOFTWARE_CODECS: [(&str, ffmpeg_next::codec::Id); 6] = [
+    ("h264", ffmpeg_next::codec::Id::H264),
+    ("hevc", ffmpeg_next::codec::Id::HEVC),
+    ("av1", ffmpeg_next::codec::Id::AV1),
+    ("vp8", ffmpeg_next::codec::Id::VP8),
+    ("vp9", ffmpeg_next::codec::Id::VP9),
+    ("mpeg2", ffmpeg_next::codec::Id::MPEG2VIDEO),
+];
+
+#[cfg(ffmpeg_backend)]
+fn software_codec_name(codec: &str) -> String {
+    match codec.to_lowercase().as_str() {
+        "avc" => "h264".into(),
+        "h265" => "hevc".into(),
+        "mpeg2video" => "mpeg2".into(),
+        other => other.to_string(),
+    }
+}
+
+#[cfg(ffmpeg_backend)]
+fn software_decoder_for(name: &str) -> Option<DecoderCaps> {
     use ffmpeg_next as ffmpeg;
-    let ids = [
-        ("h264", ffmpeg::codec::Id::H264),
-        ("hevc", ffmpeg::codec::Id::HEVC),
-        ("av1", ffmpeg::codec::Id::AV1),
-        ("vp8", ffmpeg::codec::Id::VP8),
-        ("vp9", ffmpeg::codec::Id::VP9),
-        ("mpeg2", ffmpeg::codec::Id::MPEG2VIDEO),
-    ];
-    ids.into_iter()
-        .filter_map(|(name, id)| {
-            let codec = ffmpeg::decoder::find(id)?;
-            let mut depths: Vec<u8> = codec
-                .video()
-                .ok()
-                .and_then(|v| v.formats())
-                .map(|formats| {
-                    formats
-                        .map(|f| {
-                            f.descriptor()
-                                .map(|d| depth_of_format_name(d.name()))
-                                .unwrap_or(8)
-                        })
-                        .collect()
+    let (name, id) = SOFTWARE_CODECS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .copied()?;
+    let codec = ffmpeg::decoder::find(id)?;
+    let mut depths: Vec<u8> = codec
+        .video()
+        .ok()
+        .and_then(|v| v.formats())
+        .map(|formats| {
+            formats
+                .map(|f| {
+                    f.descriptor()
+                        .map(|d| depth_of_format_name(d.name()))
+                        .unwrap_or(8)
                 })
-                .unwrap_or_default();
-            depths.sort_unstable();
-            depths.dedup();
-            Some(DecoderCaps {
-                name: format!("software {name}"),
-                hardware: false,
-                codec: name.to_string(),
-                max_width: UNBOUNDED,
-                max_height: UNBOUNDED,
-                bit_depths: depths,
-                native: Vec::new(),
-                pci_bus_id: None,
-            })
+                .collect()
         })
+        .unwrap_or_default();
+    depths.sort_unstable();
+    depths.dedup();
+    Some(DecoderCaps {
+        name: format!("software {name}"),
+        hardware: false,
+        codec: name.to_string(),
+        max_width: UNBOUNDED,
+        max_height: UNBOUNDED,
+        bit_depths: depths,
+        native: Vec::new(),
+        pci_bus_id: None,
+        decode_ms_per_frame: None,
+        decode_spread_ms: None,
+        decode_source: None,
+        cpu_share: crate::media_decoder::decoder_cpu_share(),
+    })
+}
+
+#[cfg(ffmpeg_backend)]
+pub fn software_decoders() -> Vec<DecoderCaps> {
+    SOFTWARE_CODECS
+        .iter()
+        .filter_map(|(name, _)| software_decoder_for(name))
         .collect()
+}
+
+#[cfg(ffmpeg_backend)]
+pub fn software_decoder_caps(codec: &str) -> Option<DecoderCaps> {
+    software_decoder_for(&software_codec_name(codec))
 }
 
 pub fn depth_of_format_name(name: &str) -> u8 {
@@ -572,6 +897,13 @@ mod tests {
                     Err("scripted refusal".into())
                 },
                 detile_ms_per_megapixel: None,
+                detile_spread_ms_per_megapixel: None,
+                upload_8bit_ms_per_megapixel: None,
+                upload_8bit_spread_ms_per_megapixel: None,
+                upload_10bit_ms_per_megapixel: None,
+                upload_10bit_spread_ms_per_megapixel: None,
+                draw_ms_per_megapixel: None,
+                draw_spread_ms_per_megapixel: None,
                 pci_bus_id: None,
             },
             display: DisplayModes {
@@ -594,6 +926,7 @@ mod tests {
             deinterlacer: Default::default(),
             passthrough_routes: vec![],
             player_output: None,
+            decoder_override: None,
         }
     }
 
@@ -710,6 +1043,36 @@ mod tests {
             }
         }
         assert_eq!(cells, 3 * 2 * 2 * 2 * 2 * 3);
+    }
+
+    fn measured(name: &str, rate: Option<f64>) -> crate::playback_plan::GpuCaps {
+        crate::playback_plan::GpuCaps {
+            name: name.into(),
+            detile_ms_per_megapixel: rate,
+            detile_spread_ms_per_megapixel: rate,
+            upload_8bit_ms_per_megapixel: rate,
+            upload_8bit_spread_ms_per_megapixel: rate,
+            upload_10bit_ms_per_megapixel: rate,
+            upload_10bit_spread_ms_per_megapixel: rate,
+            draw_ms_per_megapixel: rate,
+            draw_spread_ms_per_megapixel: rate,
+            ..crate::playback_plan::GpuCaps::unread()
+        }
+    }
+
+    #[test]
+    fn rates_measured_on_a_gpu_are_reused_for_that_gpu_and_no_other() {
+        let first = measured("cache test gpu one", Some(1.5));
+        remember_rates(&first);
+        let mut again = measured("cache test gpu one", None);
+        merge_cached_rates(&mut again);
+        assert_eq!(again, first);
+        let mut other = measured("cache test gpu two", None);
+        merge_cached_rates(&mut other);
+        assert_eq!(other, measured("cache test gpu two", None));
+        let mut fresher = measured("cache test gpu one", Some(2.5));
+        merge_cached_rates(&mut fresher);
+        assert_eq!(fresher, first);
     }
 
     #[cfg(ffmpeg_backend)]

@@ -27,10 +27,111 @@ pub struct GpuCaps {
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
     pub detile_ms_per_megapixel: Option<f64>,
+    pub detile_spread_ms_per_megapixel: Option<f64>,
+    pub upload_8bit_ms_per_megapixel: Option<f64>,
+    pub upload_8bit_spread_ms_per_megapixel: Option<f64>,
+    pub upload_10bit_ms_per_megapixel: Option<f64>,
+    pub upload_10bit_spread_ms_per_megapixel: Option<f64>,
+    pub draw_ms_per_megapixel: Option<f64>,
+    pub draw_spread_ms_per_megapixel: Option<f64>,
     pub pci_bus_id: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl GpuCaps {
+    pub fn unread() -> GpuCaps {
+        GpuCaps {
+            name: String::new(),
+            texture_format_16bit_norm: false,
+            rgb10a2_surface: false,
+            max_texture_dimension: 0,
+            dmabuf_import: Err("no GPU has been opened yet".into()),
+            detile_ms_per_megapixel: None,
+            detile_spread_ms_per_megapixel: None,
+            upload_8bit_ms_per_megapixel: None,
+            upload_8bit_spread_ms_per_megapixel: None,
+            upload_10bit_ms_per_megapixel: None,
+            upload_10bit_spread_ms_per_megapixel: None,
+            draw_ms_per_megapixel: None,
+            draw_spread_ms_per_megapixel: None,
+            pci_bus_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StageName {
+    Decode,
+    Upload,
+    Detile,
+    Draw,
+}
+
+impl StageName {
+    pub fn label(self) -> &'static str {
+        match self {
+            StageName::Decode => "decode",
+            StageName::Upload => "upload",
+            StageName::Detile => "de-tile",
+            StageName::Draw => "draw",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageCost {
+    pub name: StageName,
+    pub ms_per_frame: f64,
+    pub spread_ms: f64,
+    pub source: String,
+}
+
+impl StageCost {
+    pub fn text(&self) -> String {
+        format!(
+            "{} {:.1} ms per frame (\u{00b1}{:.1}), {}",
+            self.name.label(),
+            self.ms_per_frame,
+            self.spread_ms,
+            self.source
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouteCost {
+    pub stages: Vec<StageCost>,
+    pub cpu_share: Option<f64>,
+}
+
+impl RouteCost {
+    pub fn ms_per_frame(&self) -> f64 {
+        self.stages.iter().map(|s| s.ms_per_frame).sum()
+    }
+
+    pub fn spread_ms(&self) -> f64 {
+        self.stages.iter().map(|s| s.spread_ms).sum()
+    }
+
+    pub fn text(&self) -> String {
+        let stages: Vec<String> = self.stages.iter().map(|s| s.text()).collect();
+        format!(
+            "{:.1} ms per frame (\u{00b1}{:.1}): {}{}",
+            self.ms_per_frame(),
+            self.spread_ms(),
+            stages.join(" + "),
+            self.cpu_text()
+        )
+    }
+
+    pub fn cpu_text(&self) -> String {
+        match self.cpu_share {
+            Some(share) => format!(", holds {:.0}% of the cores", share * 100.0),
+            None => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct DecoderCaps {
     pub name: String,
     pub hardware: bool,
@@ -40,6 +141,10 @@ pub struct DecoderCaps {
     pub bit_depths: Vec<u8>,
     pub native: Vec<String>,
     pub pci_bus_id: Option<String>,
+    pub decode_ms_per_frame: Option<f64>,
+    pub decode_spread_ms: Option<f64>,
+    pub decode_source: Option<String>,
+    pub cpu_share: Option<f64>,
 }
 
 pub const DMABUF: &str = "DmaBuf";
@@ -47,30 +152,133 @@ pub const CUDA_DEVICE: &str = "CudaDevice";
 pub const CUDA_BRIDGE_BIT_DEPTH: u8 = 10;
 
 pub const PIXELS_PER_MEGAPIXEL: f64 = 1_000_000.0;
-const MS_PER_SECOND: f64 = 1000.0;
+pub const MS_PER_SECOND: f64 = 1000.0;
+pub const HARDWARE_DECODE_CPU_SHARE: f64 = 0.0;
 
-pub fn detile_refusal(
-    decoder: &DecoderCaps,
+fn megapixels(width: u32, height: u32) -> f64 {
+    f64::from(width) * f64::from(height) / PIXELS_PER_MEGAPIXEL
+}
+
+fn stage(
+    name: StageName,
+    rate: Option<f64>,
+    spread: Option<f64>,
     width: u32,
     height: u32,
-    frame_rate: f32,
-    gpu: &GpuCaps,
-) -> Option<String> {
-    if !decoder.native.iter().any(|k| k == DMABUF) || gpu.dmabuf_import.is_err() {
-        return None;
-    }
-    let rate = gpu.detile_ms_per_megapixel?;
-    if frame_rate <= 0.0 {
-        return None;
-    }
-    let cost = rate * f64::from(width) * f64::from(height) / PIXELS_PER_MEGAPIXEL;
-    let budget = MS_PER_SECOND / f64::from(frame_rate);
-    (cost > budget).then(|| {
+    source: impl FnOnce() -> String,
+) -> Option<StageCost> {
+    let rate = rate?;
+    let mp = megapixels(width, height);
+    Some(StageCost {
+        name,
+        ms_per_frame: rate * mp,
+        spread_ms: spread.unwrap_or(0.0) * mp,
+        source: source(),
+    })
+}
+
+fn decode_stage(decoder: &DecoderCaps) -> Option<StageCost> {
+    let ms_per_frame = decoder.decode_ms_per_frame?;
+    Some(StageCost {
+        name: StageName::Decode,
+        ms_per_frame,
+        spread_ms: decoder.decode_spread_ms.unwrap_or(0.0),
+        source: decoder
+            .decode_source
+            .clone()
+            .unwrap_or_else(|| format!("{} decode", decoder.name)),
+    })
+}
+
+fn gpu_upload_stage(gpu: &GpuCaps, width: u32, height: u32, depth: u8) -> Option<StageCost> {
+    let (rate, spread, bits) = if depth <= 8 {
+        (
+            gpu.upload_8bit_ms_per_megapixel,
+            gpu.upload_8bit_spread_ms_per_megapixel,
+            "8 bit",
+        )
+    } else {
+        (
+            gpu.upload_10bit_ms_per_megapixel,
+            gpu.upload_10bit_spread_ms_per_megapixel,
+            "10 bit",
+        )
+    };
+    stage(StageName::Upload, rate, spread, width, height, || {
         format!(
-            "de-tiling {width}x{height} frames takes {cost:.1} ms on {}, longer than the {budget:.1} ms frame interval",
+            "uploading {width}x{height} {bits} planes at {:.3} ms per megapixel on {}, measured on this GPU",
+            rate.unwrap_or_default(),
             gpu.name
         )
     })
+}
+
+fn gpu_detile_stage(gpu: &GpuCaps, width: u32, height: u32) -> Option<StageCost> {
+    stage(
+        StageName::Detile,
+        gpu.detile_ms_per_megapixel,
+        gpu.detile_spread_ms_per_megapixel,
+        width,
+        height,
+        || {
+            format!(
+                "de-tiling {width}x{height} frames at {:.3} ms per megapixel on {}, measured on this GPU",
+                gpu.detile_ms_per_megapixel.unwrap_or_default(),
+                gpu.name
+            )
+        },
+    )
+}
+
+fn gpu_draw_stage(gpu: &GpuCaps, width: u32, height: u32) -> Option<StageCost> {
+    stage(
+        StageName::Draw,
+        gpu.draw_ms_per_megapixel,
+        gpu.draw_spread_ms_per_megapixel,
+        width,
+        height,
+        || {
+            format!(
+                "drawing {width}x{height} frames at {:.3} ms per megapixel on {}, measured on this GPU",
+                gpu.draw_ms_per_megapixel.unwrap_or_default(),
+                gpu.name
+            )
+        },
+    )
+}
+
+pub fn candidate_cost(
+    decoder: &DecoderCaps,
+    width: u32,
+    height: u32,
+    depth: u8,
+    gpu: &GpuCaps,
+) -> Option<RouteCost> {
+    let mut stages = Vec::new();
+    if decoder.hardware {
+        match frame_route(decoder, gpu, depth).ok()? {
+            FrameRoute::DmaBuf => stages.push(gpu_detile_stage(gpu, width, height)?),
+            FrameRoute::CudaBridge => {}
+            FrameRoute::CpuCopy => return None,
+        }
+    } else {
+        stages.push(decode_stage(decoder)?);
+        stages.push(gpu_upload_stage(gpu, width, height, depth)?);
+    }
+    if let Some(draw) = gpu_draw_stage(gpu, width, height) {
+        stages.push(draw);
+    }
+    if stages.is_empty() {
+        return None;
+    }
+    Some(RouteCost {
+        stages,
+        cpu_share: decoder.cpu_share,
+    })
+}
+
+pub fn frame_interval_ms(frame_rate: f32) -> Option<f64> {
+    (frame_rate > 0.0).then(|| MS_PER_SECOND / f64::from(frame_rate))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,10 +395,17 @@ impl DecoderCaps {
         self.bit_depths.is_empty() || self.bit_depths.contains(&depth)
     }
 
-    pub fn refusal_for(&self, codec: &str, depth: u8, width: u32, height: u32) -> Option<String> {
+    pub fn refusal_for(
+        &self,
+        codec: &str,
+        depth: Option<u8>,
+        width: u32,
+        height: u32,
+    ) -> Option<String> {
+        let unsupported_depth = depth.filter(|d| !self.accepts_depth(*d));
         if !self.codec.eq_ignore_ascii_case(codec) {
             Some(format!("decodes {}, source is {codec}", self.codec))
-        } else if !self.accepts_depth(depth) {
+        } else if let Some(depth) = unsupported_depth {
             Some(format!("no {depth} bit support"))
         } else if width > self.max_width || height > self.max_height {
             Some(format!(
@@ -300,6 +515,7 @@ pub struct PlaybackInputs {
     pub deinterlacer: DeinterlaceCaps,
     pub passthrough_routes: Vec<PassthroughRoute>,
     pub player_output: Option<AudioOutputCaps>,
+    pub decoder_override: Option<DecoderOverride>,
 }
 
 pub struct AudioStage<'a> {
@@ -314,6 +530,20 @@ pub struct AudioStage<'a> {
 }
 
 impl PlaybackInputs {
+    pub fn decoder_candidates<'a>(
+        &'a self,
+        removed: &'a [String],
+    ) -> Option<DecoderCandidates<'a>> {
+        let source = self.video.as_ref()?;
+        Some(DecoderCandidates {
+            need: DecoderNeed::of(source),
+            gpu: &self.gpu,
+            decoders: &self.video_decoders,
+            request: self.decoder_override,
+            removed,
+        })
+    }
+
     fn audio_stage(&self) -> AudioStage<'_> {
         AudioStage {
             decoders: &self.audio_decoders,
@@ -334,11 +564,12 @@ pub enum ColourPath {
     TenBitInHalfFloat,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Rejected {
     pub stage: &'static str,
     pub option: String,
     pub reason: String,
+    pub cost: Option<RouteCost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,6 +581,9 @@ pub struct Refusal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct VideoPlan {
     pub decoder: DecoderCaps,
+    pub decoder_cost: Option<RouteCost>,
+    pub decoder_request: Option<DecoderOverride>,
+    pub over_frame_interval_ms: Option<f64>,
     pub frames: FrameRoute,
     pub deinterlace: Deinterlace,
     pub planes: [PlaneFormat; 2],
@@ -392,16 +626,83 @@ impl OptionState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlanOption {
     pub stage: String,
     pub name: String,
     pub state: OptionState,
     pub reason: String,
+    pub cost: Option<RouteCost>,
 }
 
 pub const RANKED_BELOW: &str = "ranked below the chosen route";
 pub const BETTER_DECODER: &str = "a better ranked decoder was chosen";
+pub const COST_UNKNOWN: &str = "unknown";
+pub const SOFTWARE_REQUESTED: &str = "software requested";
+pub const HARDWARE_REQUESTED: &str = "hardware requested";
+pub const HARDWARE_DECODE_OFF: &str = "hardware decode is off for this play";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoderOverride {
+    Software,
+    Hardware,
+    HardwareDisabled,
+}
+
+impl DecoderOverride {
+    pub fn reason(self) -> &'static str {
+        match self {
+            DecoderOverride::Software => SOFTWARE_REQUESTED,
+            DecoderOverride::Hardware => HARDWARE_REQUESTED,
+            DecoderOverride::HardwareDisabled => HARDWARE_DECODE_OFF,
+        }
+    }
+
+    pub fn keeps(self, hardware: bool) -> bool {
+        match self {
+            DecoderOverride::Software | DecoderOverride::HardwareDisabled => !hardware,
+            DecoderOverride::Hardware => hardware,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoderNeed {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub depth: Option<u8>,
+}
+
+pub fn known_depth(bit_depth: Option<u8>) -> Option<u8> {
+    bit_depth.filter(|depth| *depth > 0)
+}
+
+impl DecoderNeed {
+    pub fn of(source: &VideoSource) -> DecoderNeed {
+        DecoderNeed {
+            codec: source.codec.clone(),
+            width: source.width,
+            height: source.height,
+            depth: known_depth(Some(source.colour.bit_depth)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RankedDecoder {
+    pub index: usize,
+    pub decoder: DecoderCaps,
+    pub cost: Option<RouteCost>,
+}
+
+pub struct DecoderCandidates<'a> {
+    pub need: DecoderNeed,
+    pub gpu: &'a GpuCaps,
+    pub decoders: &'a [DecoderCaps],
+    pub request: Option<DecoderOverride>,
+    pub removed: &'a [String],
+}
 
 pub fn audio_route_name(c: &Candidate) -> String {
     format!(
@@ -418,22 +719,45 @@ fn chosen(stage: &str, name: String, reason: String) -> PlanOption {
         name,
         state: OptionState::Chosen,
         reason,
+        cost: None,
     }
+}
+
+fn decoder_option_reason(v: &VideoPlan) -> String {
+    let mut reason = decoder_reason(&v.decoder, v.decoder_cost.as_ref(), v.decoder_request);
+    if let Some(over) = v.over_frame_interval_ms {
+        reason =
+            format!("{reason}, over the frame interval by {over:.1} ms, frames will be dropped");
+    }
+    reason
+}
+
+pub fn decoder_reason(
+    decoder: &DecoderCaps,
+    cost: Option<&RouteCost>,
+    request: Option<DecoderOverride>,
+) -> String {
+    let mut reason = if decoder.hardware {
+        "hardware decoder".to_string()
+    } else {
+        "software decoder".to_string()
+    };
+    if let Some(request) = request {
+        reason = format!("{reason}, {}", request.reason());
+    }
+    if let Some(cost) = cost {
+        reason = format!("{reason}, {}", cost.text());
+    }
+    reason
 }
 
 pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
     let mut out = Vec::new();
     match &plan.video {
         Some(Ok(v)) => {
-            out.push(chosen(
-                "decoder",
-                v.decoder.name.clone(),
-                if v.decoder.hardware {
-                    "hardware decoder".into()
-                } else {
-                    "software decoder".into()
-                },
-            ));
+            let mut option = chosen("decoder", v.decoder.name.clone(), decoder_option_reason(v));
+            option.cost = v.decoder_cost.clone();
+            out.push(option);
             out.push(chosen(
                 "frames",
                 v.frames.display().to_string(),
@@ -468,6 +792,7 @@ pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
             name: "video".into(),
             state: OptionState::Refused,
             reason: r.reason.clone(),
+            cost: None,
         }),
         None => {}
     }
@@ -485,18 +810,23 @@ pub fn options(plan: &PlaybackPlan) -> Vec<PlanOption> {
             name: "audio".into(),
             state: OptionState::Refused,
             reason: r.reason.clone(),
+            cost: None,
         }),
         None => {}
     }
     out.extend(plan.rejected.iter().map(|r| PlanOption {
         stage: r.stage.into(),
         name: r.option.clone(),
-        state: if r.reason == RANKED_BELOW || r.reason.starts_with(BETTER_DECODER) {
+        state: if r.reason == RANKED_BELOW
+            || r.reason.starts_with(RANKED_BELOW)
+            || r.reason.starts_with(BETTER_DECODER)
+        {
             OptionState::Alternative
         } else {
             OptionState::Refused
         },
         reason: r.reason.clone(),
+        cost: r.cost.clone(),
     }));
     out
 }
@@ -534,6 +864,7 @@ fn unknown_peak_from_source(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected
                 stage: "output",
                 option: "display peak luminance".into(),
                 reason: format!("the display reports none, using the source peak {peak} nits so nothing is tone mapped away"),
+                cost: None,
             });
             caps.peak_nits = peak;
         }
@@ -544,6 +875,7 @@ fn unknown_peak_from_source(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected
                 reason:
                     "neither the display nor the source reports a peak, HDR output is not promised"
                         .into(),
+                cost: None,
             });
             return DisplayCaps::sdr();
         }
@@ -560,6 +892,7 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
             stage: "output",
             option: format!("{:?} output", caps.target),
             reason: "the display link carries no more than 8 bits".to_string(),
+            cost: None,
         });
         return DisplayCaps::sdr();
     }
@@ -569,6 +902,7 @@ fn effective_display(inputs: &PlaybackInputs, rejected: &mut Vec<Rejected>) -> D
                 stage: "output",
                 option: format!("{:?} output", caps.target),
                 reason: "the window surface was not read, so no HDR output is promised".to_string(),
+                cost: None,
             });
             return DisplayCaps::sdr();
         }
@@ -601,6 +935,7 @@ pub fn output_for_surface(
                 "the window surface offers no such colour space, it offers: {}",
                 offer.formats.join(", ")
             ),
+            cost: None,
         });
         return DisplayCaps::sdr();
     }
@@ -610,6 +945,7 @@ pub fn output_for_surface(
             stage: "output",
             option: format!("{:?} output", caps.target),
             reason: format!("{} offers no 10 bit surface", gpu.name),
+            cost: None,
         });
         return DisplayCaps::sdr();
     }
@@ -630,6 +966,7 @@ pub fn output_for_surface(
                     now.label(),
                     now.transfer
                 ),
+                cost: None,
             });
             return DisplayCaps::sdr();
         }
@@ -659,7 +996,30 @@ fn plan_video(
 ) -> Result<VideoPlan, Refusal> {
     let depth = v.colour.bit_depth.max(8);
     rejected.extend(inputs.decoders_not_offered.iter().cloned());
-    let decoder = pick_decoder(v, depth, inputs, removed, rejected)?;
+    let candidates = DecoderCandidates {
+        need: DecoderNeed::of(v),
+        gpu: &inputs.gpu,
+        decoders: &inputs.video_decoders,
+        request: inputs.decoder_override,
+        removed,
+    };
+    let Some(first) = rank_decoders(&candidates, rejected).into_iter().next() else {
+        return Err(Refusal {
+            stage: "decoder",
+            reason: format!(
+                "no decoder offers {} at {depth} bit {}x{}",
+                v.codec, v.width, v.height
+            ),
+        });
+    };
+    let (decoder, decoder_cost) = (first.decoder, first.cost);
+    let over_frame_interval_ms = decoder_cost
+        .as_ref()
+        .zip(frame_interval_ms(v.frame_rate))
+        .and_then(|(cost, interval)| {
+            let ms = cost.ms_per_frame();
+            (ms > interval).then_some(ms - interval)
+        });
     let frames = match frame_route(&decoder, &inputs.gpu, depth) {
         Ok(route) => route,
         Err(_) if decoder.native.is_empty() => FrameRoute::CpuCopy,
@@ -668,6 +1028,7 @@ fn plan_video(
                 stage: "frames",
                 option: decoder.native.join(" "),
                 reason,
+                cost: None,
             });
             FrameRoute::CpuCopy
         }
@@ -687,6 +1048,7 @@ fn plan_video(
                 stage: "texture",
                 option: "16 bit normalised planes".into(),
                 reason: format!("{} lacks 16 bit normalised textures", inputs.gpu.name),
+                cost: None,
             });
         }
         (16, path, planes)
@@ -705,6 +1067,9 @@ fn plan_video(
     let deinterlace = plan_deinterlace(v, &inputs.deinterlacer, &inputs.gpu.name, rejected);
     Ok(VideoPlan {
         decoder,
+        decoder_cost,
+        decoder_request: inputs.decoder_override,
+        over_frame_interval_ms,
         frames,
         deinterlace,
         planes,
@@ -726,6 +1091,7 @@ pub fn plan_deinterlace(
             stage: "deinterlace",
             option: method.into(),
             reason,
+            cost: None,
         })
     };
     let bottom_first = match v.field_order {
@@ -774,69 +1140,119 @@ pub fn plan_deinterlace(
     fields(DeinterlaceMethod::MotionAdaptive)
 }
 
-fn pick_decoder(
-    v: &VideoSource,
-    depth: u8,
-    inputs: &PlaybackInputs,
-    removed: &[String],
+fn outranks(candidate: &RouteCost, incumbent: &RouteCost) -> bool {
+    let (a, b) = (candidate.ms_per_frame(), incumbent.ms_per_frame());
+    if (a - b).abs() > candidate.spread_ms() + incumbent.spread_ms() {
+        return a < b;
+    }
+    match (candidate.cpu_share, incumbent.cpu_share) {
+        (Some(ca), Some(cb)) if ca != cb => ca < cb,
+        _ => false,
+    }
+}
+
+pub fn rank_decoders(
+    candidates: &DecoderCandidates<'_>,
     rejected: &mut Vec<Rejected>,
-) -> Result<DecoderCaps, Refusal> {
-    let renderer = inputs.gpu.pci_bus_id.as_deref();
-    let mut ranked: Vec<&DecoderCaps> = inputs.video_decoders.iter().collect();
-    ranked.sort_by_key(|d| {
+) -> Vec<RankedDecoder> {
+    let DecoderCandidates {
+        need,
+        gpu,
+        decoders,
+        request,
+        removed,
+    } = candidates;
+    let request = *request;
+    let renderer = gpu.pci_bus_id.as_deref();
+    let mut ranked: Vec<(usize, &DecoderCaps)> = decoders.iter().enumerate().collect();
+    ranked.sort_by_key(|(_, d)| {
         (
             !d.hardware,
             on_another_gpu(d.pci_bus_id.as_deref(), renderer),
         )
     });
     let option_name = |d: &DecoderCaps| {
-        let twins = inputs.video_decoders.iter().filter(|o| o.name == d.name);
+        let twins = decoders.iter().filter(|o| o.name == d.name);
         match d.pci_bus_id.as_deref().filter(|_| twins.count() > 1) {
             Some(pci) => format!("{} on {pci}", d.name),
             None => d.name.clone(),
         }
     };
-    let mut chosen: Option<DecoderCaps> = None;
-    let alternative = |d: &DecoderCaps| {
-        inputs.video_decoders.iter().any(|o| {
-            o.name != d.name
-                && !removed.contains(&o.name)
-                && !o.native.iter().any(|k| k == DMABUF)
-                && o.refusal_for(&v.codec, depth, v.width, v.height).is_none()
-        })
-    };
-    for d in ranked {
-        let reason = if removed.contains(&d.name) {
+    let mut playable: Vec<(usize, &DecoderCaps, Option<RouteCost>)> = Vec::new();
+    for (index, d) in ranked {
+        let refusal = if removed.contains(&d.name) {
             Some("failed at open, removed from the plan".to_string())
-        } else if let Some(why) = d.refusal_for(&v.codec, depth, v.width, v.height) {
-            Some(why)
-        } else if chosen.is_some() {
-            Some(
-                match other_gpu_reason(d.pci_bus_id.as_deref(), renderer).filter(|_| d.hardware) {
-                    Some(why) => format!("{BETTER_DECODER}: {why}"),
-                    None => BETTER_DECODER.to_string(),
-                },
-            )
+        } else if request.is_some_and(|r| !r.keeps(d.hardware)) {
+            request.map(|r| r.reason().to_string())
         } else {
-            detile_refusal(d, v.width, v.height, v.frame_rate, &inputs.gpu)
-                .filter(|_| alternative(d))
+            d.refusal_for(&need.codec, need.depth, need.width, need.height)
         };
-        match reason {
+        match refusal {
             Some(reason) => rejected.push(Rejected {
                 stage: "decoder",
                 option: option_name(d),
                 reason,
+                cost: None,
             }),
-            None => chosen = Some(d.clone()),
+            None => playable.push((
+                index,
+                d,
+                need.depth
+                    .and_then(|depth| candidate_cost(d, need.width, need.height, depth, gpu)),
+            )),
         }
     }
-    chosen.ok_or_else(|| Refusal {
-        stage: "decoder",
-        reason: format!(
-            "no decoder offers {} at {depth} bit {}x{}",
-            v.codec, v.width, v.height
-        ),
-    })
+    let mut order: Vec<RankedDecoder> = Vec::new();
+    let mut left = playable;
+    while !left.is_empty() {
+        let mut winner = 0usize;
+        for (index, (_, _, cost)) in left.iter().enumerate().skip(1) {
+            let best = left.get(winner).and_then(|(_, _, best)| best.as_ref());
+            if let (Some(best), Some(cost)) = (best, cost.as_ref()) {
+                if outranks(cost, best) {
+                    winner = index;
+                }
+            }
+        }
+        let (index, decoder, cost) = left.remove(winner);
+        order.push(RankedDecoder {
+            index,
+            decoder: decoder.clone(),
+            cost,
+        });
+    }
+    let winner = match order.first() {
+        Some(w) => (w.decoder.clone(), w.cost.clone()),
+        None => return order,
+    };
+    for other in order.iter().skip(1) {
+        let reason = match (winner.1.as_ref(), other.cost.as_ref()) {
+            (Some(winner_cost), Some(own_cost)) => format!(
+                "{RANKED_BELOW}: {} estimates {}; this route estimates {}",
+                winner.0.name,
+                winner_cost.text(),
+                own_cost.text()
+            ),
+            (Some(winner_cost), None) => format!(
+                "{RANKED_BELOW}: {} estimates {}; this route's estimate is {COST_UNKNOWN}",
+                winner.0.name,
+                winner_cost.text()
+            ),
+            _ => match other_gpu_reason(other.decoder.pci_bus_id.as_deref(), renderer)
+                .filter(|_| other.decoder.hardware)
+            {
+                Some(why) => format!("{BETTER_DECODER}: {why}"),
+                None => BETTER_DECODER.to_string(),
+            },
+        };
+        rejected.push(Rejected {
+            stage: "decoder",
+            option: option_name(&other.decoder),
+            reason,
+            cost: other.cost.clone(),
+        });
+    }
+    order
 }
 
 fn pick_refresh(fps: f32, modes: &[u32], rejected: &mut Vec<Rejected>) -> Option<u32> {
@@ -858,6 +1274,7 @@ fn pick_refresh(fps: f32, modes: &[u32], rejected: &mut Vec<Rejected>) -> Option
                 stage: "refresh",
                 option: format!("{m} mHz"),
                 reason: format!("not a whole multiple of {fps} fps"),
+                cost: None,
             });
         }
     }
@@ -940,6 +1357,7 @@ fn passthrough_caps(
                 stage: AUDIO_PASSTHROUGH_STAGE,
                 option: format!("{} passthrough", codec.display()),
                 reason: PLAYER_DECODES.into(),
+                cost: None,
             });
             continue;
         }
@@ -948,6 +1366,7 @@ fn passthrough_caps(
                 stage: AUDIO_PASSTHROUGH_STAGE,
                 option: format!("{} passthrough", codec.display()),
                 reason: "no passthrough route was detected on this device".into(),
+                cost: None,
             });
         }
         for route in stage.routes {
@@ -956,6 +1375,7 @@ fn passthrough_caps(
                     stage: AUDIO_PASSTHROUGH_STAGE,
                     option: format!("{} passthrough via {}", codec.display(), route.name),
                     reason,
+                    cost: None,
                 })
             };
             if removed.contains(&route.name) {
@@ -1047,6 +1467,7 @@ fn plan_audio_stage(
                 stage: "audio sink",
                 option: "sink ranges".into(),
                 reason: format!("could not read the sink ({why}); the source rate and channels are kept for decoded audio"),
+                cost: None,
             });
             let widest = a
                 .tracks
@@ -1085,6 +1506,7 @@ fn plan_audio_stage(
             stage: "audio route",
             option: audio_route_name(c),
             reason: RANKED_BELOW.into(),
+            cost: None,
         });
     }
     let passes = choice.route == crate::audio_policy::Route::Passthrough;
@@ -1096,6 +1518,7 @@ fn plan_audio_stage(
                     stage: "audio rate",
                     option: format!("{} Hz", a.sample_rate),
                     reason: format!("sink accepts {lo} to {hi} Hz, resampling to {r}"),
+                    cost: None,
                 });
             }
             r
@@ -1125,6 +1548,7 @@ fn plan_audio_stage(
                 "the sink lists {listed} channels for {}, it maps the rest down itself",
                 choice.codec.display()
             ),
+            cost: None,
         });
     }
     if channels != choice.channels {
@@ -1132,6 +1556,7 @@ fn plan_audio_stage(
             stage: "audio channels",
             option: format!("{} channels", choice.channels),
             reason: format!("sink takes {channels}, downmixing"),
+            cost: None,
         });
     }
     let decision = crate::audio_buffer::decide(&sink.name, sink.buffer_frames, stage.history);
@@ -1140,6 +1565,7 @@ fn plan_audio_stage(
         stage: AUDIO_BUFFER_STAGE,
         option: "buffer size".into(),
         reason: decision.reason,
+        cost: None,
     });
     Ok(AudioPlan {
         choice,

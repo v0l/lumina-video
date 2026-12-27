@@ -25,9 +25,15 @@ pub struct DecodePathInfo {
     pub path: DecodePath,
     pub reason: DecodePathReason,
     pub switched_at: Option<Duration>,
+    pub decoder: Option<String>,
 }
 
 impl DecodePathInfo {
+    pub fn named(mut self, decoder: impl Into<String>) -> Self {
+        self.decoder = Some(decoder.into());
+        self
+    }
+
     pub fn hardware(backend: impl Into<String>) -> Self {
         Self {
             path: DecodePath::Hardware {
@@ -35,6 +41,7 @@ impl DecodePathInfo {
             },
             reason: DecodePathReason::CapabilityQuery("ok".to_string()),
             switched_at: None,
+            decoder: None,
         }
     }
 
@@ -43,6 +50,7 @@ impl DecodePathInfo {
             path: DecodePath::Software,
             reason,
             switched_at: None,
+            decoder: None,
         }
     }
 
@@ -179,6 +187,7 @@ impl FallbackDecoder {
             path: DecodePath::Software,
             reason: DecodePathReason::HardwareFailedDuringPlayback(why),
             switched_at: resume,
+            decoder: None,
         });
         Ok(())
     }

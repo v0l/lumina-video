@@ -196,27 +196,31 @@ impl SoundServer {
 fn sound_server(address: &str, card: u32) -> std::thread::JoinHandle<()> {
     let (release, released) = std::sync::mpsc::channel();
     let name = format!("org.freedesktop.ReserveDevice1.Audio{card}");
-    let connection = zbus::blocking::connection::Builder::address(address)
-        .unwrap()
-        .serve_at(
-            format!("/org/freedesktop/ReserveDevice1/Audio{card}"),
-            SoundServer(release),
-        )
-        .unwrap()
-        .build()
-        .unwrap();
-    connection
-        .request_name_with_flags(
-            name.as_str(),
-            zbus::fdo::RequestNameFlags::AllowReplacement.into(),
-        )
-        .unwrap();
+    let connection = zbus::block_on(async {
+        zbus::connection::Builder::address(address)
+            .serve_at(
+                format!("/org/freedesktop/ReserveDevice1/Audio{card}"),
+                SoundServer(release),
+            )
+            .build()
+            .await
+            .unwrap()
+    });
+    zbus::block_on(async {
+        connection
+            .request_name_with_flags(
+                name.as_str(),
+                zbus::fdo::RequestNameFlags::ALLOW_REPLACEMENT,
+            )
+            .await
+            .unwrap()
+    });
     std::thread::spawn(move || {
         if released
             .recv_timeout(std::time::Duration::from_secs(5))
             .is_ok()
         {
-            connection.release_name(name.as_str()).unwrap();
+            zbus::block_on(async { connection.release_name(name.as_str()).await.unwrap() });
         }
     })
 }

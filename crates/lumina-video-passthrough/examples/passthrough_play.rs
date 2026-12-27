@@ -85,6 +85,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         seconds,
         null_audio: false,
         software: false,
+        hardware: false,
         pause_for: None,
         prepared: false,
         switch_audio: None,

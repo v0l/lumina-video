@@ -20,7 +20,7 @@ tracing = { workspace = true }
 alsa = { version = "0.11", optional = true }
 futures = { version = "0.3", optional = true }
 pulseaudio = { version = "0.3", optional = true }
-zbus = { version = "5", optional = true }
+zbus = { version = "6", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.58", optional = true, features = [
@@ -43,7 +43,7 @@ required-features = ["wasapi"]
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pulseaudio = "0.3"
-zbus = "5"
+zbus = "6"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

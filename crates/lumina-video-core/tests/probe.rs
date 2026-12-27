@@ -144,6 +144,7 @@ fn check_of_an_interlaced_clip_times_each_stage_and_counts_frames_once_and_field
             seconds: 2.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,
@@ -206,6 +207,7 @@ fn prepared_check_times_prepare_and_start_apart_with_no_sound_before_start() {
             seconds: 1.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: true,
             switch_audio: None,
@@ -247,6 +249,7 @@ fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns()
             seconds: 25.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,
@@ -274,6 +277,7 @@ fn check_on_a_null_sink_reports_the_tap_sample_rate_and_channels() {
             seconds: 4.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,
@@ -377,6 +381,7 @@ fn check_of_an_audio_stream_reset_by_the_server_reports_the_error() {
             seconds: 10.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,
@@ -437,6 +442,48 @@ fn plan_on_a_masked_device_takes_half_float_planes_and_lists_the_rejected_option
 }
 
 #[test]
+fn plan_prints_the_estimate_and_its_source_for_every_decoder_candidate() {
+    lavapipe();
+    let Some(clip) = hdr10_clip("estimate") else {
+        return;
+    };
+    let report = plan(clip.to_str().unwrap(), &masked()).expect("plan");
+    let options = report.json["plan"]["options"].as_array().unwrap();
+    let threads = lumina_video_core::media_decoder::decoder_options().threads;
+    let mut estimated = 0usize;
+    for option in options {
+        assert!(option.get("estimate_ms").is_some(), "{option}");
+        assert!(option.get("estimate_source").is_some(), "{option}");
+        assert!(option.get("cpu_share").is_some(), "{option}");
+        if option["stage"] == "decoder" && option["option"] == "software hevc" {
+            let ms = option["estimate_ms"].as_f64().expect("software estimate");
+            assert!(ms > 0.0, "{option}");
+            let stages = option["stages"].as_array().expect("stages");
+            let names: Vec<_> = stages.iter().filter_map(|s| s["stage"].as_str()).collect();
+            assert!(names.contains(&"decode"), "{option}");
+            assert!(names.contains(&"upload"), "{option}");
+            assert!(
+                option["estimate_source"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(&format!("on {threads} threads"))),
+                "{option}"
+            );
+            assert!(
+                option["cpu_share"].as_f64().is_some_and(|s| s > 0.0),
+                "{option}"
+            );
+            estimated += 1;
+        }
+    }
+    assert_eq!(estimated, 1, "{options:?}");
+    let text = report.text();
+    assert!(text.contains("estimate_ms: "), "{text}");
+    assert!(text.contains("decode "), "{text}");
+    assert!(text.contains("upload "), "{text}");
+    let _ = std::fs::remove_file(clip);
+}
+
+#[test]
 fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_no_errors() {
     lavapipe();
     let Some(clip) = hdr10_clip("check") else {
@@ -449,6 +496,7 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
             seconds: 1.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,
@@ -470,6 +518,11 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
     assert_eq!(j["audio"]["null_output"], true);
     assert_eq!(j["audio"]["monotonic"]["backward_jumps"], 0);
     assert_eq!(j["decode_path"], "Some(Software)");
+    assert_eq!(j["decoder"]["planned"], "software hevc", "{j}");
+    assert_eq!(j["decoder"]["opened"], j["decoder"]["planned"], "{j}");
+    let text = report.text();
+    assert!(text.contains("planned: software hevc"), "{text}");
+    assert!(text.contains("opened: software hevc"), "{text}");
     assert_eq!(j["plan"]["video"]["colour_path"], "TenBitInHalfFloat");
     let _ = std::fs::remove_file(clip);
 }
@@ -488,6 +541,7 @@ fn check_of_a_ten_bit_clip_no_hardware_decoder_takes_names_why_hardware_was_pass
             seconds: 1.0,
             null_audio: true,
             software: false,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,
@@ -603,6 +657,7 @@ fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, f
             seconds: 4.0,
             null_audio: true,
             software: true,
+            hardware: false,
             pause_for: None,
             prepared: false,
             switch_audio: None,

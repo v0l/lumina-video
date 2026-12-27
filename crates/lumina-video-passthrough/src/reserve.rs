@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
-use zbus::blocking::{connection, Connection};
 use zbus::fdo::RequestNameFlags;
+use zbus::{connection, Connection};
 
 const INTERFACE: &str = "org.freedesktop.ReserveDevice1";
 const PRIORITY: i32 = 0;
@@ -41,30 +41,34 @@ pub struct CardReservation {
 
 impl CardReservation {
     pub fn acquire(card: u32) -> Result<Self, String> {
-        let builder = connection::Builder::session().map_err(|e| e.to_string())?;
-        Self::acquire_on(builder, card)
+        zbus::block_on(async { Self::acquire_on(connection::Builder::session(), card).await })
     }
 
     pub fn acquire_at(address: &str, card: u32) -> Result<Self, String> {
-        let builder = connection::Builder::address(address).map_err(|e| e.to_string())?;
-        Self::acquire_on(builder, card)
+        zbus::block_on(async {
+            Self::acquire_on(connection::Builder::address(address), card).await
+        })
     }
 
-    fn acquire_on(builder: connection::Builder<'_>, card: u32) -> Result<Self, String> {
+    async fn acquire_on(builder: connection::Builder<'_>, card: u32) -> Result<Self, String> {
         let name = format!("{INTERFACE}.Audio{card}");
         let path = format!("/org/freedesktop/ReserveDevice1/Audio{card}");
         let fail = |e: zbus::Error| format!("sound card {card} could not be reserved: {e}");
         let connection = builder
             .method_timeout(REPLY_TIMEOUT)
             .serve_at(path.as_str(), Holder { card })
-            .map_err(fail)?
             .build()
+            .await
             .map_err(fail)?;
-        let request = |flags| connection.request_name_with_flags(name.as_str(), flags);
-        let taken_from_another = match request(RequestNameFlags::DoNotQueue.into()) {
+        let request = async |flags| {
+            connection
+                .request_name_with_flags(name.as_str(), flags)
+                .await
+        };
+        let taken_from_another = match request(RequestNameFlags::DO_NOT_QUEUE).await {
             Ok(_) => false,
             Err(zbus::Error::NameTaken) => {
-                let released: bool = connection
+                let reply = connection
                     .call_method(
                         Some(name.as_str()),
                         path.as_str(),
@@ -72,8 +76,9 @@ impl CardReservation {
                         "RequestRelease",
                         &(PRIORITY,),
                     )
-                    .and_then(|reply| reply.body().deserialize())
+                    .await
                     .map_err(fail)?;
+                let released: bool = reply.body().deserialize().map_err(fail)?;
                 if !released {
                     return Err(format!(
                         "sound card {card} is held by another program that will not release it"
@@ -81,7 +86,10 @@ impl CardReservation {
                 }
                 let asked = Instant::now();
                 loop {
-                    match request(RequestNameFlags::DoNotQueue | RequestNameFlags::ReplaceExisting)
+                    match request(
+                        RequestNameFlags::DO_NOT_QUEUE | RequestNameFlags::REPLACE_EXISTING,
+                    )
+                    .await
                     {
                         Ok(_) => break,
                         Err(zbus::Error::NameTaken) if asked.elapsed() < REPLY_TIMEOUT => {
@@ -108,7 +116,10 @@ impl CardReservation {
 
 impl Drop for CardReservation {
     fn drop(&mut self) {
-        if let Err(e) = self.connection.release_name(self.name.as_str()) {
+        let connection = &self.connection;
+        let name = self.name.as_str();
+        let released = zbus::block_on(async { connection.release_name(name).await });
+        if let Err(e) = released {
             tracing::warn!("sound card reservation {} not released: {e}", self.name);
         }
     }
