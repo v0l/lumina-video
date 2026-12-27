@@ -352,10 +352,6 @@ pub trait Demuxer: Send {
         None
     }
 
-    fn last_read_elapsed(&self) -> Option<Duration> {
-        None
-    }
-
     fn hls(&self) -> Option<crate::media_info::HlsCounters> {
         None
     }

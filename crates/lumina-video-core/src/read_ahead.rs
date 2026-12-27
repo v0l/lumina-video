@@ -17,7 +17,7 @@ enum Cmd {
 }
 
 type Read = Result<Option<Packet>, MediaError>;
-type Item = (u64, Read, Duration);
+type Item = (u64, Read);
 
 #[derive(Default)]
 struct Fill {
@@ -365,7 +365,7 @@ fn run(
                 None => {
                     if let Err(e) = result {
                         done = true;
-                        if out.send((epoch, Err(e), Duration::ZERO)).is_err() {
+                        if out.send((epoch, Err(e))).is_err() {
                             return;
                         }
                     }
@@ -398,7 +398,7 @@ fn run(
                 fill.incoming.add(p, &info);
             }
         }
-        if out.send((epoch, item, elapsed)).is_err() {
+        if out.send((epoch, item)).is_err() {
             return;
         }
     }
@@ -417,7 +417,6 @@ pub struct ReadAhead {
     gone: bool,
     starved: u64,
     checked: bool,
-    last_elapsed: Duration,
     refilling: bool,
     ran_dry: bool,
 }
@@ -472,7 +471,6 @@ impl ReadAhead {
             gone: spawned.is_err(),
             starved: 0,
             checked: false,
-            last_elapsed: Duration::ZERO,
             refilling: false,
             ran_dry: false,
         }
@@ -586,14 +584,13 @@ impl ReadAhead {
                 self.out.try_recv()
             };
             match got {
-                Ok((generation, item, elapsed)) => {
+                Ok((generation, item)) => {
                     self.release(size_of(&item));
                     if generation == self.epoch {
                         if let Ok(Some(p)) = &item {
                             lock(&self.gauge).outgoing.add(p, &self.info);
                         }
                         self.ended = !matches!(item, Ok(Some(_)));
-                        self.last_elapsed = elapsed;
                         return Some(item);
                     }
                 }
@@ -612,7 +609,7 @@ impl ReadAhead {
         self.ended = false;
         self.refilling = false;
         self.ran_dry = false;
-        while let Ok((_, item, _)) = self.out.try_recv() {
+        while let Ok((_, item)) = self.out.try_recv() {
             self.release(size_of(&item));
         }
         let (reply, answer) = if self.checked {
@@ -632,7 +629,7 @@ impl ReadAhead {
                     Err(RecvTimeoutError::Disconnected) => return Err(stopped()),
                     Err(RecvTimeoutError::Timeout) => {}
                 }
-                while let Ok((_, item, _)) = self.out.try_recv() {
+                while let Ok((_, item)) = self.out.try_recv() {
                     self.release(size_of(&item));
                 }
             },
@@ -696,10 +693,6 @@ impl Demuxer for ReadAhead {
 
     fn bytes_read(&self) -> Option<u64> {
         Some(lock(&self.gauge).read)
-    }
-
-    fn last_read_elapsed(&self) -> Option<Duration> {
-        Some(self.last_elapsed)
     }
 
     fn hls(&self) -> Option<crate::media_info::HlsCounters> {
@@ -1096,6 +1089,5 @@ mod tests {
         wait_until(|| d.fill().read_bytes >= 300);
         assert!(d.read().unwrap().is_some());
         assert!(d.bytes_read().unwrap() >= 300);
-        assert!(d.last_read_elapsed().is_some());
     }
 }
