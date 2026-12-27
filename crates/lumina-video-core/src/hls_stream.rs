@@ -9,7 +9,7 @@ use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
 use crate::hls_playlist::{
-    parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Segment, VariantEntry,
+    parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, VariantEntry,
 };
 use crate::media_info::{
     finish_variants, is_adaptive_url, redact_credentials, HlsCounters, SegmentSample, Variant,
@@ -25,7 +25,7 @@ const JOIN_SEGMENTS_FROM_EDGE: usize = 3;
 const OPEN_END: u64 = i64::MAX as u64;
 
 pub enum Route {
-    Lumina(Box<HlsSession>),
+    Lumina(Box<HlsSession>, Vec<(HlsSession, Rendition)>),
     Ffmpeg(String),
 }
 
@@ -39,6 +39,26 @@ struct Http {
 }
 
 impl Http {
+    fn new(
+        deadline: Duration,
+        open_by: (Instant, Duration),
+        cancel: Arc<AtomicBool>,
+        counters: HlsCounters,
+    ) -> Result<Http, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Http {
+            runtime,
+            client: https_client().map_err(|e| e.to_string())?,
+            deadline,
+            open_by: Some(open_by),
+            cancel,
+            counters,
+        })
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
@@ -337,16 +357,6 @@ fn opening_variant(variants: &[Variant], opening: Opening) -> usize {
     .map_or(0, |(_, i)| i)
 }
 
-fn left_for_master(master: &MasterPlaylist) -> Option<String> {
-    (master.variants.is_empty() || master.renditions > 0).then(|| {
-        format!(
-            "a master with {} variants and {} separate renditions is not one media playlist",
-            master.variants.len(),
-            master.renditions
-        )
-    })
-}
-
 fn join_sequence(playlist: &MediaPlaylist) -> u64 {
     let from = playlist
         .segments
@@ -355,48 +365,24 @@ fn join_sequence(playlist: &MediaPlaylist) -> u64 {
     playlist.segments.get(from).map_or(0, |s| s.sequence)
 }
 
-pub fn route(
-    url: &str,
-    opening: Opening,
-    deadline: Duration,
-    open_within: Duration,
-    cancel: Arc<AtomicBool>,
-    counters: HlsCounters,
-) -> Result<Route, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let http = Http {
-        runtime,
-        client: https_client().map_err(|e| e.to_string())?,
-        deadline,
-        open_by: Some((Instant::now() + open_within, open_within)),
-        cancel,
-        counters,
-    };
-    let mut url = url.to_string();
-    let mut playlist = fetch_playlist(&http, &url)?;
-    let mut variants = Vec::new();
-    let mut variant = 0;
-    if let Playlist::Master(master) = &playlist {
-        if let Some(why) = left_for_master(master) {
-            return Ok(Route::Ffmpeg(why));
-        }
-        variants = variants_of(master);
-        variant = opening_variant(&variants, opening);
-        url = variants
-            .get(variant)
-            .and_then(|v| v.uri.clone())
-            .unwrap_or_default();
-        playlist = fetch_playlist(&http, &url)?;
+fn encryption(playlist: &MediaPlaylist) -> Option<String> {
+    let method = playlist.segments.iter().find_map(|s| s.key.as_deref())?;
+    Some(format!("encrypted with {method}"))
+}
+
+fn media_playlist_of(http: &Http, url: &str) -> Result<MediaPlaylist, String> {
+    match fetch_playlist(http, url)? {
+        Playlist::Media(playlist) => Ok(playlist),
+        Playlist::Master(_) => Err("the variant of the master is another master".to_string()),
     }
-    let Playlist::Media(playlist) = playlist else {
-        return Err("the variant of the master is another master".to_string());
-    };
-    if let Some(method) = playlist.segments.iter().find_map(|s| s.key.as_deref()) {
-        return Ok(Route::Ffmpeg(format!("encrypted with {method}")));
-    }
+}
+
+fn start_session(
+    http: Http,
+    url: String,
+    playlist: MediaPlaylist,
+    control: Option<VariantControl>,
+) -> Result<HlsSession, String> {
     let live = !playlist.ended;
     if !live && playlist.segments.is_empty() {
         return Err("the playlist has no segments".to_string());
@@ -414,9 +400,7 @@ pub fn route(
         playlist.segments.len(),
         playlist.target
     );
-    let control =
-        (variants.len() > 1).then(|| VariantControl::new(variants, variant, playlist.target));
-    Ok(Route::Lumina(Box::new(HlsSession {
+    Ok(HlsSession {
         http,
         url,
         playlist,
@@ -435,7 +419,57 @@ pub fn route(
         failure: None,
         control,
         switched: None,
-    })))
+    })
+}
+
+pub fn route(
+    url: &str,
+    opening: Opening,
+    deadline: Duration,
+    open_within: Duration,
+    cancel: Arc<AtomicBool>,
+    counters: HlsCounters,
+) -> Result<Route, String> {
+    let open_by = (Instant::now() + open_within, open_within);
+    let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
+    let mut url = url.to_string();
+    let mut playlist = fetch_playlist(&http, &url)?;
+    let mut variants = Vec::new();
+    let mut variant = 0;
+    let mut renditions = Vec::new();
+    if let Playlist::Master(master) = &playlist {
+        if master.variants.is_empty() {
+            return Err("the master playlist lists no variants".to_string());
+        }
+        renditions = master.audio_renditions();
+        variants = variants_of(master);
+        variant = opening_variant(&variants, opening);
+        url = variants
+            .get(variant)
+            .and_then(|v| v.uri.clone())
+            .unwrap_or_default();
+        playlist = fetch_playlist(&http, &url)?;
+    }
+    let Playlist::Media(playlist) = playlist else {
+        return Err("the variant of the master is another master".to_string());
+    };
+    if let Some(why) = encryption(&playlist) {
+        return Ok(Route::Ffmpeg(why));
+    }
+    let mut audio = Vec::new();
+    for rendition in renditions {
+        let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
+        let playlist = media_playlist_of(&http, &rendition.uri)?;
+        if let Some(why) = encryption(&playlist) {
+            return Ok(Route::Ffmpeg(why));
+        }
+        let session = start_session(http, rendition.uri.clone(), playlist, None)?;
+        audio.push((session, rendition));
+    }
+    let control =
+        (variants.len() > 1).then(|| VariantControl::new(variants, variant, playlist.target));
+    let session = start_session(http, url, playlist, control)?;
+    Ok(Route::Lumina(Box::new(session), audio))
 }
 
 impl HlsSession {

@@ -5,14 +5,17 @@ use std::time::Duration;
 use ffmpeg_next::Rescale;
 
 use super::{container_info, ffi, ffmpeg, input_of, NETWORK_READ_TIMEOUT};
+use crate::hls_playlist::Rendition;
 use crate::hls_stream::{route, HlsSession, Opening, PeriodReader, PeriodStart, Route};
 use crate::media_backend::{
     ContainerInfo, MediaError, StreamInfo, StreamKind, VariantStream, REQUEST_DEADLINE,
 };
 use crate::media_info::{redact_credentials, HlsCounters, VariantControl};
 
+pub(super) type Stream = (ffmpeg::format::context::Input, ContainerInfo, HlsInput);
+
 pub(super) enum Opened {
-    Lumina(Box<(ffmpeg::format::context::Input, ContainerInfo, HlsInput)>),
+    Lumina(Box<Stream>, Vec<(Stream, Rendition)>),
     Ffmpeg(HlsCounters),
 }
 
@@ -88,8 +91,8 @@ pub(super) fn open_within(
         counters.clone(),
     )
     .map_err(open_error)?;
-    let mut session = match routed {
-        Route::Lumina(session) => *session,
+    let (session, audio) = match routed {
+        Route::Lumina(session, audio) => (*session, audio),
         Route::Ffmpeg(why) => {
             tracing::warn!(
                 "hls {}: left to FFmpeg to fetch, {why}",
@@ -98,6 +101,26 @@ pub(super) fn open_within(
             counters.update(|r| r.left_to_ffmpeg = Some(why));
             return Ok(Opened::Ffmpeg(counters));
         }
+    };
+    let main = read_session(session, url, cancel, &counters)?;
+    let audio = audio
+        .into_iter()
+        .map(|(session, rendition)| {
+            let stream = read_session(session, &rendition.uri, cancel, &counters)?;
+            Ok((stream, rendition))
+        })
+        .collect::<Result<_, MediaError>>()?;
+    Ok(Opened::Lumina(Box::new(main), audio))
+}
+
+fn read_session(
+    mut session: HlsSession,
+    url: &str,
+    cancel: &Arc<AtomicBool>,
+    counters: &HlsCounters,
+) -> Result<Stream, MediaError> {
+    let open_error = |why: String| {
+        MediaError::Open(format!("Failed to open {}: {why}", redact_credentials(url)))
     };
     session.begin_period().map_err(open_error)?;
     let live = session.is_live();
@@ -111,7 +134,7 @@ pub(super) fn open_within(
     info.duration = duration;
     let hls = HlsInput {
         session,
-        counters,
+        counters: counters.clone(),
         location,
         cancel: Arc::clone(cancel),
         live,
@@ -126,7 +149,7 @@ pub(super) fn open_within(
         control,
         variant: None,
     };
-    Ok(Opened::Lumina(Box::new((input, info, hls))))
+    Ok((input, info, hls))
 }
 
 fn matching(published: &[StreamInfo], fresh: &[StreamInfo], index: usize) -> Option<usize> {

@@ -2510,7 +2510,8 @@ mod tests {
     ];
     const COVERED_BY_TESTS_IN_THEIR_OWN_FILE: [&str; 2] =
         ["decode_path::hand_over", "player::seek"];
-    const FORWARDS_TO_A_SEEK_LISTED_HERE: [&str; 7] = [
+    const FORWARDS_TO_A_SEEK_LISTED_HERE: [&str; 8] = [
+        "merged_demuxer::seek",
         "player_builder::seek",
         "presented/player::restart",
         "decode_path::seek",
@@ -2526,7 +2527,8 @@ mod tests {
     const MOVES_A_CLOCK_NOT_A_STREAM: [&str; 1] = ["frame_scheduler::seek_at"];
     const SEEKS_THE_PLATFORMS_OWN_PLAYER: [&str; 1] = ["macos_video::select_subtitle_track"];
     const ASKED_FOR_BY_THE_CLI: [&str; 2] = ["probe::read_rate", "probe::check"];
-    const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 3] = [
+    const REFUSES_ON_A_LIVE_STREAM_ITSELF: [&str; 4] = [
+        "merged_demuxer::set_active_streams",
         "ffmpeg_media::seek",
         "ffmpeg_media/hls::seek",
         "probe::measure_software_decode",

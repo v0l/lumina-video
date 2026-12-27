@@ -1051,6 +1051,70 @@ fn a_variant_asked_for_is_fetched_from_the_next_segment_without_reopening() {
 }
 
 #[test]
+fn each_audio_rendition_is_a_track_and_only_the_chosen_one_is_fetched_on_from_the_switch() {
+    let dir = common::scratch_dir("hls-fetch-renditions");
+    hls(&dir, 12, "v", &["-hls_playlist_type", "vod", "-an"]);
+    hls(&dir, 12, "en", &["-hls_playlist_type", "vod", "-vn"]);
+    hls(&dir, 12, "fr", &["-hls_playlist_type", "vod", "-vn"]);
+    std::fs::write(
+        dir.join("master.m3u8"),
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"en.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"French\",LANGUAGE=\"fr\",URI=\"fr.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180,AUDIO=\"a\"\nv.m3u8\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("master.m3u8"));
+    let streams = demuxer.info().streams.clone();
+    let audio: Vec<_> = streams
+        .iter()
+        .filter(|s| s.kind == StreamKind::Audio)
+        .map(|s| (s.language.as_deref(), s.default, s.index))
+        .collect();
+    assert_eq!(audio, [(Some("en"), true, 1), (Some("fr"), false, 2)]);
+    demuxer.set_active_streams(&[0, 1]).expect("english");
+    let mut heard = [Vec::new(), Vec::new(), Vec::new()];
+    let read = |demuxer: &mut dyn Demuxer, video: usize, heard: &mut [Vec<f64>; 3]| {
+        while heard[0].len() < video {
+            let Some(p) = demuxer.read().expect("read") else {
+                break;
+            };
+            let base = streams[p.stream].time_base;
+            let Some(ticks) = p.dts.or(p.pts) else {
+                continue;
+            };
+            let at = ticks_to_duration(ticks, base).expect("time");
+            heard[p.stream].push(at.as_secs_f64());
+        }
+    };
+    read(demuxer.as_mut(), 100, &mut heard);
+    assert!(heard[2].is_empty(), "french was not asked for");
+    demuxer.set_active_streams(&[0, 2]).expect("french");
+    let english = heard[1].len();
+    read(demuxer.as_mut(), usize::MAX, &mut heard);
+    assert_eq!(heard[0].len(), 300);
+    assert_eq!(heard[1].len(), english, "english was dropped");
+    let switched_at = heard[0][99];
+    let first = heard[2][0];
+    assert!(
+        (first - switched_at).abs() < 0.1,
+        "french starts at {first} s, switched at {switched_at} s"
+    );
+    assert!(heard[2].last().unwrap() - heard[0][0] > 11.9);
+    let french: Vec<String> = server
+        .paths()
+        .into_iter()
+        .filter(|p| p.starts_with("fr") && p.ends_with(".ts"))
+        .collect();
+    assert!(
+        !french.iter().any(|p| p == "fr1.ts"),
+        "french was fetched before the switch: {french:?}"
+    );
+    server.assert_only_lumina();
+}
+
+#[test]
 fn what_lumina_does_not_fetch_is_left_to_ffmpeg_with_the_reason() {
     let dir = common::scratch_dir("hls-fetch-left");
     hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);

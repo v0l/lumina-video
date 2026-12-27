@@ -37,12 +37,38 @@ pub struct VariantEntry {
     pub codecs: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
+    pub audio_group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendition {
+    pub uri: String,
+    pub group: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub default: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterPlaylist {
     pub variants: Vec<VariantEntry>,
-    pub renditions: usize,
+    pub audio: Vec<Rendition>,
+}
+
+impl MasterPlaylist {
+    pub fn audio_renditions(&self) -> Vec<Rendition> {
+        let group = self
+            .variants
+            .iter()
+            .filter(|v| v.audio_group.is_some())
+            .max_by_key(|v| v.bandwidth)
+            .and_then(|v| v.audio_group.as_deref());
+        self.audio
+            .iter()
+            .filter(|r| Some(r.group.as_str()) == group)
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,19 +105,23 @@ pub fn parse(base_url: &str, body: &[u8]) -> Result<Playlist, String> {
                     height: v
                         .resolution
                         .map(|r| r.height.min(u64::from(u32::MAX)) as u32),
+                    audio_group: v.audio.clone(),
                 })
                 .collect(),
-            renditions: master
+            audio: master
                 .alternatives
                 .iter()
-                .filter(|a| {
-                    a.uri.is_some()
-                        && matches!(
-                            a.media_type,
-                            AlternativeMediaType::Audio | AlternativeMediaType::Subtitles
-                        )
+                .filter(|a| a.media_type == AlternativeMediaType::Audio)
+                .filter_map(|a| {
+                    Some(Rendition {
+                        uri: resolve(a.uri.as_deref()?),
+                        group: a.group_id.clone(),
+                        name: a.name.clone(),
+                        language: a.language.clone(),
+                        default: a.default,
+                    })
                 })
-                .count(),
+                .collect(),
         })),
         Ok(m3u8_rs::Playlist::MediaPlaylist(media)) => {
             Ok(Playlist::Media(media_playlist(media, resolve)))

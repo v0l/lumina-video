@@ -477,6 +477,13 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
     }
 }
 
+fn hls_demuxer((input, info, fetch): hls::Stream) -> Box<dyn Demuxer> {
+    let mut demuxer = FfmpegDemuxer::new(input, info);
+    demuxer.counters = Some(fetch.counters());
+    demuxer.hls = Some(fetch);
+    Box::new(demuxer)
+}
+
 fn open_demuxer(
     url: &str,
     opening: crate::hls_stream::Opening,
@@ -495,12 +502,18 @@ fn open_demuxer(
         let mut left = None;
         if crate::hls_stream::handles(location) {
             match hls::open(location, opening, &cancel)? {
-                hls::Opened::Lumina(opened) => {
-                    let (input, info, fetch) = *opened;
-                    let mut demuxer = FfmpegDemuxer::new(input, info);
-                    demuxer.counters = Some(fetch.counters());
-                    demuxer.hls = Some(fetch);
-                    return Ok(Box::new(demuxer));
+                hls::Opened::Lumina(main, audio) => {
+                    let main = hls_demuxer(*main);
+                    if audio.is_empty() {
+                        return Ok(main);
+                    }
+                    let audio = audio
+                        .into_iter()
+                        .map(|(stream, rendition)| (hls_demuxer(stream), rendition))
+                        .collect();
+                    return Ok(Box::new(crate::merged_demuxer::MergedDemuxer::new(
+                        main, audio,
+                    )));
                 }
                 hls::Opened::Ffmpeg(counters) => left = Some(counters),
             }
@@ -1072,8 +1085,8 @@ fn probe_input(url: &str, deadline: std::time::Instant) -> Option<ffmpeg::format
     if crate::hls_stream::handles(url) {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         match hls::open_within(url, crate::hls_stream::Opening::Best, left, &Arc::default()).ok()? {
-            hls::Opened::Lumina(opened) => {
-                let (input, _, fetch) = *opened;
+            hls::Opened::Lumina(main, _) => {
+                let (input, _, fetch) = *main;
                 fetch.limit(deadline.saturating_duration_since(std::time::Instant::now()));
                 return Some(input);
             }
