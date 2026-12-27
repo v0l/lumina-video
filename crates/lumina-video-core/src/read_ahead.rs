@@ -157,6 +157,14 @@ pub struct MemoryReading {
     pub held: Option<u64>,
 }
 
+pub fn wanted_bytes(measured: u64, live: bool, memory: MemoryReading) -> u64 {
+    if live && memory.available.is_some() {
+        u64::MAX
+    } else {
+        measured
+    }
+}
+
 pub fn read_ahead_budget(need: u64, floor: u64, memory: MemoryReading, own: u64) -> usize {
     let ceiling = memory.available.map_or(u64::MAX, |a| {
         a.saturating_add(own)
@@ -261,11 +269,11 @@ impl Limit {
             }
             Limit::Measured { memory, last } => (memory, last),
         };
-        let (need, floor, own) = {
+        let (measured, live, floor, own) = {
             let fill = lock(gauge);
-            (fill.need(info), fill.floor(), fill.held() as u64)
+            (fill.need(info), fill.live, fill.floor(), fill.held() as u64)
         };
-        let reading = (need > floor).then(|| match last {
+        let reading = (live || measured > floor).then(|| match last {
             Some((at, reading)) if at.elapsed() < ROOM_POLL => *reading,
             _ => {
                 let reading = memory.read();
@@ -273,7 +281,9 @@ impl Limit {
                 reading
             }
         });
-        let budget = read_ahead_budget(need, floor, reading.unwrap_or_default(), own);
+        let memory = reading.unwrap_or_default();
+        let need = wanted_bytes(measured, live, memory);
+        let budget = read_ahead_budget(need, floor, memory, own);
         let mut fill = lock(gauge);
         fill.budget = budget;
         if let Some(reading) = reading {
@@ -934,6 +944,51 @@ mod tests {
             };
             assert_eq!(fill.need(&info), target * rate, "{duration:?} {busy} {gap}");
         }
+    }
+
+    #[test]
+    fn only_a_live_source_with_readable_memory_wants_more_than_the_measured_need() {
+        let known = MemoryReading {
+            available: Some(1 << 20),
+            held: None,
+        };
+        for (live, memory, wanted) in [
+            (true, known, u64::MAX),
+            (true, MemoryReading::default(), 7),
+            (false, known, 7),
+            (false, MemoryReading::default(), 7),
+        ] {
+            assert_eq!(wanted_bytes(7, live, memory), wanted, "{live} {memory:?}");
+        }
+    }
+
+    struct OnAir(Counting);
+
+    impl Demuxer for OnAir {
+        fn info(&self) -> &ContainerInfo {
+            self.0.info()
+        }
+        fn read(&mut self) -> Result<Option<Packet>, MediaError> {
+            self.0.read()
+        }
+        fn seek(&mut self, position: Duration) -> Result<(), MediaError> {
+            self.0.seek(position)
+        }
+        fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
+            self.0.set_active_streams(streams)
+        }
+        fn is_live(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_live_source_is_read_as_it_publishes_however_far_behind_the_player_is() {
+        let published = 40 * PACKETS_PER_POLL;
+        let mut inner = Counting::endless(1024);
+        inner.left = Some(published as u64);
+        let d = ReadAhead::spawn(Box::new(OnAir(inner)));
+        wait_until(|| d.fill().buffered_bytes as usize == published * 1024);
     }
 
     #[test]
