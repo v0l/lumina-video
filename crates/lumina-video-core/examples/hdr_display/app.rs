@@ -1,9 +1,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+use lumina_video_core::colour::OutputEncoding;
 use lumina_video_core::colour::{
     ColourInfo, ContentLight, DisplayCaps, MasteringDisplay, Matrix, Primaries, Range, Transfer,
 };
+#[cfg(target_os = "linux")]
+use lumina_video_core::colour_pipeline::{output_pipelines, pq_warning};
 use lumina_video_core::display_probe::{
     connector_pci_bus, display_caps, output_hdr_metadata, parse_edid_hdr, read_connector_edid,
 };
@@ -323,6 +327,17 @@ impl App {
                 config.width, config.height
             ),
         );
+        #[cfg(target_os = "linux")]
+        if display.target == OutputEncoding::Pq {
+            match output_pipelines(std::path::Path::new("/dev/dri")) {
+                Ok(outputs) => {
+                    if let Some(warning) = pq_warning(&outputs, &self.opts.connector) {
+                        report("warning", warning);
+                    }
+                }
+                Err(e) => report("warning", format!("output colour pipeline unread: {e}")),
+            }
+        }
         let meta = output_hdr_metadata(&self.colour, &display);
         report("output hdr metadata", format!("{meta:?}"));
         if let Some(m) = &meta {

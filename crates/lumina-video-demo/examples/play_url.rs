@@ -116,10 +116,11 @@ fn main() -> eframe::Result<()> {
         .nth(2)
         .map(|s| Duration::from_secs(s.parse().expect("seconds")));
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1280.0, 720.0]),
         ..Default::default()
     };
+    lumina_video::request_video_features(&mut options.wgpu_options.wgpu_setup);
     eframe::run_native(
         "play_url",
         options,

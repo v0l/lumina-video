@@ -40,6 +40,8 @@ egui::CentralPanel::default().show(ctx, |ui| {
 });
 ```
 
+Call `lumina_video::request_video_features(&mut native_options.wgpu_options.wgpu_setup)` before `eframe::run_native`, or 10 bit frames are copied through system memory.
+
 > **egui version:** Targets egui 0.31. For 0.33 support, [open an issue](https://github.com/lumina-video/lumina-video/issues).
 
 ## Running the Demo

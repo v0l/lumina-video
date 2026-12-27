@@ -42,6 +42,19 @@
 
 pub mod media;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub fn request_video_features(setup: &mut egui_wgpu::WgpuSetup) {
+    let egui_wgpu::WgpuSetup::CreateNew(new) = setup else {
+        return;
+    };
+    let base = new.device_descriptor.clone();
+    new.device_descriptor = std::sync::Arc::new(move |adapter| {
+        let mut descriptor = base(adapter);
+        descriptor.required_features |= lumina_video_core::capabilities::wanted_features(adapter);
+        descriptor
+    });
+}
+
 #[cfg(any(target_os = "android", test))]
 pub mod android_wgpu;
 

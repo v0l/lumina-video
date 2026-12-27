@@ -44,6 +44,9 @@ thiserror = { workspace = true }
 url = "2.5"
 profiling = { version = "1.0", optional = true }
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pollster = "0.4"
+
 # Android native decoder + zero-copy (always enabled on Android)
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }

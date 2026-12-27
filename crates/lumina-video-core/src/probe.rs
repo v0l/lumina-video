@@ -114,6 +114,36 @@ fn compositor_outputs_json(unread: &mut Vec<String>) -> Value {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn colour_pipelines_json(unread: &mut Vec<String>) -> Value {
+    match crate::colour_pipeline::output_pipelines(Path::new("/dev/dri")) {
+        Ok(outputs) => outputs
+            .iter()
+            .map(|o| {
+                let white = DisplayCaps::sdr().sdr_white_nits;
+                json!({
+                    "connector": o.connector,
+                    "alters_signal": o.pipeline.alters_signal(),
+                    "pq_reference_white_shown_as_nits": o
+                        .pipeline
+                        .pq_light([white; 3])
+                        .map(|n| (f64::from(n) * 10.0).round() / 10.0),
+                })
+            })
+            .collect(),
+        Err(e) => {
+            unread.push(format!("output colour pipelines: {e}"));
+            Value::Null
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn colour_pipelines_json(unread: &mut Vec<String>) -> Value {
+    unread.push("output colour pipelines: not read on this platform".into());
+    Value::Null
+}
+
 fn display_json(d: &ConnectedDisplay) -> Value {
     json!({
         "connector": d.connector,
@@ -391,6 +421,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
     let passthrough = passthrough_routes(&displays, &drm, asound, &mut unread);
     let sinks = sinks_json(&mut unread);
     let compositor_outputs = compositor_outputs_json(&mut unread);
+    let colour_pipelines = colour_pipelines_json(&mut unread);
     Report {
         json: json!({
             "gpus": gpus,
@@ -400,6 +431,7 @@ pub fn caps(options: &ProbeOptions) -> Report {
             },
             "displays": displays.iter().map(display_json).collect::<Vec<_>>(),
             "compositor_outputs": compositor_outputs,
+            "colour_pipelines": colour_pipelines,
             "audio": {
                 "host": audio_host_name(),
                 "sinks": sinks,

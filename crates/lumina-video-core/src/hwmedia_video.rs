@@ -546,6 +546,8 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
             draining: false,
             annex_b: plan.annex_b,
             time_base: stream.time_base,
+            #[cfg(target_os = "linux")]
+            shares_dmabuf: matches!(route, Ok(FrameRoute::DmaBuf)),
         }))
     }
 }
@@ -557,9 +559,21 @@ struct HwmediaVideoDecode {
     draining: bool,
     annex_b: Option<AnnexB>,
     time_base: (i32, i32),
+    #[cfg(target_os = "linux")]
+    shares_dmabuf: bool,
 }
 
 impl HwmediaVideoDecode {
+    #[cfg(target_os = "linux")]
+    fn import_still_works(&self) -> Result<(), MediaError> {
+        match crate::capabilities::import_refusal().filter(|_| self.shares_dmabuf) {
+            Some(why) => Err(MediaError::Unsupported(format!(
+                "DMABuf import failed: {why}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
     fn chunk_of(&self, packet: &Packet) -> Result<Chunk, MediaError> {
         let ticks = packet.pts.or(packet.dts).unwrap_or(0);
         let pts_us = ticks_to_duration(ticks, self.time_base)
@@ -610,6 +624,8 @@ impl VideoDecode for HwmediaVideoDecode {
         #[cfg(not(target_arch = "wasm32"))]
         let started = Instant::now();
         loop {
+            #[cfg(target_os = "linux")]
+            self.import_still_works()?;
             self.pump()?;
             match self.decoder.poll() {
                 Some(Event::Output(frame)) => return Ok(Receive::Item(map_frame(frame)?)),
@@ -798,6 +814,8 @@ mod tests {
             rgb10a2_surface: true,
             max_texture_dimension: 8192,
             dmabuf_import: Ok(()),
+            sand_detile: true,
+            cuda_bridge: true,
             detile_ms_per_megapixel: Some(ms_per_megapixel),
             detile_spread_ms_per_megapixel: Some(0.0),
             upload_8bit_ms_per_megapixel: None,

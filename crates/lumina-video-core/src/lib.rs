@@ -52,14 +52,15 @@ pub mod audio_tap;
 pub mod capabilities;
 pub mod colour;
 pub mod colour_parse;
+pub mod colour_pipeline;
 pub mod compositor_output;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_attempts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_open;
+pub mod decode_path;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod device_report;
-pub mod decode_path;
 pub mod display_probe;
 pub mod dolby_vision_route;
 #[cfg(all(
@@ -103,6 +104,8 @@ pub mod packet_player;
 ))]
 pub mod platform_audio;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod play_report;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod playback_plan;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod player_api;
@@ -116,8 +119,6 @@ pub mod present_meter;
 ))]
 pub mod presented;
 pub mod presented_pacing;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod play_report;
 #[cfg(probe_backend)]
 pub mod probe;
 #[cfg(all(
@@ -157,11 +158,11 @@ pub mod audio_ring_buffer;
 // === Native-only modules (not available on wasm32) ===
 
 pub mod frame_order;
-pub mod handle_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_queue;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod frame_scheduler;
+pub mod handle_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;
 #[cfg(not(target_arch = "wasm32"))]
@@ -235,6 +236,15 @@ pub mod deinterlace;
     target_os = "windows"
 ))]
 pub mod gpu_video;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "linux",
+    target_os = "android",
+    target_os = "windows"
+))]
+pub mod hdr_colours;
 
 #[cfg(any(
     target_os = "macos",

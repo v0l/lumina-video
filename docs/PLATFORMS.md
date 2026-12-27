@@ -204,7 +204,7 @@ The route plays a stream in hardware when the backend's capability table lists i
 | Backend | Bit depths offered | Frames reach the GPU as |
 |---------|--------------------|-------------------------|
 | NVDEC (Linux) | What `cuvidGetDecoderCaps` reports for each codec and depth (H.264, HEVC, VP9 and AV1; VP9 and AV1 in 4:2:0 only) | CUDA memory shared with Vulkan, NV12 or P010, no copy; the renderer needs `VULKAN_EXTERNAL_MEMORY_FD`, and `TEXTURE_FORMAT_16BIT_NORM` for P010, else CPU NV12 or P010, uploaded |
-| VA-API (Linux) | H.264 and HEVC 8 | CPU NV12, uploaded |
+| VA-API (Linux) | H.264 and HEVC 8 and 10, measured on an Intel UHD 770, not on AMD | DMABuf NV12 or P010 imported without a copy where the driver exports it; CPU frames on another GPU, or for P010 without `TEXTURE_FORMAT_16BIT_NORM` |
 | V4L2 stateful and stateless (Linux) | What the driver lists | DMABuf NV12, P010 or SAND imported without a copy; CPU NV12 or P010 otherwise |
 | VideoToolbox (macOS, iOS) | H.264 8; HEVC 8 and 10 | IOSurface NV12 or P010 imported without a copy; P010 needs `TEXTURE_FORMAT_16BIT_NORM`, else CPU P010 |
 | Media Foundation (Windows) | The depths the decoder MFT accepts when probed | CPU NV12 or P010, uploaded |

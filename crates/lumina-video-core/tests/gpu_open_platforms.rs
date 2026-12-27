@@ -1,6 +1,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-use lumina_video_core::capabilities::{GpuSelection, gpu_caps, open_gpu};
+use lumina_video_core::capabilities::{gpu_caps, open_gpu, GpuSelection};
 
 #[test]
 fn every_native_platform_can_open_a_gpu_without_a_platform_feature() {
