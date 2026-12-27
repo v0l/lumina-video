@@ -13,7 +13,6 @@ use crate::packet_player::{PacketEvent, PacketPlayer};
 use crate::presented::audio_plan::{
     audio_route_playing, failure_text, try_in_order, AudioPlanReading,
 };
-use crate::read_ahead::READ_AHEAD_BYTES;
 use hwmedia::{Backend, ClockOwner, Codec, Media, PresentTarget, PresentedVideoDecoderConfig};
 
 use super::ndl_sink::{FeedMode, NdlSink};
@@ -756,6 +755,9 @@ impl PresentedPlayer {
                     }
                 }
                 PacketEvent::Ended => self.events.push_back(PlayerEvent::Ended { finished: true }),
+                PacketEvent::Refilling(percent) => self
+                    .events
+                    .push_back(PlayerEvent::Buffering(i32::from(percent))),
                 PacketEvent::Buffering(on) => {
                     tracing::info!("presented: buffering {on}");
                     self.events
@@ -1005,7 +1007,7 @@ impl PresentedPlayer {
         }
         Self::audio_reading_of(p, &mut r);
         let d = p.fill();
-        r.buffer_percent = Some((d.buffered_bytes * 100 / READ_AHEAD_BYTES as u64).min(100) as i32);
+        r.buffer_percent = Some((d.buffered_bytes * 100 / d.budget_bytes.max(1)).min(100) as i32);
         let f = r.feed.get_or_insert_with(Default::default);
         f.read_ahead_kb = Some(d.buffered_bytes / 1024);
         f.read_ahead_dry = d.dry;

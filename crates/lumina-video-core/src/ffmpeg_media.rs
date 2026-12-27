@@ -350,7 +350,7 @@ fn is_plain_http_location(location: &str) -> bool {
 
 fn open_options(location: &str) -> ffmpeg::Dictionary<'static> {
     let mut options = ffmpeg::Dictionary::new();
-    if is_network_location(location) || location.starts_with("data:") {
+    if is_network_location(location) {
         options.set("rw_timeout", NETWORK_READ_TIMEOUT_US);
         options.set("timeout", NETWORK_READ_TIMEOUT_US);
         options.set("http_persistent", "0");
@@ -360,10 +360,6 @@ fn open_options(location: &str) -> ffmpeg::Dictionary<'static> {
             options.set("reconnect_delay_max", "4");
             options.set("reconnect_max_retries", "5");
         }
-    }
-    if location.starts_with("data:") {
-        options.set("allowed_extensions", "ALL");
-        options.set("protocol_whitelist", "data,file,http,https,tcp,tls,crypto");
     }
     if is_live_tuner_location(location) {
         options.set("analyzeduration", &live_analyze_us().to_string());
@@ -555,9 +551,8 @@ fn open_demuxer(
             None => {}
         }
         let interrupted = Arc::clone(&cancel);
-        let playlist =
-            crate::hls_stream::handles(location) || crate::media_info::is_adaptive_url(location);
-        let by = (playlist && (is_network_location(location) || location.starts_with("data:")))
+        let playlist = crate::media_info::is_adaptive_url(location);
+        let by = (playlist && is_network_location(location))
             .then(|| Instant::now() + REQUEST_DEADLINE);
         let opening_done = Arc::new(AtomicBool::new(true));
         let still_opening = Arc::clone(&opening_done);
