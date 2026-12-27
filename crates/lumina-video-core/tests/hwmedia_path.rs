@@ -10,8 +10,6 @@ use std::sync::Arc;
 use hwmedia::{Codec, Direction, EmptyBackend, Media};
 use lumina_video_core::decode_path::{DecodePath, DecodePathReason};
 use lumina_video_core::gpu_video::{ColorParams, VideoRenderer};
-use lumina_video_core::hwmedia_video::HwmediaVideoProvider;
-use lumina_video_core::media_backend::MediaProviders;
 use lumina_video_core::media_decoder::MediaVideoDecoder;
 use lumina_video_core::video::{DecodedFrame, PixelFormat, VideoDecoderBackend, VideoState};
 use playback::{providers, providers_with_backend, render, FRAMES, H, W};

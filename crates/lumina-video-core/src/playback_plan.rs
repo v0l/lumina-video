@@ -42,6 +42,7 @@ impl GpuCaps {
         GpuCaps {
             name: String::new(),
             texture_format_16bit_norm: false,
+            external_memory_fd: false,
             rgb10a2_surface: false,
             max_texture_dimension: 0,
             dmabuf_import: Err("no GPU has been opened yet".into()),

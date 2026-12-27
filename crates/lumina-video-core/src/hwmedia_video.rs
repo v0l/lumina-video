@@ -794,6 +794,7 @@ mod tests {
         crate::playback_plan::GpuCaps {
             name: name.into(),
             texture_format_16bit_norm: true,
+            external_memory_fd: true,
             rgb10a2_surface: true,
             max_texture_dimension: 8192,
             dmabuf_import: Ok(()),
