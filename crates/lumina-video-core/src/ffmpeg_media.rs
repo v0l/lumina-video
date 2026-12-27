@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::ffi;
+use ffmpeg_next::Rescale;
 
 use crate::audio::{AudioSamples, SampleRun};
 use crate::media_backend::{
@@ -522,7 +523,11 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn is_live(&self) -> bool {
-        let playlist = matches!(self.format_name().as_ref(), "hls" | "dash");
+        // SAFETY: self.input owns an opened AVFormatContext and iformat is set for every opened input.
+        let format = unsafe {
+            std::ffi::CStr::from_ptr((*(*self.input.as_ptr()).iformat).name).to_string_lossy()
+        };
+        let playlist = matches!(format.as_ref(), "hls" | "dash");
         !self.can_seek() || (playlist && self.info.duration.is_none())
     }
 
@@ -563,10 +568,11 @@ impl Demuxer for FfmpegDemuxer {
     }
 
     fn set_active_streams(&mut self, streams: &[usize]) -> Result<(), MediaError> {
-        let rejoin_at =
-            (self.format_name() == "hls" && self.can_seek() && self.starts_a_video_stream(streams))
-                .then_some(self.read_up_to_us)
-                .flatten();
+        let rejoin_at = (self.input.format().name() == "hls"
+            && self.can_seek()
+            && self.starts_a_video_stream(streams))
+        .then_some(self.read_up_to_us)
+        .flatten();
         // SAFETY: self.input owns an opened AVFormatContext whose streams table has
         // nb_streams valid entries, and discard is a plain field avformat reads per packet.
         unsafe {
@@ -596,33 +602,23 @@ impl FfmpegDemuxer {
         }
     }
 
-    fn format_name(&self) -> std::borrow::Cow<'_, str> {
-        // SAFETY: self.input owns an opened AVFormatContext and iformat is set for every opened input.
-        unsafe {
-            std::ffi::CStr::from_ptr((*(*self.input.as_ptr()).iformat).name).to_string_lossy()
-        }
-    }
-
     fn note_video_read(&mut self, index: usize, ts: Option<i64>) {
         let Some(base) = self
             .input
             .stream(index)
             .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
-            .map(|s| ffi::AVRational::from(s.time_base()))
+            .map(|s| s.time_base())
         else {
             return;
         };
         if let Some(ts) = ts {
-            // SAFETY: av_rescale_q is arithmetic on its arguments.
-            self.read_up_to_us = Some(unsafe { ffi::av_rescale_q(ts, base, ffi::AV_TIME_BASE_Q) });
+            self.read_up_to_us = Some(ts.rescale(base, ffmpeg::rescale::TIME_BASE));
         }
     }
 
     fn starts_a_video_stream(&self, streams: &[usize]) -> bool {
         self.input.streams().any(|stream| {
-            // SAFETY: the stream belongs to self.input, which is open, and discard is a plain field.
-            let discarded = unsafe { (*stream.as_ptr()).discard } == ffi::AVDiscard::AVDISCARD_ALL;
-            discarded
+            stream.discard() == ffmpeg::Discard::All
                 && streams.contains(&stream.index())
                 && stream.parameters().medium() == ffmpeg::media::Type::Video
         })
@@ -638,10 +634,8 @@ impl FfmpegDemuxer {
         let (stream, ts) = self.seek_stream(micros);
         let kept = self.enable_every_stream();
         let result = self
-            .seek_file(stream, ts, ts)
-            .or_else(|_| self.seek_file(stream, ts, i64::MAX))
+            .seek_then_restore(stream, ts, kept)
             .map_err(|e| MediaError::Seek(format!("{e}")));
-        self.restore_streams(kept);
         if result.is_ok() {
             self.read_up_to_us = Some(micros);
         }
@@ -650,37 +644,18 @@ impl FfmpegDemuxer {
 
     fn seek_stream(&self, micros: i64) -> (i32, i64) {
         let mut read = self.input.streams().filter(|stream| {
-            // SAFETY: the stream belongs to self.input, which is open, and discard and disposition are plain fields.
-            let (discard, disposition) = unsafe {
-                let stream = stream.as_ptr();
-                ((*stream).discard, (*stream).disposition)
-            };
             stream.parameters().medium() == ffmpeg::media::Type::Video
-                && discard != ffi::AVDiscard::AVDISCARD_ALL
-                && disposition & ffi::AV_DISPOSITION_ATTACHED_PIC == 0
+                && stream.discard() != ffmpeg::Discard::All
+                && !stream
+                    .disposition()
+                    .contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC)
         });
         match (read.next(), read.next()) {
             (Some(only), None) => {
-                let base = only.time_base();
-                // SAFETY: av_rescale_q is arithmetic on its arguments.
-                let ts = unsafe {
-                    ffi::av_rescale_q(micros, ffi::AV_TIME_BASE_Q, ffi::AVRational::from(base))
-                };
+                let ts = micros.rescale(ffmpeg::rescale::TIME_BASE, only.time_base());
                 (only.index() as i32, ts)
             }
             _ => (-1, micros),
-        }
-    }
-
-    fn seek_file(&mut self, stream: i32, ts: i64, max: i64) -> Result<(), ffmpeg::Error> {
-        // SAFETY: self.input owns an opened AVFormatContext and stream is -1 or one of its stream indexes.
-        let code = unsafe {
-            ffi::avformat_seek_file(self.input.as_mut_ptr(), stream, i64::MIN, ts, max, 0)
-        };
-        if code < 0 {
-            Err(ffmpeg::Error::from(code))
-        } else {
-            Ok(())
         }
     }
 
@@ -699,14 +674,29 @@ impl FfmpegDemuxer {
         }
     }
 
-    fn restore_streams(&mut self, kept: Vec<ffi::AVDiscard>) {
+    fn seek_then_restore(
+        &mut self,
+        stream: i32,
+        ts: i64,
+        kept: Vec<ffi::AVDiscard>,
+    ) -> Result<(), ffmpeg::Error> {
         // SAFETY: the same context and stream count as enable_every_stream, which produced one entry per stream.
-        unsafe {
+        let code = unsafe {
             let ctx = self.input.as_mut_ptr();
+            let mut code = ffi::avformat_seek_file(ctx, stream, i64::MIN, ts, ts, 0);
+            if code < 0 {
+                code = ffi::avformat_seek_file(ctx, stream, i64::MIN, ts, i64::MAX, 0);
+            }
             for (i, was) in kept.into_iter().enumerate() {
                 let stream = *(*ctx).streams.add(i);
                 (*stream).discard = was;
             }
+            code
+        };
+        if code < 0 {
+            Err(ffmpeg::Error::from(code))
+        } else {
+            Ok(())
         }
     }
 }
