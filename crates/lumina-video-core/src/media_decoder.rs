@@ -3225,7 +3225,7 @@ mod tests {
         let mut info = two_variant_info();
         info.streams
             .iter_mut()
-            .for_each(|s| s.frame_rate = Some(25.0));
+            .for_each(|s| s.frame_rate = Some(2.0));
         let mut providers = fake_providers(info, true);
         if let Some(p) = Arc::get_mut(&mut providers) {
             p.software_video = Arc::new(SlowProvider);
@@ -3239,7 +3239,7 @@ mod tests {
             .switch_variant(wanted(0))
             .expect("to the larger variant");
         pull_frames(&mut decoder, 1);
-        decoder.discard_until = decoder.last_pts.map(|at| at + Duration::from_millis(1200));
+        decoder.discard_until = decoder.last_pts.map(|at| at + Duration::from_secs(8));
         pull_frames(&mut decoder, 4);
         assert_eq!(decoder.active_variant(), Some(0));
     }
