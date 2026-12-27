@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub struct MediaClock {
     frozen: Option<Duration>,
     ran_out: bool,
     rate: f32,
+    reported_ns: AtomicU64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -25,6 +27,8 @@ struct Anchor {
     wall: Duration,
     media: Duration,
 }
+
+const NO_POSITION: u64 = u64::MAX;
 
 impl Default for MediaClock {
     fn default() -> Self {
@@ -39,6 +43,7 @@ impl MediaClock {
             frozen: None,
             ran_out: false,
             rate: 1.0,
+            reported_ns: AtomicU64::new(NO_POSITION),
         }
     }
 
@@ -99,12 +104,15 @@ impl MediaClock {
             media: target,
         });
         self.frozen = paused.then_some(target);
+        self.reported_ns
+            .store(target.as_nanos() as u64, Ordering::Release);
     }
 
     pub fn clear(&mut self) {
         self.anchor = None;
         self.frozen = None;
         self.ran_out = false;
+        self.reported_ns.store(NO_POSITION, Ordering::Release);
     }
 
     pub fn pause(&mut self, wall: Duration, device: Option<DeviceReading>) {
@@ -123,12 +131,36 @@ impl MediaClock {
         if let Some(at) = self.frozen {
             return Some(at);
         }
-        if let Some(reading) = device.filter(|_| !self.ran_out) {
-            return Some(reading.position);
+        let raw = if let Some(reading) = device.filter(|_| !self.ran_out) {
+            reading.position
+        } else {
+            let anchor = self.anchor?;
+            let elapsed = wall.saturating_sub(anchor.wall);
+            anchor.media + elapsed.mul_f32(self.rate)
+        };
+        Some(self.never_backwards(raw))
+    }
+
+    fn never_backwards(&self, raw: Duration) -> Duration {
+        let raw_ns = raw.as_nanos().min(u128::from(NO_POSITION - 1)) as u64;
+        let mut last = self.reported_ns.load(Ordering::Acquire);
+        loop {
+            if last != NO_POSITION && raw_ns < last {
+                return Duration::from_nanos(last);
+            }
+            if last != NO_POSITION && raw_ns == last {
+                return raw;
+            }
+            match self.reported_ns.compare_exchange(
+                last,
+                raw_ns,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return raw,
+                Err(seen) => last = seen,
+            }
         }
-        let anchor = self.anchor?;
-        let elapsed = wall.saturating_sub(anchor.wall);
-        Some(anchor.media + elapsed.mul_f32(self.rate))
     }
 }
 
@@ -308,7 +340,11 @@ mod tests {
         rig.tick(10, true);
         let handed = rig.now().unwrap();
         assert_eq!(rig.clock.source(rig.device.reading()), ClockSource::Device);
-        assert_eq!(handed, ms(36_010));
+        assert_eq!(
+            handed,
+            ms(36_400),
+            "the device taking over must not move the clock back"
+        );
     }
 
     #[test]
@@ -441,9 +477,38 @@ mod tests {
         rig.tick(40, true);
         let t = rig.now().unwrap();
         assert!(
-            t.abs_diff(ms(90_040)) <= tolerance(ms(40), rig.period),
-            "{t:?}"
+            t >= ms(90_200),
+            "the device reporting {t:?} must not step back from the wall 90.2s"
         );
+    }
+
+    #[test]
+    fn a_device_reporting_behind_the_wall_estimate_never_steps_the_clock_back() {
+        let mut rig = Rig::new(Some(ms(5_000)), 25);
+        rig.clock.set_rate(rig.wall, 2.0);
+        rig.clock.seek(rig.wall, ms(500), false);
+        for _ in 0..6 {
+            rig.tick(100, false);
+            rig.now();
+        }
+        let wall_estimate = rig.now().unwrap();
+        rig.device = FakeDevice::new(Some(ms(500)));
+        rig.tick(100, true);
+        let handed = rig.now().unwrap();
+        assert!(
+            handed >= wall_estimate,
+            "the device reported {handed:?} behind the wall estimate {wall_estimate:?}"
+        );
+        let mut before = handed;
+        for _ in 0..5 {
+            rig.tick(10, true);
+            let t = rig.now().unwrap();
+            assert!(
+                t >= before,
+                "the clock stepped back from {before:?} to {t:?}"
+            );
+            before = t;
+        }
     }
 
     #[test]
