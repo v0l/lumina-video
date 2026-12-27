@@ -127,6 +127,7 @@ fn run(
 
 pub struct ReadAhead {
     info: ContainerInfo,
+    hls: Option<crate::media_info::HlsCounters>,
     epoch: u64,
     cmds: Sender<Cmd>,
     out: Receiver<Item>,
@@ -160,12 +161,14 @@ impl ReadAhead {
             ..Fill::default()
         };
         let gauge: Gauge = Arc::new((Mutex::new(fill), Condvar::new()));
+        let hls = inner.hls();
         let shared = gauge.clone();
         let spawned = std::thread::Builder::new()
             .name("demux-read".into())
             .spawn(move || run(inner, cmd_rx, out_tx, shared, budget));
         ReadAhead {
             info,
+            hls,
             epoch: 0,
             cmds: cmd_tx,
             out: out_rx,
@@ -341,6 +344,10 @@ impl Demuxer for ReadAhead {
 
     fn last_read_elapsed(&self) -> Option<Duration> {
         Some(self.last_elapsed)
+    }
+
+    fn hls(&self) -> Option<crate::media_info::HlsCounters> {
+        self.hls.clone()
     }
 }
 

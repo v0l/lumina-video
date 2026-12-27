@@ -12,11 +12,76 @@ use crate::network::{https_client, send_following_redirects, HttpClient};
 
 pub const AVIO_BUFFER_BYTES: usize = 32 * 1024;
 
-const CANCEL_POLL: Duration = Duration::from_millis(100);
+pub(crate) const CANCEL_POLL: Duration = Duration::from_millis(100);
 
-const MAX_CONSECUTIVE_READ_FAILURES: u32 = 5;
+fn cancelled_error() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
 
-const RETRY_PAUSE: Duration = Duration::from_millis(200);
+pub(crate) fn request_within(
+    runtime: &Runtime,
+    client: &HttpClient,
+    uri: &mut Uri,
+    range: Option<(u64, u64)>,
+    deadline: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<hyper::Response<Incoming>> {
+    runtime.block_on(async {
+        let send = send_following_redirects(client, uri, range);
+        let cancelled = async {
+            while !cancel.load(Ordering::Acquire) {
+                tokio::time::sleep(CANCEL_POLL).await;
+            }
+        };
+        tokio::select! {
+            sent = tokio::time::timeout(deadline, send) => sent
+                .map_err(|_| io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("request timed out after {deadline:?}"),
+                ))?
+                .map_err(|e| io::Error::other(e.to_string())),
+            () = cancelled => Err(cancelled_error()),
+        }
+    })
+}
+
+pub(crate) fn data_within(
+    runtime: &Runtime,
+    body: &mut Incoming,
+    idle: Duration,
+    cancel: &AtomicBool,
+) -> io::Result<Option<Bytes>> {
+    let deadline = Instant::now() + idle;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(cancelled_error());
+        }
+        if Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no data for {idle:?}"),
+            ));
+        }
+        let polled =
+            runtime.block_on(async { tokio::time::timeout(CANCEL_POLL, body.frame()).await });
+        match polled {
+            Err(_) => continue,
+            Ok(None) => return Ok(None),
+            Ok(Some(Err(e))) => return Err(io::Error::other(e.to_string())),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    if !data.is_empty() {
+                        return Ok(Some(data));
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) const MAX_CONSECUTIVE_READ_FAILURES: u32 = 5;
+
+pub(crate) const RETRY_PAUSE: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub enum RangedOpenError {
@@ -213,25 +278,15 @@ impl RangedHttp {
     }
 
     fn request(&mut self, from: u64, wanted: u64) -> Result<hyper::Response<Incoming>, String> {
-        let deadline = self.read_timeout;
-        let range = Some((from, wanted));
-        let client = &self.client;
-        let uri = &mut self.uri;
-        let cancel = &self.cancel;
-        self.runtime.block_on(async {
-            let send = send_following_redirects(client, uri, range);
-            let cancelled = async {
-                while !cancel.load(Ordering::Acquire) {
-                    tokio::time::sleep(CANCEL_POLL).await;
-                }
-            };
-            tokio::select! {
-                sent = tokio::time::timeout(deadline, send) => sent
-                    .map_err(|_| format!("request timed out after {deadline:?}"))?
-                    .map_err(|e| e.to_string()),
-                () = cancelled => Err("cancelled".to_string()),
-            }
-        })
+        request_within(
+            &self.runtime,
+            &self.client,
+            &mut self.uri,
+            Some((from, wanted)),
+            self.read_timeout,
+            &self.cancel,
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn open_first_window(&mut self) -> Result<(), RangedOpenError> {
@@ -328,36 +383,16 @@ impl RangedHttp {
         let Some(window) = self.window.as_mut() else {
             return Ok(None);
         };
-        let deadline = Instant::now() + self.read_timeout;
-        let runtime = &self.runtime;
-        loop {
-            if self.cancel.load(Ordering::Acquire) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-            }
-            if Instant::now() > deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no data for {:?}", self.read_timeout),
-                ));
-            }
-            let polled = runtime
-                .block_on(async { tokio::time::timeout(CANCEL_POLL, window.body.frame()).await });
-            match polled {
-                Err(_) => continue,
-                Ok(None) => return Ok(None),
-                Ok(Some(Err(e))) => return Err(io_error(e.to_string())),
-                Ok(Some(Ok(frame))) => {
-                    if window.first_byte.is_none() {
-                        window.first_byte = Some(window.opened.elapsed());
-                    }
-                    if let Ok(data) = frame.into_data() {
-                        if !data.is_empty() {
-                            return Ok(Some(data));
-                        }
-                    }
-                }
-            }
+        let chunk = data_within(
+            &self.runtime,
+            &mut window.body,
+            self.read_timeout,
+            &self.cancel,
+        )?;
+        if chunk.is_some() && window.first_byte.is_none() {
+            window.first_byte = Some(window.opened.elapsed());
         }
+        Ok(chunk)
     }
 
     fn finish_window(&mut self) {

@@ -1376,13 +1376,14 @@ pub fn first_sound(
 ))]
 fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
     crate::audio_output::set_null_output(null_audio);
+    let media = crate::media_info::MediaInfoHandle::new();
     let Some(thread) = crate::frame_queue::AudioThread::on_timeline(
         &url_of(source),
         crate::frame_queue::VideoTimeline {
             start_time: None,
             origin: None,
         },
-        None,
+        Some(media.clone()),
         Default::default(),
         None,
         crate::audio_buffer::AudioBufferPolicy::from_environment(),
@@ -1406,6 +1407,7 @@ fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
         "codec": status.codec,
         "source_rate": status.source_rate,
         "source_channels": status.source_channels,
+        "hls": hls_json(media.snapshot().hls),
     })
 }
 
@@ -1423,6 +1425,22 @@ fn play_audio_only(_source: &str, _seconds: f64, _null_audio: bool) -> Value {
 
 const TAP_WINDOW_FRAMES: usize = 2048;
 const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
+
+fn hls_json(report: Option<crate::media_info::HlsReport>) -> Value {
+    report.map_or(Value::Null, |r| {
+        json!({
+            "fetched_by": if r.fetched_by_lumina { "lumina" } else { "ffmpeg" },
+            "left_to_ffmpeg": r.left_to_ffmpeg,
+            "playlists_fetched": r.playlists,
+            "segments_fetched": r.segments,
+            "bytes": r.bytes,
+            "retries": r.retries,
+            "stalls": r.stalls,
+            "segments_skipped": r.skipped,
+            "new_timelines": r.discontinuities,
+        })
+    })
+}
 
 fn check_probe_options(options: &CheckOptions) -> ProbeOptions {
     let mut probe = options.probe.clone();
@@ -1839,6 +1857,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     report.json["audio"]["played"] = played_json(&player);
     report.json["audio"]["host"] = json!(audio_host_name());
     report.json["decoder"] = decoder_pair;
+    report.json["hls"] = hls_json(player.media_info().hls);
     Ok(report)
 }
 
