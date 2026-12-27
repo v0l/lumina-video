@@ -407,12 +407,7 @@ pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
         .iter()
         .filter(|h| h.as_str() == "system")
         .chain(heaps.iter().filter(|h| h.as_str() != "system"));
-    let probes = ordered.map(|heap| {
-        let probe = probe_heap(device, heap);
-        tracing::info!(heap = %heap, ok = probe.ok, detail = %probe.detail, "dmabuf import probe");
-        probe
-    });
-    import_verdict(probes, || {
+    import_verdict(ordered.map(|heap| probe_heap(device, heap)), || {
         crate::zero_copy::linux::is_dmabuf_import_available(device)
     })
 }
@@ -425,6 +420,12 @@ fn import_verdict(
     let mut refusals = Vec::new();
     let mut unprobed = Vec::new();
     for probe in probes {
+        tracing::info!(
+            ok = probe.ok,
+            refusal = probe.refusal.as_deref().unwrap_or_default(),
+            detail = %probe.detail,
+            "dmabuf import probe"
+        );
         if probe.ok {
             return Ok(());
         }
@@ -942,6 +943,50 @@ mod tests {
                 Err(invalid.to_string())
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwmedia"))]
+    #[test]
+    fn a_refused_import_probe_logs_why() {
+        #[derive(Clone, Default)]
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut log) = self.0.lock() {
+                    log.extend_from_slice(b);
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let sink = Sink::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(sink.clone())
+            .with_ansi(false)
+            .finish();
+        let denied = "dma_heap system allocation: Permission denied";
+        let verdict = tracing::subscriber::with_default(subscriber, || {
+            import_verdict(
+                [hwmedia::wgpu_import::DmabufProbe {
+                    ok: false,
+                    refusal: Some(denied.into()),
+                    detail: String::new(),
+                }],
+                || true,
+            )
+        });
+        assert!(verdict.is_ok());
+        let log = sink.0.lock().map(|l| l.clone()).unwrap_or_default();
+        let log = String::from_utf8_lossy(&log);
+        assert!(log.contains(denied), "the probe log gives no reason: {log}");
     }
 
     #[cfg(feature = "hwmedia")]

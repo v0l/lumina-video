@@ -1001,6 +1001,27 @@ fn pause_ramp_mka(dir: &std::path::Path, seconds: u32, rate: u32) -> std::path::
 }
 
 #[test]
+fn the_idle_server_waits_for_a_request_that_arrives_late() {
+    use std::io::{Read, Write};
+    let dir = common::scratch_dir("late-request");
+    std::fs::write(dir.join("late.bin"), b"late").expect("write the body");
+    let (server, _stop) = common::serve_idle(dir.clone(), Duration::from_secs(1), None);
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect to the server");
+    std::thread::sleep(Duration::from_millis(200));
+    let mut reply = String::new();
+    let asked = stream
+        .write_all(b"GET /late.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+        .and_then(|()| stream.read_to_string(&mut reply));
+    server.stop();
+    std::fs::remove_dir_all(&dir).ok();
+    assert!(
+        reply.starts_with("HTTP/1.1 200") && reply.ends_with("late"),
+        "the server answered a late request with {reply:?} ({asked:?})"
+    );
+}
+
+#[test]
 fn audio_across_a_long_pause_survives_the_servers_idle_close() {
     use std::sync::atomic::Ordering;
     if !common::ffmpeg_available() {
