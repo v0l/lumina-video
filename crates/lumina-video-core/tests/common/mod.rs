@@ -316,6 +316,7 @@ pub fn serve_idle_dropping(
             let root = root.clone();
             let s = Arc::clone(&s);
             std::thread::spawn(move || {
+                stream.set_nonblocking(false).ok();
                 let mut buf = [0u8; 4096];
                 let n = stream.read(&mut buf).unwrap_or(0);
                 if n == 0 {
