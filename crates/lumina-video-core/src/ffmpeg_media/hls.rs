@@ -5,9 +5,11 @@ use std::time::Duration;
 use ffmpeg_next::Rescale;
 
 use super::{container_info, ffi, ffmpeg, input_of, NETWORK_READ_TIMEOUT};
-use crate::hls_stream::{route, HlsSession, PeriodReader, Route};
-use crate::media_backend::{ContainerInfo, MediaError, StreamInfo, StreamKind, REQUEST_DEADLINE};
-use crate::media_info::{redact_credentials, HlsCounters};
+use crate::hls_stream::{route, HlsSession, Opening, PeriodReader, PeriodStart, Route};
+use crate::media_backend::{
+    ContainerInfo, MediaError, StreamInfo, StreamKind, VariantStream, REQUEST_DEADLINE,
+};
+use crate::media_info::{redact_credentials, HlsCounters, VariantControl};
 
 pub(super) enum Opened {
     Lumina(Box<(ffmpeg::format::context::Input, ContainerInfo, HlsInput)>),
@@ -28,6 +30,8 @@ pub(super) struct HlsInput {
     offset_us: i64,
     end_us: i64,
     from_us: i64,
+    control: Option<VariantControl>,
+    variant: Option<Arc<VariantStream>>,
 }
 
 fn lock(session: &Mutex<HlsSession>) -> MutexGuard<'_, HlsSession> {
@@ -57,12 +61,17 @@ fn period_input(
     })
 }
 
-pub(super) fn open(url: &str, cancel: &Arc<AtomicBool>) -> Result<Opened, MediaError> {
-    open_within(url, REQUEST_DEADLINE, cancel)
+pub(super) fn open(
+    url: &str,
+    opening: Opening,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Opened, MediaError> {
+    open_within(url, opening, REQUEST_DEADLINE, cancel)
 }
 
 pub(super) fn open_within(
     url: &str,
+    opening: Opening,
     budget: Duration,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Opened, MediaError> {
@@ -72,6 +81,7 @@ pub(super) fn open_within(
     };
     let routed = route(
         url,
+        opening,
         NETWORK_READ_TIMEOUT,
         budget,
         Arc::clone(cancel),
@@ -92,6 +102,7 @@ pub(super) fn open_within(
     session.begin_period().map_err(open_error)?;
     let live = session.is_live();
     let duration = session.duration();
+    let control = session.control();
     let session = Arc::new(Mutex::new(session));
     let location = if url.starts_with("data:") { "hls" } else { url }.to_string();
     let input = period_input(&session, &location, cancel)?;
@@ -112,6 +123,8 @@ pub(super) fn open_within(
         offset_us: 0,
         end_us: 0,
         from_us: i64::MIN,
+        control,
+        variant: None,
     };
     Ok(Opened::Lumina(Box::new((input, info, hls))))
 }
@@ -147,6 +160,17 @@ impl HlsInput {
         self.counters.clone()
     }
 
+    pub(super) fn control(&self) -> Option<VariantControl> {
+        self.control.clone()
+    }
+
+    pub(super) fn variant_of(&self, stream: usize) -> Option<Arc<VariantStream>> {
+        self.variant
+            .as_ref()
+            .filter(|v| v.stream.index == stream)
+            .cloned()
+    }
+
     pub(super) fn bytes_read(&self) -> u64 {
         self.counters.report().bytes
     }
@@ -175,6 +199,7 @@ impl HlsInput {
         &mut self,
         input: &mut ffmpeg::format::context::Input,
         info: &ContainerInfo,
+        start: PeriodStart,
         at_us: i64,
     ) -> Result<(), MediaError> {
         if self.cancel.load(Ordering::Acquire) {
@@ -189,10 +214,15 @@ impl HlsInput {
             let Some(known) = info.streams.get(to) else {
                 continue;
             };
-            if stream.codec != known.codec {
+            let expected = self
+                .variant
+                .as_ref()
+                .filter(|v| v.stream.index == to)
+                .map_or(&known.codec, |v| &v.stream.codec);
+            if start.variant.is_none() && stream.codec != *expected {
                 return Err(stopped(&format!(
-                    "the codec changed from {} to {} at a discontinuity",
-                    known.codec, stream.codec
+                    "the codec changed from {expected} to {} at a discontinuity",
+                    stream.codec
                 )));
             }
             let (Some(current), Some(changed)) =
@@ -205,9 +235,35 @@ impl HlsInput {
                 *changed = true;
             }
         }
-        self.offset_us = at_us - fresh.origin().as_micros() as i64;
+        let origin_us = fresh.origin().as_micros() as i64;
+        let carried_on = start.same_timeline
+            && self.control.as_ref().is_some_and(|c| {
+                let apart = origin_us.saturating_add(self.offset_us) - at_us;
+                u128::from(apart.unsigned_abs()) <= c.target().as_micros()
+            });
+        if !carried_on {
+            self.offset_us = at_us - origin_us;
+        }
         self.end_us = at_us;
+        if let Some(variant) = start.variant {
+            self.variant = self.switched_video(info, &fresh, variant);
+        }
         Ok(())
+    }
+
+    fn switched_video(
+        &self,
+        info: &ContainerInfo,
+        fresh: &ContainerInfo,
+        variant: usize,
+    ) -> Option<Arc<VariantStream>> {
+        let known = info.best(StreamKind::Video)?;
+        let at = self.published.iter().position(|&to| to == known.index)?;
+        let mut stream = fresh.streams.get(at)?.clone();
+        stream.index = known.index;
+        stream.time_base = known.time_base;
+        stream.frame_rate = stream.frame_rate.or(known.frame_rate);
+        Some(Arc::new(VariantStream { variant, stream }))
     }
 
     pub(super) fn next_period(
@@ -221,10 +277,10 @@ impl HlsInput {
         let started = lock(&self.session)
             .begin_period()
             .map_err(|why| stopped(&why))?;
-        if started.is_none() {
+        let Some(start) = started else {
             return Ok(false);
-        }
-        self.replace(input, info, self.end_us)?;
+        };
+        self.replace(input, info, start, self.end_us)?;
         Ok(true)
     }
 
@@ -241,9 +297,9 @@ impl HlsInput {
             session.begin_period().map_err(seek_error)?
         };
         let start = started.ok_or_else(|| seek_error("nothing to seek to".into()))?;
-        let at_us = self.origin.saturating_add(start).as_micros() as i64;
+        let at_us = self.origin.saturating_add(start.at).as_micros() as i64;
         self.from_us = position.as_micros() as i64;
-        self.replace(input, info, at_us)
+        self.replace(input, info, start, at_us)
     }
 
     pub(super) fn publish(

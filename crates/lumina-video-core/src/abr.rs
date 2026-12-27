@@ -253,6 +253,19 @@ impl AbrController {
         decision
     }
 
+    pub fn record_segment(
+        &mut self,
+        bytes: usize,
+        waited: Duration,
+        media: Duration,
+    ) -> AbrDecision {
+        if bytes == 0 {
+            return AbrDecision::Stay;
+        }
+        let keeps_up = waited.mul_f64(DOWN_HEADROOM) < media;
+        self.judge(bytes, waited, keeps_up)
+    }
+
     fn judge(&mut self, window_bytes: usize, window_time: Duration, keeps_up: bool) -> AbrDecision {
         let current_rate = self.rate_of(self.current) as f64;
         let seconds = window_time.as_secs_f64();

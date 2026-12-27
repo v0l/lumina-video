@@ -61,6 +61,17 @@ fn wait_for_room(gauge: &Gauge, budget: usize) -> bool {
     !fill.closed
 }
 
+fn budget_now(
+    budget: usize,
+    live: bool,
+    variants: Option<&crate::media_info::VariantControl>,
+) -> usize {
+    variants
+        .filter(|_| !live)
+        .and_then(|v| v.read_ahead_cap())
+        .map_or(budget, |cap| cap.min(budget))
+}
+
 fn run(
     mut demuxer: Box<dyn Demuxer>,
     cmds: Receiver<Cmd>,
@@ -70,6 +81,8 @@ fn run(
 ) {
     let mut epoch = 0;
     let mut done = false;
+    let live = demuxer.is_live();
+    let variants = demuxer.variants();
     loop {
         let cmd = if done {
             match cmds.recv() {
@@ -105,7 +118,7 @@ fn run(
             }
             continue;
         }
-        if !wait_for_room(&gauge, budget) {
+        if !wait_for_room(&gauge, budget_now(budget, live, variants.as_ref())) {
             return;
         }
         let started = Instant::now();
@@ -128,6 +141,7 @@ fn run(
 pub struct ReadAhead {
     info: ContainerInfo,
     hls: Option<crate::media_info::HlsCounters>,
+    variants: Option<crate::media_info::VariantControl>,
     epoch: u64,
     cmds: Sender<Cmd>,
     out: Receiver<Item>,
@@ -162,6 +176,7 @@ impl ReadAhead {
         };
         let gauge: Gauge = Arc::new((Mutex::new(fill), Condvar::new()));
         let hls = inner.hls();
+        let variants = inner.variants();
         let shared = gauge.clone();
         let spawned = std::thread::Builder::new()
             .name("demux-read".into())
@@ -169,6 +184,7 @@ impl ReadAhead {
         ReadAhead {
             info,
             hls,
+            variants,
             epoch: 0,
             cmds: cmd_tx,
             out: out_rx,
@@ -348,6 +364,10 @@ impl Demuxer for ReadAhead {
 
     fn hls(&self) -> Option<crate::media_info::HlsCounters> {
         self.hls.clone()
+    }
+
+    fn variants(&self) -> Option<crate::media_info::VariantControl> {
+        self.variants.clone()
     }
 }
 

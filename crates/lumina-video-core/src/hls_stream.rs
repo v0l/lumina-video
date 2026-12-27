@@ -8,8 +8,13 @@ use base64::Engine;
 use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
-use crate::hls_playlist::{parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Segment};
-use crate::media_info::{is_adaptive_url, redact_credentials, HlsCounters};
+use crate::hls_playlist::{
+    parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Segment, VariantEntry,
+};
+use crate::media_info::{
+    finish_variants, is_adaptive_url, redact_credentials, HlsCounters, SegmentSample, Variant,
+    VariantControl,
+};
 use crate::network::{https_client, HttpClient, MAX_BODY_BYTES};
 use crate::packet_player::{stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS};
 use crate::ranged_http::{
@@ -81,6 +86,7 @@ struct Transfer {
     failures: u32,
     started: Instant,
     waited: Duration,
+    length: Duration,
 }
 
 impl Transfer {
@@ -98,6 +104,7 @@ impl Transfer {
             failures: 0,
             started: Instant::now(),
             waited: Duration::ZERO,
+            length: Duration::ZERO,
         }
     }
 
@@ -274,6 +281,15 @@ pub struct HlsSession {
     chunk: Bytes,
     lost_in_a_row: u32,
     failure: Option<String>,
+    control: Option<VariantControl>,
+    switched: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodStart {
+    pub at: Duration,
+    pub variant: Option<usize>,
+    pub same_timeline: bool,
 }
 
 pub fn handles(url: &str) -> bool {
@@ -286,8 +302,43 @@ pub fn handles(url: &str) -> bool {
         && !path.to_ascii_lowercase().ends_with(".mpd")
 }
 
+fn variants_of(master: &MasterPlaylist) -> Vec<Variant> {
+    let pictured = master.variants.iter().any(|v| v.height.is_some());
+    let entry = |v: &VariantEntry| Variant {
+        index: 0,
+        bitrate: v.bandwidth,
+        width: v.width,
+        height: v.height,
+        codecs: v.codecs.clone(),
+        uri: Some(v.uri.clone()),
+    };
+    finish_variants(
+        master
+            .variants
+            .iter()
+            .filter(|v| !pictured || v.height.is_some())
+            .map(entry)
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    Best,
+    Cheapest,
+}
+
+fn opening_variant(variants: &[Variant], opening: Opening) -> usize {
+    let by_rate = variants.iter().enumerate().map(|(i, v)| (v.bitrate, i));
+    match opening {
+        Opening::Best => by_rate.rev().max_by_key(|(rate, _)| *rate),
+        Opening::Cheapest => by_rate.min_by_key(|(rate, _)| *rate),
+    }
+    .map_or(0, |(_, i)| i)
+}
+
 fn left_for_master(master: &MasterPlaylist) -> Option<String> {
-    (master.variants.len() != 1 || master.renditions > 0).then(|| {
+    (master.variants.is_empty() || master.renditions > 0).then(|| {
         format!(
             "a master with {} variants and {} separate renditions is not one media playlist",
             master.variants.len(),
@@ -306,6 +357,7 @@ fn join_sequence(playlist: &MediaPlaylist) -> u64 {
 
 pub fn route(
     url: &str,
+    opening: Opening,
     deadline: Duration,
     open_within: Duration,
     cancel: Arc<AtomicBool>,
@@ -325,11 +377,18 @@ pub fn route(
     };
     let mut url = url.to_string();
     let mut playlist = fetch_playlist(&http, &url)?;
+    let mut variants = Vec::new();
+    let mut variant = 0;
     if let Playlist::Master(master) = &playlist {
         if let Some(why) = left_for_master(master) {
             return Ok(Route::Ffmpeg(why));
         }
-        url = master.variants.first().cloned().unwrap_or_default();
+        variants = variants_of(master);
+        variant = opening_variant(&variants, opening);
+        url = variants
+            .get(variant)
+            .and_then(|v| v.uri.clone())
+            .unwrap_or_default();
         playlist = fetch_playlist(&http, &url)?;
     }
     let Playlist::Media(playlist) = playlist else {
@@ -355,6 +414,8 @@ pub fn route(
         playlist.segments.len(),
         playlist.target
     );
+    let control =
+        (variants.len() > 1).then(|| VariantControl::new(variants, variant, playlist.target));
     Ok(Route::Lumina(Box::new(HlsSession {
         http,
         url,
@@ -372,6 +433,8 @@ pub fn route(
         chunk: Bytes::new(),
         lost_in_a_row: 0,
         failure: None,
+        control,
+        switched: None,
     })))
 }
 
@@ -398,6 +461,53 @@ impl HlsSession {
 
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+
+    pub fn control(&self) -> Option<VariantControl> {
+        self.control.clone()
+    }
+
+    fn switch_if_wanted(&mut self) {
+        let Some(control) = self.control.clone() else {
+            return;
+        };
+        let Some(index) = control.wanted() else {
+            return;
+        };
+        let fresh = control
+            .uri(index)
+            .ok_or_else(|| format!("no variant {index}"))
+            .and_then(|url| match fetch_playlist(&self.http, &url)? {
+                Playlist::Media(playlist) if !playlist.segments.is_empty() => Ok((url, playlist)),
+                Playlist::Media(_) => Err("the playlist has no segments".to_string()),
+                Playlist::Master(_) => Err("the variant of the master is another master".into()),
+            });
+        match fresh {
+            Err(why) => control.refuse(index, why),
+            Ok((url, playlist)) => {
+                tracing::info!(
+                    "hls variant {} -> {index} at segment {}: {}",
+                    control.fetching(),
+                    self.next,
+                    without_query(&url)
+                );
+                self.url = url;
+                self.playlist = playlist;
+                self.fetched_at = Instant::now();
+                self.changed = true;
+                self.switched = Some(index);
+                control.switched(index);
+                if self.live
+                    && self
+                        .playlist
+                        .segments
+                        .first()
+                        .is_some_and(|s| s.sequence > self.next)
+                {
+                    self.skip_to(join_sequence(&self.playlist), "the variant starts later");
+                }
+            }
+        }
     }
 
     pub fn duration(&self) -> Option<Duration> {
@@ -579,28 +689,39 @@ impl HlsSession {
             true,
         );
         transfer.sequence = Some(segment.sequence);
+        transfer.length = segment.duration;
         self.queue.push_back(transfer);
         Ok(())
     }
 
     fn starts_another_period(&self, segment: &Segment) -> bool {
         self.period.as_ref().is_some_and(|p| {
-            segment.init != p.init
+            self.switched.is_some()
+                || segment.init != p.init
                 || p.restarted
                 || (segment.discontinuity && p.segments > 0)
                 || (p.skipped && segment.period != p.number)
         })
     }
 
-    pub fn begin_period(&mut self) -> Result<Option<Duration>, String> {
+    pub fn begin_period(&mut self) -> Result<Option<PeriodStart>, String> {
         let segment = match self.held.take() {
             Some(segment) => segment,
-            None => match self.next_segment()? {
-                Some(segment) => segment,
-                None => return Ok(None),
-            },
+            None => {
+                self.switch_if_wanted();
+                match self.next_segment()? {
+                    Some(segment) => segment,
+                    None => return Ok(None),
+                }
+            }
         };
-        if self.period.is_some() {
+        let variant = self.switched.take();
+        let same_timeline = variant.is_some()
+            && self
+                .period
+                .as_ref()
+                .is_some_and(|p| p.number == segment.period && !p.restarted && !p.skipped);
+        if self.period.is_some() && !same_timeline {
             self.http.counters.update(|r| r.discontinuities += 1);
             tracing::info!("hls new timeline at segment {}", segment.sequence);
         }
@@ -622,9 +743,13 @@ impl HlsSession {
                 true,
             ));
         }
-        let start = self.time_of(segment.sequence);
+        let at = self.time_of(segment.sequence);
         self.take(segment)?;
-        Ok(Some(start))
+        Ok(Some(PeriodStart {
+            at,
+            variant,
+            same_timeline,
+        }))
     }
 
     fn transfer_failed(&mut self, transfer: Transfer, error: io::Error) -> Result<(), String> {
@@ -660,6 +785,14 @@ impl HlsSession {
                     if transfer.sequence.is_some() {
                         self.lost_in_a_row = 0;
                         self.http.counters.update(|r| r.segments += 1);
+                        if let Some(control) = &self.control {
+                            control.add_sample(SegmentSample {
+                                variant: control.fetching(),
+                                bytes: usize::try_from(transfer.received).unwrap_or(usize::MAX),
+                                waited: transfer.waited,
+                                media: transfer.length,
+                            });
+                        }
                         tracing::debug!(
                             "hls {}: {} bytes in {:?}, {:?} of it waiting on the network",
                             transfer.label,
@@ -681,6 +814,7 @@ impl HlsSession {
         if self.held.is_some() {
             return Ok(false);
         }
+        self.switch_if_wanted();
         let Some(segment) = self.next_segment()? else {
             return Ok(false);
         };

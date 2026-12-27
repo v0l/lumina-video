@@ -235,7 +235,16 @@ impl ContainerInfo {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct VariantStream {
+    pub variant: usize,
+    pub stream: StreamInfo,
+}
+
 pub trait PacketPayload: Send {
+    fn variant(&self) -> Option<&VariantStream> {
+        None
+    }
     fn bytes(&self) -> &[u8];
     fn as_any(&self) -> &dyn std::any::Any;
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
@@ -350,6 +359,10 @@ pub trait Demuxer: Send {
     fn hls(&self) -> Option<crate::media_info::HlsCounters> {
         None
     }
+
+    fn variants(&self) -> Option<crate::media_info::VariantControl> {
+        None
+    }
 }
 
 pub trait VideoDecode: Send {
@@ -412,16 +425,12 @@ pub trait DemuxerProvider: Send + Sync {
         self.open(url)
     }
 
-    fn open_variant(
+    fn open_adaptive(
         &self,
-        _url: &str,
-        _variant: &crate::media_info::Variant,
-        _cancel: Arc<std::sync::atomic::AtomicBool>,
+        url: &str,
+        cancel: Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Box<dyn Demuxer>, MediaError> {
-        Err(MediaError::Unsupported(format!(
-            "{} cannot open one variant of a stream",
-            self.name()
-        )))
+        self.open_cancellable(url, cancel)
     }
 }
 

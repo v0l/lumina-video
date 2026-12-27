@@ -196,116 +196,29 @@ fn a_switch_resumes_at_the_next_frame_not_the_start() {
     }
     d.select_variant(Some(1)).unwrap();
     let mut after = Vec::new();
-    for _ in 0..20 {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut switched = 0;
+    while switched < 20 {
+        assert!(Instant::now() < deadline, "no switch: {after:?}");
         if let Some(frame) = d.decode_next().unwrap() {
             after.push(frame.pts);
+            switched += usize::from(d.active_variant() == Some(1));
         }
     }
-    assert_eq!(d.active_variant(), Some(1));
     assert_eq!(d.metadata().height, 180);
     assert!(
         after.iter().all(|p| *p > before),
         "frames repeated after the switch: before {before:?}, after {after:?}"
     );
-    let first_after = *after.first().expect("a frame after the switch");
     let frame_interval = Duration::from_millis(40);
-    let gap = first_after.saturating_sub(before);
-    assert!(
-        gap <= frame_interval * 3,
-        "gap of {gap:?} at the switch, one frame is {frame_interval:?}"
-    );
-}
-
-#[test]
-fn a_seek_after_a_stream_switch_starts_on_a_key_frame_at_or_before_the_target() {
-    use lumina_video_core::ffmpeg_media::FfmpegDemuxerProvider;
-    use lumina_video_core::media_backend::{DemuxerProvider, StreamKind};
-    let Some(f) = fixture() else { return };
-    let first = FfmpegDemuxerProvider
-        .open(&f.url)
-        .expect("open")
-        .read()
-        .unwrap()
-        .expect("a packet");
-    let mut wrong = Vec::new();
-    for (from, to) in [(0, 0), (1, 1), (0, 1), (1, 0)] {
-        for read_before in [0, 1, 40, 90, 140] {
-            for read_between in [0, 1, 40] {
-                let mut d = FfmpegDemuxerProvider.open(&f.url).expect("open");
-                let video: Vec<_> = d
-                    .info()
-                    .streams
-                    .iter()
-                    .filter(|s| s.kind == StreamKind::Video)
-                    .map(|s| (s.index, s.time_base))
-                    .collect();
-                d.set_active_streams(&[video[from].0]).unwrap();
-                for _ in 0..read_before {
-                    d.read().unwrap().expect("a packet");
-                }
-                d.set_active_streams(&[video[to].0]).unwrap();
-                for _ in 0..read_between {
-                    d.read().unwrap().expect("a packet");
-                }
-                let second = 90_000;
-                let target = first.pts.unwrap() + 3 * second + second / 5;
-                assert_eq!(video[to].1 .1, second as i32);
-                d.seek(Duration::from_micros(target as u64 * 1_000_000 / 90_000))
-                    .unwrap();
-                let landed = std::iter::from_fn(|| d.read().unwrap())
-                    .find(|p| p.stream == video[to].0)
-                    .expect("a packet after the seek");
-                if !landed.keyframe || landed.pts.unwrap() > target {
-                    wrong.push(format!(
-                        "{from}->{to} read {read_before} then {read_between}: target {target}, landed {:?} key {}",
-                        landed.pts, landed.keyframe
-                    ));
-                }
-            }
-        }
+    let mut last = before;
+    for pts in after {
+        assert!(
+            pts.saturating_sub(last) <= frame_interval * 3,
+            "gap between {last:?} and {pts:?}, one frame is {frame_interval:?}"
+        );
+        last = pts;
     }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-#[test]
-fn a_stream_switch_after_a_seek_reads_on_from_the_seek_target() {
-    use lumina_video_core::ffmpeg_media::FfmpegDemuxerProvider;
-    use lumina_video_core::media_backend::{DemuxerProvider, StreamKind};
-    let Some(f) = fixture() else { return };
-    let mut wrong = Vec::new();
-    for (from, to) in [(0, 1), (1, 0)] {
-        for read_before in [1, 40, 140, 300] {
-            let mut d = FfmpegDemuxerProvider.open(&f.url).expect("open");
-            let video: Vec<_> = d
-                .info()
-                .streams
-                .iter()
-                .filter(|s| s.kind == StreamKind::Video)
-                .map(|s| s.index)
-                .collect();
-            d.set_active_streams(&[video[from]]).unwrap();
-            let first = d.read().unwrap().expect("a packet").pts.unwrap();
-            for _ in 1..read_before {
-                d.read().unwrap().expect("a packet");
-            }
-            let second = 90_000;
-            let target = first + 6 * second + second / 5;
-            d.seek(Duration::from_micros(target as u64 * 1_000_000 / 90_000))
-                .unwrap();
-            d.set_active_streams(&[video[to]]).unwrap();
-            let landed = std::iter::from_fn(|| d.read().unwrap())
-                .find(|p| p.stream == video[to])
-                .expect("a packet after the switch")
-                .pts
-                .unwrap();
-            if landed > target || target - landed > 3 * second {
-                wrong.push(format!(
-                    "{from}->{to} read {read_before}: target {target}, landed {landed}"
-                ));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]

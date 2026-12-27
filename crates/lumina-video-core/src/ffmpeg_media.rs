@@ -239,9 +239,16 @@ fn container_info(input: &ffmpeg::format::context::Input) -> ContainerInfo {
     }
 }
 
-struct FfPacket(ffmpeg::Packet);
+struct FfPacket(
+    ffmpeg::Packet,
+    Option<Arc<crate::media_backend::VariantStream>>,
+);
 
 impl PacketPayload for FfPacket {
+    fn variant(&self) -> Option<&crate::media_backend::VariantStream> {
+        self.1.as_deref()
+    }
+
     fn bytes(&self) -> &[u8] {
         self.0.data().unwrap_or(&[])
     }
@@ -458,6 +465,24 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         url: &str,
         cancel: Arc<AtomicBool>,
     ) -> Result<Box<dyn Demuxer>, MediaError> {
+        open_demuxer(url, crate::hls_stream::Opening::Best, cancel)
+    }
+
+    fn open_adaptive(
+        &self,
+        url: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Box<dyn Demuxer>, MediaError> {
+        open_demuxer(url, crate::hls_stream::Opening::Cheapest, cancel)
+    }
+}
+
+fn open_demuxer(
+    url: &str,
+    opening: crate::hls_stream::Opening,
+    cancel: Arc<AtomicBool>,
+) -> Result<Box<dyn Demuxer>, MediaError> {
+    {
         init()?;
         let location = input_location(url);
         let location = location.as_ref();
@@ -469,7 +494,7 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         }
         let mut left = None;
         if crate::hls_stream::handles(location) {
-            match hls::open(location, &cancel)? {
+            match hls::open(location, opening, &cancel)? {
                 hls::Opened::Lumina(opened) => {
                     let (input, info, fetch) = *opened;
                     let mut demuxer = FfmpegDemuxer::new(input, info);
@@ -529,22 +554,11 @@ impl DemuxerProvider for FfmpegDemuxerProvider {
         demuxer.counters = left;
         Ok(Box::new(demuxer))
     }
-
-    fn open_variant(
-        &self,
-        url: &str,
-        variant: &crate::media_info::Variant,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<Box<dyn Demuxer>, MediaError> {
-        let only = crate::hls_open::one_variant(url, variant).map_err(MediaError::Open)?;
-        self.open_cancellable(&only, cancel)
-    }
 }
 
 struct FfmpegDemuxer {
     input: ffmpeg::format::context::Input,
     info: ContainerInfo,
-    read_up_to_us: Option<i64>,
     hls: Option<hls::HlsInput>,
     counters: Option<crate::media_info::HlsCounters>,
 }
@@ -569,14 +583,17 @@ impl Demuxer for FfmpegDemuxer {
                             continue;
                         }
                     }
-                    self.note_video_read(packet.stream(), packet.dts().or(packet.pts()));
+                    let variant = self
+                        .hls
+                        .as_ref()
+                        .and_then(|h| h.variant_of(packet.stream()));
                     return Ok(Some(Packet {
                         stream: packet.stream(),
                         pts: packet.pts(),
                         dts: packet.dts(),
                         duration: packet.duration(),
                         keyframe: packet.is_key(),
-                        payload: Box::new(FfPacket(packet)),
+                        payload: Box::new(FfPacket(packet, variant)),
                     }));
                 }
                 Err(e) => {
@@ -646,6 +663,10 @@ impl Demuxer for FfmpegDemuxer {
         self.counters.clone()
     }
 
+    fn variants(&self) -> Option<crate::media_info::VariantControl> {
+        self.hls.as_ref().and_then(|h| h.control())
+    }
+
     fn bytes_read(&self) -> Option<u64> {
         if let Some(hls) = &self.hls {
             return Some(hls.bytes_read());
@@ -662,11 +683,6 @@ impl Demuxer for FfmpegDemuxer {
             hls.select(streams);
             return Ok(());
         }
-        let rejoin_at = (self.input.format().name() == "hls"
-            && self.can_seek()
-            && self.starts_a_video_stream(streams))
-        .then_some(self.read_up_to_us)
-        .flatten();
         // SAFETY: self.input owns an opened AVFormatContext whose streams table has
         // nb_streams valid entries, and discard is a plain field avformat reads per packet.
         unsafe {
@@ -680,9 +696,6 @@ impl Demuxer for FfmpegDemuxer {
                 };
             }
         }
-        if let Some(micros) = rejoin_at {
-            self.rejoin(micros)?;
-        }
         Ok(())
     }
 }
@@ -692,38 +705,9 @@ impl FfmpegDemuxer {
         Self {
             input,
             info,
-            read_up_to_us: None,
             hls: None,
             counters: None,
         }
-    }
-
-    fn note_video_read(&mut self, index: usize, ts: Option<i64>) {
-        let Some(base) = self
-            .input
-            .stream(index)
-            .filter(|s| s.parameters().medium() == ffmpeg::media::Type::Video)
-            .map(|s| s.time_base())
-        else {
-            return;
-        };
-        if let Some(ts) = ts {
-            self.read_up_to_us = Some(ts.rescale(base, ffmpeg::rescale::TIME_BASE));
-        }
-    }
-
-    fn starts_a_video_stream(&self, streams: &[usize]) -> bool {
-        self.input.streams().any(|stream| {
-            stream.discard() == ffmpeg::Discard::All
-                && streams.contains(&stream.index())
-                && stream.parameters().medium() == ffmpeg::media::Type::Video
-        })
-    }
-
-    fn rejoin(&mut self, micros: i64) -> Result<(), MediaError> {
-        self.seek_micros(micros)?;
-        self.read()?;
-        self.seek_micros(micros)
     }
 
     fn seek_micros(&mut self, micros: i64) -> Result<(), MediaError> {
@@ -732,9 +716,6 @@ impl FfmpegDemuxer {
         let result = self
             .seek_then_restore(stream, ts, kept)
             .map_err(|e| MediaError::Seek(format!("{e}")));
-        if result.is_ok() {
-            self.read_up_to_us = Some(micros);
-        }
         result
     }
 
@@ -910,7 +891,7 @@ impl FfPacketFactory {
             dts: ts,
             duration: 0,
             keyframe,
-            payload: Box::new(FfPacket(packet)),
+            payload: Box::new(FfPacket(packet, None)),
         }
     }
 
@@ -1090,7 +1071,7 @@ fn probe_input(url: &str, deadline: std::time::Instant) -> Option<ffmpeg::format
     init().ok()?;
     if crate::hls_stream::handles(url) {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match hls::open_within(url, left, &Arc::default()).ok()? {
+        match hls::open_within(url, crate::hls_stream::Opening::Best, left, &Arc::default()).ok()? {
             hls::Opened::Lumina(opened) => {
                 let (input, _, fetch) = *opened;
                 fetch.limit(deadline.saturating_duration_since(std::time::Instant::now()));

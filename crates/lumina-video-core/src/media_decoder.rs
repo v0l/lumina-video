@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,14 +8,14 @@ use crate::audio::AudioSamples;
 use crate::audio_policy::{self, AudioCodec, Playability, SinkCaps, TrackDesc};
 use crate::decode_path::{DecodePathInfo, DecodePathReason, StreamParams};
 use crate::media_backend::{
-    ticks_to_duration, ticks_to_us, AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo,
+    ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ContainerInfo,
     DecoderOptions, Demuxer, MediaError, MediaProviders, Packet, RawVideoDecoder, RawVideoSpec,
     Receive, StreamInfo, StreamKind, SubtitleDecode, VideoDecode, VideoDecoderProvider,
-    REQUEST_DEADLINE,
 };
 use crate::media_info::{
     normalize_language, strip_markup, subtitle_flags_from_title, validate_speed, AudioTrack,
-    Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant, VariantSwitch,
+    Chapter, EmbeddedCue, MediaInfoHandle, SubtitleKind, SubtitleTrackInfo, Variant,
+    VariantControl, VariantSwitch,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::playback_plan::DecoderCaps;
@@ -399,6 +398,9 @@ struct Adaptive {
     active: usize,
     back_off: SwitchBackOff,
     wanted: Option<Wanted>,
+    control: Option<VariantControl>,
+    switching: Option<(Wanted, Instant)>,
+    rejected: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -424,107 +426,17 @@ impl Adaptive {
 }
 
 const CHOSEN_BY_HAND: &str = "chosen by hand";
-const JOIN_POLL: Duration = Duration::from_millis(2);
-
-struct Joined {
-    demuxer: ReadAhead,
-    info: ContainerInfo,
-    video: StreamInfo,
+struct NextVariant {
+    variant: usize,
+    stream: StreamInfo,
     decoder: Box<dyn VideoDecode>,
     path: DecodePathInfo,
-}
-
-struct Join {
-    wanted: Wanted,
-    started: Instant,
-    answer: Receiver<Result<Joined, VideoError>>,
-    ready: Option<Joined>,
-    first: Option<(Packet, i64)>,
-    read_until_us: Option<i64>,
-    waiting: Option<Instant>,
-    old_ended: Option<Result<(), VideoError>>,
-}
-
-impl Join {
-    fn advance(&mut self, sent_pts_us: Option<i64>) -> Result<(), VideoError> {
-        let late = self.started.elapsed() >= REQUEST_DEADLINE;
-        if self.ready.is_none() {
-            match self.answer.try_recv() {
-                Ok(joined) => self.ready = Some(joined?),
-                Err(TryRecvError::Empty) if !late => return Ok(()),
-                Err(TryRecvError::Empty) => {
-                    return Err(VideoError::OpenFailed("the variant did not open".into()))
-                }
-                Err(TryRecvError::Disconnected) => {
-                    return Err(VideoError::OpenFailed("the variant reader stopped".into()))
-                }
-            }
-        }
-        let Some(joined) = self.ready.as_mut() else {
-            return Ok(());
-        };
-        while self.first.is_none() {
-            match joined.demuxer.try_read() {
-                Some(Ok(Some(p))) => {
-                    let at = packet_us(p.pts, &joined.video);
-                    self.read_until_us = self.read_until_us.max(at);
-                    if let Some(at) = at.filter(|at| {
-                        p.stream == joined.video.index
-                            && p.keyframe
-                            && sent_pts_us.is_none_or(|sent| *at > sent)
-                    }) {
-                        self.first = Some((p, at));
-                    }
-                }
-                Some(Ok(None)) => {
-                    return Err(VideoError::OpenFailed(
-                        "the variant ended before a picture to join at".into(),
-                    ))
-                }
-                Some(Err(e)) => return Err(video_error(e)),
-                None if late => {
-                    return Err(VideoError::OpenFailed(
-                        "the variant has no picture to join at".into(),
-                    ))
-                }
-                None => break,
-            }
-        }
-        Ok(())
-    }
-
-    fn cut_us(&self) -> Option<i64> {
-        self.first.as_ref().map(|(_, at)| *at)
-    }
-
-    fn holds_next_group(&mut self, sent: Option<Sent>) -> bool {
-        let group = sent.map_or(0, |s| s.next_dts_us - s.group_dts_us);
-        let level = sent
-            .zip(self.read_until_us)
-            .is_some_and(|(s, read)| read + group >= s.pts_us);
-        if self.first.is_some() || !level {
-            return false;
-        }
-        let since = *self.waiting.get_or_insert_with(Instant::now);
-        since.elapsed() < Duration::from_micros(group.max(0) as u64)
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Sent {
-    pts_us: i64,
-    next_dts_us: i64,
-    group_dts_us: i64,
 }
 
 enum Input {
     Packet(Packet),
     End,
     Cut,
-}
-
-fn packet_us(ticks: Option<i64>, stream: &StreamInfo) -> Option<i64> {
-    ticks_to_us(ticks?, stream.time_base)
 }
 
 fn subtitle_streams(info: &ContainerInfo) -> Vec<usize> {
@@ -562,11 +474,9 @@ pub struct MediaVideoDecoder {
     packets_since_key: u32,
     key_interval_packets: u32,
     adaptive: Option<Adaptive>,
-    join: Option<Join>,
-    joined: bool,
+    next_variant: Option<NextVariant>,
     cutting: bool,
     held: Option<Packet>,
-    sent: Option<Sent>,
     needs_key: bool,
     live: bool,
     seek_refused: bool,
@@ -603,11 +513,22 @@ impl MediaVideoDecoder {
     ) -> Result<Self, VideoError> {
         let mut demuxer = providers
             .demuxer
-            .open_cancellable(url, Arc::clone(&cancel))
+            .open_adaptive(url, Arc::clone(&cancel))
             .map_err(video_error)?;
         let info = demuxer.info().clone();
-        let map = variant_map(&info);
-        let adaptive = AbrController::new(&map.variants).map(|abr| {
+        let control = demuxer.variants();
+        let map = match &control {
+            Some(control) => VariantMap {
+                variants: control.variants(),
+                program_of: Vec::new(),
+            },
+            None => variant_map(&info),
+        };
+        let adaptive = AbrController::new(&map.variants).map(|mut abr| {
+            if let Some(control) = &control {
+                abr.pin(control.fetching());
+                control.cap_read_ahead();
+            }
             let active = abr.current();
             Adaptive {
                 map,
@@ -616,18 +537,25 @@ impl MediaVideoDecoder {
                 active,
                 back_off: SwitchBackOff::default(),
                 wanted: None,
+                control,
+                switching: None,
+                rejected: None,
             }
         });
-        let video = opening_video_stream(&info)
-            .cloned()
-            .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
+        let video = match adaptive.as_ref().filter(|a| a.control.is_some()) {
+            Some(_) => info.best(StreamKind::Video),
+            None => opening_video_stream(&info),
+        }
+        .cloned()
+        .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
         let (decoder, path) = Self::pick_decoder(&providers, &video, url, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
-        let variants = adaptive
+        let mut variants = adaptive
             .as_ref()
             .map(|a| a.map.variants.clone())
             .unwrap_or_default();
+        variants.iter_mut().for_each(|v| v.uri = None);
         let active = adaptive.as_ref().map(|a| a.active as u32);
         let live = demuxer.is_live();
         let seek_refused = !demuxer.can_seek();
@@ -682,11 +610,9 @@ impl MediaVideoDecoder {
             packets_since_key: 0,
             key_interval_packets: 0,
             adaptive,
-            join: None,
-            joined: false,
+            next_variant: None,
             cutting: false,
             held: None,
-            sent: None,
             needs_key: false,
             live,
             seek_refused,
@@ -875,11 +801,13 @@ impl MediaVideoDecoder {
         let Some(active) = self.adaptive.as_ref().map(|a| a.active) else {
             return Ok(());
         };
-        if self.join.as_ref().map(|j| j.wanted.target) == Some(wanted.target) {
-            return Ok(());
-        }
-        if !self.cutting {
-            self.join = None;
+        if let Some(a) = self.adaptive.as_mut() {
+            if let Some(control) = a.control.clone() {
+                control.request(wanted.target);
+                let done = wanted.target == active && wanted.target == control.fetching();
+                a.switching = (!done).then(|| (wanted, Instant::now()));
+                return Ok(());
+            }
         }
         if wanted.target == active {
             return Ok(());
@@ -891,14 +819,7 @@ impl MediaVideoDecoder {
             return Ok(());
         }
         let started = Instant::now();
-        let switched = if self.joined || self.demuxer.is_live() {
-            match self.start_join(wanted.clone()) {
-                Ok(()) => return Ok(()),
-                Err(e) => Err(e),
-            }
-        } else {
-            self.switch_by_seek(wanted.target)
-        };
+        let switched = self.switch_by_seek(wanted.target);
         self.settle_switch(&wanted, started, active, switched)
     }
 
@@ -950,117 +871,109 @@ impl MediaVideoDecoder {
         switched
     }
 
-    fn start_join(&mut self, wanted: Wanted) -> Result<(), VideoError> {
-        let variant = self
-            .adaptive
-            .as_ref()
-            .and_then(|a| a.map.variants.get(wanted.target))
-            .cloned()
-            .ok_or_else(|| VideoError::Generic(format!("no variant {}", wanted.target)))?;
-        let started = Instant::now();
-        let target = wanted.target;
-        let (tx, answer) = sync_channel(1);
-        let providers = Arc::clone(&self.providers);
-        let cancel = Arc::clone(&self.cancel);
-        let url = self.url.clone();
-        let hardware_disabled = self.hardware_disabled;
-        let software_fallback = self.software_fallback;
-        let frame_rate = self.video.frame_rate;
-        let position = self.last_pts.map(|p| p.saturating_add(self.origin));
-        std::thread::Builder::new()
-            .name("variant-join".into())
-            .spawn(move || {
-                let opened = (|| {
-                    let mut demuxer = providers
-                        .demuxer
-                        .open_variant(&url, &variant, cancel)
-                        .map_err(video_error)?;
-                    let info = demuxer.info().clone();
-                    let mut video = info
-                        .best(StreamKind::Video)
-                        .cloned()
-                        .ok_or_else(|| VideoError::OpenFailed("No video stream found".into()))?;
-                    video.frame_rate = frame_rate.or(video.frame_rate);
-                    if let Some(position) = position.filter(|_| demuxer.can_seek()) {
-                        match demuxer.seek(position) {
-                            Err(e) if demuxer.is_live() => {
-                                tracing::debug!("joining the variant at its live edge: {e}");
-                            }
-                            sought => sought.map_err(video_error)?,
-                        }
-                    }
-                    let (decoder, path) =
-                        Self::pick_decoder(&providers, &video, &url, hardware_disabled)?;
-                    if !software_fallback && path.is_software() {
-                        return Err(software_not_allowed(target));
-                    }
-                    demuxer
-                        .set_active_streams(&[video.index])
-                        .map_err(video_error)?;
-                    Ok(Joined {
-                        demuxer: ReadAhead::spawn_checked(demuxer),
-                        info,
-                        video,
-                        decoder,
-                        path,
-                    })
-                })();
-                let _ = tx.send(opened);
-            })
-            .map_err(|e| VideoError::Generic(format!("variant reader thread: {e}")))?;
-        self.join = Some(Join {
-            wanted,
-            started,
-            answer,
-            ready: None,
-            first: None,
-            read_until_us: None,
-            waiting: None,
-            old_ended: None,
+    fn refused_switch(&mut self, to: usize, why: VideoError) {
+        let Some(a) = self.adaptive.as_mut() else {
+            return;
+        };
+        let from = a.active;
+        let (wanted, started) = a.switching.take().unwrap_or_else(|| {
+            (
+                Wanted {
+                    target: to,
+                    why: a.abr.why().to_string(),
+                },
+                Instant::now(),
+            )
         });
-        Ok(())
-    }
-
-    fn finish_join(&mut self) {
-        self.cutting = false;
-        let Some((mut join, joined)) = self.join.take().and_then(|mut j| {
-            let joined = j.ready.take()?;
-            Some((j, joined))
-        }) else {
-            return;
-        };
-        self.demuxer = joined.demuxer;
-        self.media.add_hls(self.demuxer.hls());
-        self.info = joined.info;
-        self.video = joined.video;
-        self.decoder = joined.decoder;
-        self.path = joined.path;
-        self.joined = true;
-        self.subtitle = None;
-        self.subtitle_streams = subtitle_streams(&self.info);
-        self.eof_sent = false;
-        self.held = join.first.take().map(|(p, _)| p);
-        self.adopt_new_stream();
-        if self.selected_subtitle_stream().is_some() {
-            if let Err(e) = self.apply_active_streams() {
-                tracing::warn!("the subtitles of the new variant are not read: {e}");
-            }
-        }
-        let from = self.adaptive.as_ref().map_or(0, |a| a.active);
-        let _ = self.settle_switch(&join.wanted, join.started, from, Ok(()));
-    }
-
-    fn refuse_join(&mut self, why: VideoError) {
-        let Some(join) = self.join.take() else {
-            return;
-        };
-        let from = self.adaptive.as_ref().map_or(0, |a| a.active);
-        let _ = self.settle_switch(&join.wanted, join.started, from, Err(why));
+        let _ = self.settle_switch(&wanted, started, from, Err(why));
         if let Some(a) = self.adaptive.as_mut() {
             if a.pinned.take().is_some() {
                 self.media.update(|m| m.selected_variant = None);
             }
         }
+    }
+
+    fn switch_at(&mut self, packet: &Packet) -> bool {
+        let Some(tag) = packet.payload.variant() else {
+            return false;
+        };
+        let Some(a) = self.adaptive.as_ref() else {
+            return false;
+        };
+        if packet.stream != self.video.index || tag.variant == a.active {
+            return false;
+        }
+        if a.rejected == Some(tag.variant) {
+            self.needs_key = true;
+            return true;
+        }
+        let picked = Self::pick_decoder(
+            &self.providers,
+            &tag.stream,
+            &self.url,
+            self.hardware_disabled,
+        )
+        .and_then(|(decoder, path)| {
+            if !self.software_fallback && path.is_software() {
+                return Err(software_not_allowed(tag.variant));
+            }
+            Ok((decoder, path))
+        });
+        match picked {
+            Ok((decoder, path)) => {
+                self.next_variant = Some(NextVariant {
+                    variant: tag.variant,
+                    stream: tag.stream.clone(),
+                    decoder,
+                    path,
+                });
+                false
+            }
+            Err(e) => {
+                let active = a.active;
+                let to = tag.variant;
+                if let Some(control) = a.control.as_ref() {
+                    control.request(active);
+                }
+                self.refused_switch(to, e);
+                if let Some(a) = self.adaptive.as_mut() {
+                    a.rejected = Some(to);
+                }
+                self.needs_key = true;
+                true
+            }
+        }
+    }
+
+    fn finish_switch(&mut self) {
+        self.cutting = false;
+        let Some(next) = self.next_variant.take() else {
+            return;
+        };
+        self.video = next.stream;
+        self.decoder = next.decoder;
+        self.path = next.path;
+        self.eof_sent = false;
+        self.adopt_new_stream();
+        let Some(a) = self.adaptive.as_mut() else {
+            return;
+        };
+        let from = a.active;
+        a.rejected = None;
+        let (wanted, started) = match a.switching.take() {
+            Some(asked) if asked.0.target == next.variant => asked,
+            other => {
+                a.switching = other;
+                (
+                    Wanted {
+                        target: next.variant,
+                        why: a.abr.why().to_string(),
+                    },
+                    Instant::now(),
+                )
+            }
+        };
+        let _ = self.settle_switch(&wanted, started, from, Ok(()));
     }
 
     fn adopt_new_stream(&mut self) {
@@ -1070,7 +983,6 @@ impl MediaVideoDecoder {
             self.metadata.frame_rate = fps;
         }
         self.discard_until = self.last_pts.or(self.discard_until);
-        self.sent = None;
         self.needs_key = false;
         self.last_side = Default::default();
         self.hdr10_plus_by_pts.clear();
@@ -1081,102 +993,47 @@ impl MediaVideoDecoder {
     }
 
     fn next_input(&mut self) -> Result<Input, VideoError> {
-        if self.join.is_none() {
-            if let Some(p) = self.held.take() {
-                return Ok(Input::Packet(p));
-            }
-        }
         if let Some(wanted) = self.adaptive.as_mut().and_then(|a| a.wanted.take()) {
             let _ = self.switch_variant(wanted);
         }
         loop {
-            let Some(join) = self.join.as_mut() else {
-                return self.read_packet();
+            let input = match self.held.take() {
+                Some(p) => Input::Packet(p),
+                None => self.read_packet()?,
             };
-            if let Err(why) = join.advance(self.sent.map(|s| s.pts_us)) {
-                let ended = join.old_ended.take();
-                self.refuse_join(why);
-                return match ended {
-                    Some(ended) => ended.map(|()| Input::End),
-                    None => self.read_packet(),
-                };
-            }
-            let cut = join.cut_us();
-            let reached = self
-                .sent
-                .zip(cut)
-                .is_some_and(|(sent, cut)| sent.next_dts_us >= cut);
-            if cut.is_some() && (reached || join.old_ended.is_some()) {
-                return Ok(Input::Cut);
-            }
-            if join.started.elapsed() >= REQUEST_DEADLINE {
-                let ahead = self
-                    .sent
-                    .zip(cut)
-                    .map_or(0, |(sent, cut)| cut - sent.next_dts_us);
-                if ahead <= REQUEST_DEADLINE.as_micros() as i64 {
-                    return Ok(Input::Cut);
-                }
-                self.refuse_join(VideoError::OpenFailed(
-                    "the variant is not on the same timeline".into(),
-                ));
+            let Input::Packet(p) = input else {
+                return Ok(input);
+            };
+            if self.switch_at(&p) {
                 continue;
             }
-            if join.old_ended.is_none() {
-                let next = match self.held.take() {
-                    Some(p) => Some(Ok(Some(p))),
-                    None => self.demuxer.try_read(),
-                };
-                match next {
-                    Some(Ok(Some(p)))
-                        if p.keyframe
-                            && p.stream == self.video.index
-                            && join.holds_next_group(self.sent) =>
-                    {
-                        self.held = Some(p);
-                    }
-                    Some(Ok(Some(p))) => {
-                        join.waiting = None;
-                        let at = packet_us(p.dts.or(p.pts), &self.video);
-                        let past = p.stream == self.video.index
-                            && at.zip(cut).is_some_and(|(at, cut)| at >= cut);
-                        if past {
-                            return Ok(Input::Cut);
-                        }
-                        return Ok(Input::Packet(p));
-                    }
-                    Some(Ok(None)) => join.old_ended = Some(Ok(())),
-                    Some(Err(e)) => join.old_ended = Some(Err(video_error(e))),
-                    None => {}
-                }
+            if self.next_variant.is_some() {
+                self.held = Some(p);
+                return Ok(Input::Cut);
             }
-            std::thread::sleep(JOIN_POLL);
+            return Ok(Input::Packet(p));
         }
     }
 
-    fn note_sent(&mut self, packet: &Packet) {
-        let Some(pts_us) = packet_us(packet.pts.or(packet.dts), &self.video) else {
+    fn follow_variants(&mut self) {
+        let Some(control) = self.adaptive.as_ref().and_then(|a| a.control.clone()) else {
             return;
         };
-        let dts_us = packet_us(packet.dts.or(packet.pts), &self.video).unwrap_or(pts_us);
-        let length_us = ticks_to_us(packet.duration, self.video.time_base).unwrap_or(0);
-        self.sent = Some(Sent {
-            pts_us: self.sent.map_or(pts_us, |s| s.pts_us.max(pts_us)),
-            next_dts_us: dts_us + length_us,
-            group_dts_us: self
-                .sent
-                .filter(|_| !packet.keyframe)
-                .map_or(dts_us, |s| s.group_dts_us),
-        });
-    }
-
-    fn past_the_cut(&self, pts: Duration) -> bool {
-        self.cutting
-            && self
-                .join
-                .as_ref()
-                .and_then(Join::cut_us)
-                .is_some_and(|cut| pts.as_micros() as i64 >= cut)
+        if let Some((to, why)) = control.take_refused() {
+            self.refused_switch(to, VideoError::OpenFailed(why));
+        }
+        let Some(sample) = control.take_sample() else {
+            return;
+        };
+        let Some(a) = self.adaptive.as_mut() else {
+            return;
+        };
+        if a.pinned.is_none() && sample.variant == a.abr.current() {
+            let decision = a
+                .abr
+                .record_segment(sample.bytes, sample.waited, sample.media);
+            a.decided(decision);
+        }
     }
 
     fn switch_by_seek(&mut self, variant: usize) -> Result<(), VideoError> {
@@ -1275,8 +1132,9 @@ impl MediaVideoDecoder {
                 m.seek_refused = seek_refused;
             });
         }
+        self.follow_variants();
         if let (Some(p), Some(a)) = (&packet, self.adaptive.as_mut()) {
-            if a.pinned.is_none() {
+            if a.pinned.is_none() && a.control.is_none() {
                 let bytes = p.bytes().len();
                 let decision = if live {
                     let media =
@@ -1302,12 +1160,9 @@ impl MediaVideoDecoder {
         self.demuxer
             .seek(position.saturating_add(self.origin))
             .map_err(video_error)?;
-        if self.join.take().is_some() {
-            self.resync_abr_to_active();
-        }
+        self.next_variant = None;
         self.cutting = false;
         self.held = None;
-        self.sent = None;
         self.needs_key = false;
         self.decoder.flush();
         self.hardware_errors = 0;
@@ -1453,7 +1308,7 @@ impl MediaVideoDecoder {
         let Some(a) = self.adaptive.as_mut() else {
             return;
         };
-        if a.pinned.is_some() || self.join.is_some() || !self.path.is_software() {
+        if a.pinned.is_some() || self.next_variant.is_some() || !self.path.is_software() {
             return;
         }
         let decision = a.abr.record_decode(per_frame, interval);
@@ -1471,7 +1326,7 @@ impl MediaVideoDecoder {
                 Ok(received) => received,
                 Err(e) if self.cutting => {
                     tracing::debug!("the last pictures before a variant switch: {e}");
-                    self.finish_join();
+                    self.finish_switch();
                     continue;
                 }
                 Err(e) => {
@@ -1481,12 +1336,9 @@ impl MediaVideoDecoder {
             };
             decode_time += received_at.elapsed();
             match received {
-                Receive::Finished | Receive::NeedInput if self.cutting => self.finish_join(),
+                Receive::Finished | Receive::NeedInput if self.cutting => self.finish_switch(),
                 Receive::Item(mut frame) => {
                     let spent = std::mem::take(&mut decode_time);
-                    if self.past_the_cut(frame.pts) {
-                        continue;
-                    }
                     self.note_decode_time(spent);
                     self.hardware_errors = 0;
                     self.hardware_silent_packets = 0;
@@ -1523,7 +1375,6 @@ impl MediaVideoDecoder {
                                 continue;
                             }
                             self.needs_key = false;
-                            self.note_sent(&p);
                             self.note_hdr10_plus(&p);
                             let sent_at = Instant::now();
                             if let Err(e) = self.decoder.send(&p) {
@@ -1750,7 +1601,7 @@ impl MediaAudioDecoder {
         relative: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, MediaError> {
-        let mut demuxer = providers.demuxer.open_cancellable(url, cancel)?;
+        let mut demuxer = providers.demuxer.open_adaptive(url, cancel)?;
         let info = demuxer.info().clone();
         let tracks = audio_track_indices(&info);
         let stream = preferred_audio_stream(&info, providers.audio.as_ref())
@@ -2707,9 +2558,9 @@ mod tests {
                 "media_decoder::hand_over_to_software" => {
                     live_plays_on(|d| d.hand_over_to_software("lost".into()).unwrap())
                 }
-                "media_decoder::switch_by_seek" | "media_decoder::start_join" => {
-                    live_plays_on(|d| d.select_variant(Some(0)).unwrap())
-                }
+                "media_decoder::switch_by_seek" => live_plays_on(|d| {
+                    assert!(d.select_variant(Some(0)).is_err());
+                }),
                 "media_decoder::reopen_after" => {
                     let mut d = live_audio();
                     let heard: Vec<_> = (0..3)
@@ -2742,20 +2593,25 @@ mod tests {
         let media = decoder.media_info().unwrap();
         let mut pts = pull_pts(&mut decoder, 2);
         let before: *const dyn VideoDecode = &*decoder.decoder;
+        let control = VariantControl::new(media.snapshot().variants, 1, Duration::from_secs(2));
+        if let Some(a) = decoder.adaptive.as_mut() {
+            a.control = Some(control.clone());
+        }
         for _ in 0..5 {
             if let Some(a) = decoder.adaptive.as_mut() {
                 a.decided(AbrDecision::Switch(0));
             }
             pts.extend(pull_pts(&mut decoder, 3));
-            let started = Instant::now();
-            while decoder.join.is_some() && started.elapsed() < Duration::from_secs(5) {
-                pts.extend(pull_pts(&mut decoder, 1));
+            if control.wanted() == Some(0) {
+                control.refuse(0, "the playlist is gone".into());
             }
+            pts.extend(pull_pts(&mut decoder, 3));
         }
         let switches = media.variant_switches();
         assert_eq!((switches.switched, switches.refused), (0, 1));
         let refused = switches.recent[0].refused.clone().unwrap();
-        assert!(refused.contains("cannot open one variant"), "{refused}");
+        assert!(refused.contains("the playlist is gone"), "{refused}");
+        assert_eq!(control.wanted(), None);
         assert!(std::ptr::addr_eq(before, &*decoder.decoder));
         assert_eq!(decoder.active_variant(), Some(1));
         assert_eq!(decoder.abr_current(), Some(1));

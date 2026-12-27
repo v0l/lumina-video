@@ -31,8 +31,17 @@ pub struct MediaPlaylist {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantEntry {
+    pub uri: String,
+    pub bandwidth: u64,
+    pub codecs: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterPlaylist {
-    pub variants: Vec<String>,
+    pub variants: Vec<VariantEntry>,
     pub renditions: usize,
 }
 
@@ -60,7 +69,17 @@ pub fn parse(base_url: &str, body: &[u8]) -> Result<Playlist, String> {
                 .variants
                 .iter()
                 .filter(|v| !v.is_i_frame)
-                .map(|v| resolve(&v.uri))
+                .map(|v| VariantEntry {
+                    uri: resolve(&v.uri),
+                    bandwidth: v.bandwidth,
+                    codecs: v.codecs.clone(),
+                    width: v
+                        .resolution
+                        .map(|r| r.width.min(u64::from(u32::MAX)) as u32),
+                    height: v
+                        .resolution
+                        .map(|r| r.height.min(u64::from(u32::MAX)) as u32),
+                })
                 .collect(),
             renditions: master
                 .alternatives

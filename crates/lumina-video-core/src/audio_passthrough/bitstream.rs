@@ -39,7 +39,7 @@ impl BitstreamReader {
         relative: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, MediaError> {
-        let mut demuxer = providers.demuxer.open_cancellable(url, cancel)?;
+        let mut demuxer = providers.demuxer.open_adaptive(url, cancel)?;
         let info = demuxer.info().clone();
         let stream = initial_audio_stream(&info)
             .cloned()

@@ -467,11 +467,6 @@ fn every_ffmpeg_hls_open_asks_the_server_to_close_the_connection() {
     let dir = common::scratch_dir("hls-fetch-close");
     hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
     std::fs::copy(dir.join("v.m3u8"), dir.join("listing")).unwrap();
-    std::fs::write(
-        dir.join("two.m3u8"),
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nv.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nv.m3u8\n",
-    )
-    .unwrap();
     type Opener = fn(&str);
     let demux: Opener = |url| drop(open(url));
     let probe: Opener = |url| {
@@ -481,9 +476,7 @@ fn every_ffmpeg_hls_open_asks_the_server_to_close_the_connection() {
         ))
     };
     let cases = [
-        ("demuxer, master", "two.m3u8", demux),
         ("demuxer, no extension", "listing", demux),
-        ("probe, master", "two.m3u8", probe),
         ("probe, no extension", "listing", probe),
     ];
     for (case, address, opener) in cases {
@@ -1005,6 +998,59 @@ fn a_master_with_one_muxed_variant_is_fetched_by_lumina() {
 }
 
 #[test]
+fn a_variant_asked_for_is_fetched_from_the_next_segment_without_reopening() {
+    let dir = common::scratch_dir("hls-fetch-switch");
+    hls(&dir, 8, "low", &["-hls_playlist_type", "vod"]);
+    hls(&dir, 8, "high", &["-hls_playlist_type", "vod"]);
+    std::fs::write(
+        dir.join("master.m3u8"),
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nhigh.m3u8\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("master.m3u8"));
+    let variants = demuxer.variants().expect("two variants");
+    assert_eq!((variants.fetching(), variants.variants().len()), (0, 2));
+    let video = demuxer.info().best(StreamKind::Video).expect("video").index;
+    let mut pts = Vec::new();
+    let mut tagged = Vec::new();
+    let mut asked = None;
+    while let Some(packet) = demuxer.read().expect("read") {
+        if packet.stream != video {
+            continue;
+        }
+        pts.push(packet.pts.expect("pts"));
+        let tag = packet.payload.variant().map(|v| v.variant);
+        if tagged.last() != Some(&tag) {
+            tagged.push(tag);
+        }
+        if pts.len() == 10 && asked.is_none() {
+            variants.request(1);
+            asked = Some(1);
+        }
+        if pts.len() == 100 && asked == Some(1) {
+            variants.request(0);
+            asked = Some(0);
+        }
+    }
+    assert_eq!(tagged, [None, Some(1), Some(0)]);
+    assert_eq!(pts.len(), 200);
+    pts.sort_unstable();
+    assert!(pts.windows(2).all(|w| w[1] - w[0] == 3600), "{pts:?}");
+    let segments: Vec<String> = server
+        .paths()
+        .into_iter()
+        .filter(|p| p.ends_with(".ts"))
+        .collect();
+    assert_eq!(
+        segments.len(),
+        8,
+        "a segment was fetched twice: {segments:?}"
+    );
+    server.assert_only_lumina();
+}
+
+#[test]
 fn what_lumina_does_not_fetch_is_left_to_ffmpeg_with_the_reason() {
     let dir = common::scratch_dir("hls-fetch-left");
     hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
@@ -1025,17 +1071,10 @@ fn what_lumina_does_not_fetch_is_left_to_ffmpeg_with_the_reason() {
             "key.info",
         ],
     );
-    std::fs::write(
-        dir.join("two.m3u8"),
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nv.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nv.m3u8\n",
-    )
-    .unwrap();
     let server = serve(dir.clone(), Options::default());
-    for (name, reason) in [("aes.m3u8", "AES-128"), ("two.m3u8", "2 variants")] {
-        let demuxer = open(&server.url(name));
-        let report = demuxer.hls().expect("counters").report();
-        assert!(!report.fetched_by_lumina, "{report:?}");
-        let why = report.left_to_ffmpeg.expect("a reason");
-        assert!(why.contains(reason), "{why}");
-    }
+    let demuxer = open(&server.url("aes.m3u8"));
+    let report = demuxer.hls().expect("counters").report();
+    assert!(!report.fetched_by_lumina, "{report:?}");
+    let why = report.left_to_ffmpeg.expect("a reason");
+    assert!(why.contains("AES-128"), "{why}");
 }
