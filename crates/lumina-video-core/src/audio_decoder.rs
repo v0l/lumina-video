@@ -157,6 +157,10 @@ mod imp {
             self.inner.set_output_rate(sample_rate);
         }
 
+        pub fn hls(&self) -> Option<crate::media_info::HlsCounters> {
+            self.inner.hls()
+        }
+
         pub fn adopt_origin(&mut self, origin: Duration) {
             self.inner.adopt_origin(origin);
         }

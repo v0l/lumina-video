@@ -1716,6 +1716,9 @@ fn audio_thread_main(
             if let Some(origin) = handle.timeline_origin() {
                 d.adopt_origin(origin);
             }
+            if let Some(media) = &media {
+                media.add_hls(d.hls());
+            }
             d
         }
         Err(e) => {

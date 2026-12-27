@@ -72,6 +72,12 @@ pub mod ffmpeg_media;
 pub mod gpu_memory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod hls_open;
+pub mod hls_playlist;
+#[cfg(all(
+    ffmpeg_backend,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+pub mod hls_stream;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_clock;

@@ -55,6 +55,48 @@ pub struct Variant {
     pub uri: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HlsReport {
+    pub fetched_by_lumina: bool,
+    pub left_to_ffmpeg: Option<String>,
+    pub playlists: u64,
+    pub segments: u64,
+    pub bytes: u64,
+    pub retries: u64,
+    pub stalls: u64,
+    pub skipped: u64,
+    pub discontinuities: u64,
+}
+
+impl HlsReport {
+    pub fn add(&mut self, other: &HlsReport) {
+        self.fetched_by_lumina |= other.fetched_by_lumina;
+        if self.left_to_ffmpeg.is_none() {
+            self.left_to_ffmpeg = other.left_to_ffmpeg.clone();
+        }
+        self.playlists += other.playlists;
+        self.segments += other.segments;
+        self.bytes += other.bytes;
+        self.retries += other.retries;
+        self.stalls += other.stalls;
+        self.skipped += other.skipped;
+        self.discontinuities += other.discontinuities;
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HlsCounters(Arc<Mutex<HlsReport>>);
+
+impl HlsCounters {
+    pub fn report(&self) -> HlsReport {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut HlsReport)) {
+        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct MediaInfo {
     pub audio_tracks: Vec<AudioTrack>,
@@ -68,6 +110,7 @@ pub struct MediaInfo {
     pub speed: f32,
     pub live: bool,
     pub seek_refused: bool,
+    pub hls: Option<HlsReport>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,6 +146,7 @@ struct MediaState {
     #[cfg(not(target_arch = "wasm32"))]
     audio_out: Option<crate::player_api::AudioOut>,
     player_error: Option<String>,
+    hls: Vec<HlsCounters>,
 }
 
 #[derive(Clone)]
@@ -130,7 +174,18 @@ impl MediaInfoHandle {
     }
 
     pub fn snapshot(&self) -> MediaInfo {
-        self.state().info.clone()
+        let state = self.state();
+        let mut info = state.info.clone();
+        for counters in &state.hls {
+            info.hls
+                .get_or_insert_with(HlsReport::default)
+                .add(&counters.report());
+        }
+        info
+    }
+
+    pub fn add_hls(&self, counters: Option<HlsCounters>) {
+        self.state().hls.extend(counters);
     }
 
     pub fn update(&self, f: impl FnOnce(&mut MediaInfo)) {
@@ -498,69 +553,34 @@ impl HlsMedia {
     }
 }
 
-fn parse_byte_range(spec: &str, next_offset: Option<u64>) -> Option<(u64, u64)> {
-    let (len, offset) = match spec.split_once('@') {
-        Some((len, offset)) => (len.trim().parse::<u64>().ok()?, offset.trim().parse().ok()?),
-        None => (spec.trim().parse::<u64>().ok()?, next_offset?),
-    };
-    Some((offset, len))
-}
-
 pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
-    let base = url::Url::parse(base_url).ok();
-    let resolve = |raw: &str| -> String {
-        base.as_ref()
-            .and_then(|b| b.join(raw).ok())
-            .map(String::from)
-            .unwrap_or_else(|| raw.to_string())
+    let Ok(crate::hls_playlist::Playlist::Media(playlist)) =
+        crate::hls_playlist::parse(base_url, body.as_bytes())
+    else {
+        return HlsMedia::default();
     };
-    let mut media = HlsMedia::default();
-    let mut current_map: Option<(String, Option<(u64, u64)>)> = None;
-    let mut emitted_map: Option<(String, Option<(u64, u64)>)> = None;
-    let mut pending_range: Option<String> = None;
-    let mut next_offsets: std::collections::HashMap<String, u64> = Default::default();
-    for line in body.lines().map(str::trim) {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(attrs) = line.strip_prefix("#EXT-X-MAP:") {
-            let attrs = parse_attributes(attrs);
-            current_map = attribute(&attrs, "URI").map(|uri| {
-                let range = attribute(&attrs, "BYTERANGE").and_then(|r| parse_byte_range(r, None));
-                (resolve(uri), range)
-            });
-        } else if let Some(attrs) = line.strip_prefix("#EXT-X-KEY:") {
-            let attrs = parse_attributes(attrs);
-            let method = attribute(&attrs, "METHOD").unwrap_or("NONE");
-            media.encryption = (!method.eq_ignore_ascii_case("NONE")).then(|| method.to_string());
-        } else if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            pending_range = Some(spec.to_string());
-        } else if line.starts_with("#EXT-X-ENDLIST") {
-            media.ended = true;
-        } else if !line.starts_with('#') {
-            if current_map != emitted_map {
-                if let Some((uri, range)) = current_map.clone() {
-                    media.parts.push(HlsPart {
-                        uri,
-                        range,
-                        is_init: true,
-                    });
-                }
-                emitted_map = current_map.clone();
+    let mut media = HlsMedia {
+        parts: Vec::new(),
+        ended: playlist.ended,
+        encryption: playlist.segments.iter().find_map(|s| s.key.clone()),
+    };
+    let mut emitted = None;
+    for segment in playlist.segments {
+        if segment.init != emitted {
+            if let Some(init) = segment.init.clone() {
+                media.parts.push(HlsPart {
+                    uri: init.uri,
+                    range: init.range,
+                    is_init: true,
+                });
             }
-            let uri = resolve(line);
-            let range = pending_range
-                .take()
-                .and_then(|spec| parse_byte_range(&spec, next_offsets.get(&uri).copied()));
-            if let Some((offset, len)) = range {
-                next_offsets.insert(uri.clone(), offset + len);
-            }
-            media.parts.push(HlsPart {
-                uri,
-                range,
-                is_init: false,
-            });
+            emitted = segment.init.clone();
         }
+        media.parts.push(HlsPart {
+            uri: segment.uri,
+            range: segment.range,
+            is_init: false,
+        });
     }
     media
 }
@@ -647,8 +667,24 @@ fn redact_userinfo(text: &str) -> String {
     out
 }
 
+fn redact_inline_data(text: &str) -> String {
+    const MARK: &str = ";base64,";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(MARK) {
+        let (head, tail) = rest.split_at(at + MARK.len());
+        out.push_str(head);
+        out.push_str(REDACTED);
+        rest = tail
+            .find(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)))
+            .map_or("", |end| tail.get(end..).unwrap_or(""));
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn redact_credentials(text: &str) -> String {
-    let text = redact_userinfo(text);
+    let text = redact_userinfo(&redact_inline_data(text));
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     while let Some(at) = rest.find(['=', ':']) {

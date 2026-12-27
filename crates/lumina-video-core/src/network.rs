@@ -21,7 +21,7 @@ pub fn ensure_crypto_provider() {
 }
 
 /// Default max body size (20MB) for general HTTP requests
-const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 20 * 1024 * 1024;
 
 /// Max body size for video downloads (1GB)
 const MAX_VIDEO_BODY_BYTES: usize = 1024 * 1024 * 1024;
@@ -208,6 +208,8 @@ pub(crate) fn https_client() -> Result<HttpClient, HyperHttpError> {
     Ok(Client::builder(TokioExecutor::new()).build(https))
 }
 
+pub(crate) const USER_AGENT: &str = concat!("lumina-video/", env!("CARGO_PKG_VERSION"));
+
 pub(crate) async fn send_following_redirects(
     client: &HttpClient,
     current_uri: &mut Uri,
@@ -219,11 +221,16 @@ pub(crate) async fn send_following_redirects(
         let authority = current_uri.authority().ok_or(HyperHttpError::Host)?.clone();
         let mut builder = Request::builder()
             .uri(current_uri.clone())
-            .header(hyper::header::HOST, authority.as_str());
+            .header(hyper::header::HOST, authority.as_str())
+            .header(header::USER_AGENT, USER_AGENT);
         if let Some((offset, len)) = range {
             builder = builder.header(
                 header::RANGE,
-                format!("bytes={}-{}", offset, offset + len.saturating_sub(1)),
+                format!(
+                    "bytes={}-{}",
+                    offset,
+                    offset.saturating_add(len.saturating_sub(1))
+                ),
             );
         }
         let req = builder
