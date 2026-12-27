@@ -592,12 +592,8 @@ pub fn options_for(need: &StreamNeed) -> DecodeOptions {
             })
             .collect();
         let options = options_from(need, hardware, &crate::capabilities::software_decoders());
-        #[cfg(not(target_os = "linux"))]
-        {
-            return options;
-        }
         #[cfg(target_os = "linux")]
-        {
+        let options = {
             let mut options = options;
             options.devices = physical_reports(
                 crate::gpu_memory::cuda_devices(),
@@ -606,7 +602,8 @@ pub fn options_for(need: &StreamNeed) -> DecodeOptions {
                 ),
             );
             options
-        }
+        };
+        options
     }
     #[cfg(not(all(feature = "hwmedia", ffmpeg_backend)))]
     {
