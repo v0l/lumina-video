@@ -612,7 +612,7 @@ impl HlsSession {
         let Some(control) = self.control.clone() else {
             return;
         };
-        let Some(index) = control.wanted() else {
+        let Some(index) = control.take_wanted() else {
             return;
         };
         let fresh = control

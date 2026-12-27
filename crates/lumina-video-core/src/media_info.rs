@@ -72,6 +72,7 @@ struct VariantState {
     capped: bool,
     fetching: usize,
     wanted: Option<usize>,
+    taken: Option<usize>,
     refused: Option<(usize, String)>,
     sample: Option<SegmentSample>,
 }
@@ -125,18 +126,24 @@ impl VariantControl {
         self.state().fetching
     }
 
-    pub fn request(&self, index: usize) {
+    pub fn request(&self, index: usize) -> Option<usize> {
         let mut state = self.state();
-        state.wanted = (index != state.fetching).then_some(index);
+        let heading = state.taken.unwrap_or(state.fetching);
+        let wanted = (index != heading).then_some(index);
+        std::mem::replace(&mut state.wanted, wanted).filter(|&old| Some(old) != wanted)
     }
 
-    pub fn wanted(&self) -> Option<usize> {
-        self.state().wanted
+    pub fn take_wanted(&self) -> Option<usize> {
+        let mut state = self.state();
+        let wanted = state.wanted.take();
+        state.taken = wanted.or(state.taken);
+        wanted
     }
 
     pub fn switched(&self, index: usize) {
         let mut state = self.state();
         state.fetching = index;
+        state.taken = None;
         if state.wanted == Some(index) {
             state.wanted = None;
         }
@@ -144,7 +151,8 @@ impl VariantControl {
 
     pub fn refuse(&self, index: usize, why: String) {
         let mut state = self.state();
-        if state.wanted == Some(index) {
+        state.taken = None;
+        if state.wanted == Some(index) || state.wanted == Some(state.fetching) {
             state.wanted = None;
         }
         state.refused = Some((index, why));

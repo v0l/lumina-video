@@ -344,15 +344,18 @@ struct Wanted {
 impl Adaptive {
     fn take_asked(&mut self, variant: usize) -> (Wanted, Instant) {
         match self.switching.iter().position(|(w, _)| w.target == variant) {
-            Some(at) => self.switching.remove(at),
-            None => (
+            Some(at) => self.switching.drain(..=at).next_back(),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            (
                 Wanted {
                     target: variant,
                     why: self.abr.why().to_string(),
                 },
                 Instant::now(),
-            ),
-        }
+            )
+        })
     }
 
     fn decided(&mut self, decision: AbrDecision) {
@@ -736,12 +739,12 @@ impl MediaVideoDecoder {
         let Some(a) = self.adaptive.as_mut() else {
             return;
         };
-        let fetching = a.control.fetching();
-        a.control.request(wanted.target);
-        a.switching
-            .retain(|(w, _)| w.target == fetching && fetching != a.active);
-        let there = wanted.target == a.active && wanted.target == fetching;
-        if !there && !a.switching.iter().any(|(w, _)| w.target == wanted.target) {
+        let dropped = a.control.request(wanted.target);
+        a.switching.retain(|(w, _)| Some(w.target) != dropped);
+        let there = a.switching.is_empty()
+            && wanted.target == a.active
+            && wanted.target == a.control.fetching();
+        if !there && a.switching.last().map(|(w, _)| w.target) != Some(wanted.target) {
             a.switching.push((wanted, Instant::now()));
         }
     }
@@ -798,7 +801,14 @@ impl MediaVideoDecoder {
             return;
         };
         let from = a.active;
-        let (wanted, started) = a.take_asked(to);
+        let asked = a.switching.iter().position(|(w, _)| w.target == to);
+        let (wanted, started) = match asked {
+            Some(at) => a.switching.remove(at),
+            None => a.take_asked(to),
+        };
+        if a.control.fetching() == from {
+            a.switching.retain(|(w, _)| w.target != from);
+        }
         self.settle_switch(&wanted, started, from, Err(why));
         if let Some(a) = self.adaptive.as_mut() {
             if a.pinned.take().is_some() {
@@ -1630,6 +1640,7 @@ impl MediaAudioDecoder {
 mod tests {
     use super::*;
     use crate::media_backend::{ProgramInfo, VariantStream};
+    use std::sync::atomic::Ordering;
 
     fn video(index: usize, h: u32) -> StreamInfo {
         StreamInfo {
@@ -1759,7 +1770,18 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct Gate {
+        refusing: AtomicBool,
+        fetch_held: AtomicBool,
+        arrival_held: AtomicBool,
+        taken: AtomicBool,
+    }
+
     struct FakeDemuxer {
+        gate: Arc<Gate>,
+        taken: Option<usize>,
+        coming: Option<VariantStream>,
         live: bool,
         info: ContainerInfo,
         seek_works: bool,
@@ -1773,13 +1795,31 @@ mod tests {
 
     impl FakeDemuxer {
         fn follow_requests(&mut self) {
+            let refusing = self.gate.refusing.load(Ordering::SeqCst);
+            if self.coming.is_none() || refusing {
+                self.take_request();
+            }
+            if !self.gate.arrival_held.load(Ordering::SeqCst) {
+                if let Some(coming) = self.coming.take() {
+                    self.tag = Some(coming);
+                }
+            }
+        }
+
+        fn take_request(&mut self) {
             let Some(control) = self.control.as_ref() else {
                 return;
             };
-            let Some(wanted) = control.wanted() else {
+            let Some(wanted) = self.taken.or_else(|| control.take_wanted()) else {
                 return;
             };
-            if !self.seek_works {
+            if self.gate.fetch_held.load(Ordering::SeqCst) {
+                self.taken = Some(wanted);
+                self.gate.taken.store(true, Ordering::SeqCst);
+                return;
+            }
+            self.taken = None;
+            if !self.seek_works || self.gate.refusing.load(Ordering::SeqCst) {
                 control.refuse(wanted, "the playlist is gone".into());
                 return;
             }
@@ -1789,7 +1829,7 @@ mod tests {
                 .get(wanted)
                 .and_then(|v| v.height)
                 .unwrap_or_default();
-            self.tag = Some(VariantStream {
+            self.coming = Some(VariantStream {
                 variant: wanted,
                 stream: video(0, height),
             });
@@ -2408,6 +2448,7 @@ mod tests {
     }
 
     struct FakeDemuxerProvider {
+        gate: Arc<Gate>,
         info: ContainerInfo,
         seek_works: bool,
         first_key_at: u64,
@@ -2443,6 +2484,9 @@ mod tests {
                 )
             });
             Ok(Box::new(FakeDemuxer {
+                gate: Arc::clone(&self.gate),
+                taken: None,
+                coming: None,
                 control,
                 tag: None,
                 live: url == LIVE_EDGE,
@@ -2457,8 +2501,17 @@ mod tests {
     }
 
     fn fake_providers(info: ContainerInfo, seek_works: bool) -> Arc<MediaProviders> {
+        gated_providers(info, seek_works, Arc::default())
+    }
+
+    fn gated_providers(
+        info: ContainerInfo,
+        seek_works: bool,
+        gate: Arc<Gate>,
+    ) -> Arc<MediaProviders> {
         Arc::new(MediaProviders {
             demuxer: Arc::new(FakeDemuxerProvider {
+                gate,
                 info,
                 seek_works,
                 first_key_at: 0,
@@ -2628,6 +2681,7 @@ mod tests {
     ) -> Arc<MediaProviders> {
         Arc::new(MediaProviders {
             demuxer: Arc::new(FakeDemuxerProvider {
+                gate: Arc::default(),
                 info: two_variant_info(),
                 seek_works: true,
                 first_key_at: join_at,
@@ -2774,6 +2828,7 @@ mod tests {
     fn a_hardware_decoder_still_filling_its_pipeline_is_not_a_failure() {
         let providers = Arc::new(MediaProviders {
             demuxer: Arc::new(FakeDemuxerProvider {
+                gate: Arc::default(),
                 info: two_variant_info(),
                 seek_works: true,
                 first_key_at: 0,
@@ -3053,34 +3108,107 @@ mod tests {
         assert_eq!(decoder.last_side.mastering, None);
     }
 
-    #[test]
-    fn a_second_ask_before_the_first_switch_arrives_keeps_the_firsts_reason() {
+    fn ask(target: usize, why: &str) -> Wanted {
+        Wanted {
+            target,
+            why: why.into(),
+        }
+    }
+
+    fn reasons_of_two_asks(held: fn(&Gate) -> &AtomicBool) -> Vec<(u32, String, bool)> {
         let mut info = two_variant_info();
         info.programs.push(program(2, 800_000, Some(270), vec![0]));
-        let providers = fake_providers(info, true);
+        let gate = Arc::new(Gate::default());
+        held(&gate).store(true, Ordering::SeqCst);
+        let providers = gated_providers(info, true, Arc::clone(&gate));
         let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
         let media = decoder.media_info().expect("media");
         pull_frames(&mut decoder, 2);
-        let ask = |target, why: &str| Wanted {
-            target,
-            why: why.into(),
-        };
         decoder.switch_variant(ask(2, "first"));
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while decoder.adaptive.as_ref().map(|a| a.control.fetching()) != Some(2) {
-            assert!(Instant::now() < deadline, "never fetched");
-            pull_frames(&mut decoder, 1);
-        }
+        pull_until(&mut decoder, |d| {
+            gate.taken.load(Ordering::SeqCst)
+                || d.adaptive.as_ref().map(|a| a.control.fetching()) == Some(2)
+        });
         assert_eq!(decoder.active_variant(), Some(1), "already arrived");
         decoder.switch_variant(ask(0, "second"));
+        held(&gate).store(false, Ordering::SeqCst);
         pull_until(&mut decoder, |d| d.active_variant() == Some(0));
-        let switches = media.variant_switches();
-        let reasons: Vec<_> = switches
+        media
+            .variant_switches()
             .recent
             .iter()
-            .map(|s| (s.to, s.why.as_str(), s.took > Duration::ZERO))
+            .map(|s| (s.to, s.why.clone(), s.took > Duration::ZERO))
+            .collect()
+    }
+
+    #[test]
+    fn a_second_ask_before_the_first_switch_arrives_keeps_the_firsts_reason() {
+        assert_eq!(
+            reasons_of_two_asks(|g| &g.arrival_held),
+            [(2, "first".into(), true), (0, "second".into(), true)]
+        );
+    }
+
+    #[test]
+    fn a_second_ask_while_the_first_variant_is_being_fetched_keeps_the_firsts_reason() {
+        assert_eq!(
+            reasons_of_two_asks(|g| &g.fetch_held),
+            [(2, "first".into(), true), (0, "second".into(), true)]
+        );
+    }
+
+    #[test]
+    fn a_refusal_that_overtakes_the_first_switch_keeps_the_firsts_reason() {
+        let mut info = two_variant_info();
+        info.programs.push(program(2, 800_000, Some(270), vec![0]));
+        let gate = Arc::new(Gate::default());
+        gate.arrival_held.store(true, Ordering::SeqCst);
+        let providers = gated_providers(info, true, Arc::clone(&gate));
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        let media = decoder.media_info().expect("media");
+        pull_frames(&mut decoder, 2);
+        decoder.switch_variant(ask(2, "first"));
+        pull_until(&mut decoder, |d| {
+            d.adaptive.as_ref().map(|a| a.control.fetching()) == Some(2)
+        });
+        gate.refusing.store(true, Ordering::SeqCst);
+        decoder.switch_variant(ask(0, "second"));
+        pull_until(&mut decoder, refused);
+        gate.arrival_held.store(false, Ordering::SeqCst);
+        pull_until(&mut decoder, |d| d.active_variant() == Some(2));
+        let reasons: Vec<_> = media
+            .variant_switches()
+            .recent
+            .iter()
+            .map(|s| (s.to, s.why.clone(), s.refused.is_some()))
             .collect();
-        assert_eq!(reasons, [(2, "first", true), (0, "second", true)]);
+        assert_eq!(
+            reasons,
+            [(0, "second".into(), true), (2, "first".into(), false)]
+        );
+    }
+
+    #[test]
+    fn asking_back_while_the_other_variant_is_being_fetched_returns_to_the_playing_one() {
+        let gate = Arc::new(Gate::default());
+        gate.fetch_held.store(true, Ordering::SeqCst);
+        let providers = gated_providers(two_variant_info(), true, Arc::clone(&gate));
+        let mut decoder = MediaVideoDecoder::open("fake://vod", providers).expect("open");
+        let media = decoder.media_info().expect("media");
+        pull_frames(&mut decoder, 2);
+        decoder.switch_variant(ask(0, "up"));
+        pull_until(&mut decoder, |_| gate.taken.load(Ordering::SeqCst));
+        decoder.switch_variant(ask(1, "back"));
+        gate.fetch_held.store(false, Ordering::SeqCst);
+        pull_until(&mut decoder, |_| media.variant_switches().switched == 2);
+        assert_eq!(decoder.active_variant(), Some(1));
+        let reasons: Vec<_> = media
+            .variant_switches()
+            .recent
+            .iter()
+            .map(|s| (s.to, s.why.clone()))
+            .collect();
+        assert_eq!(reasons, [(0, "up".into()), (1, "back".into())]);
     }
 
     #[test]
@@ -3273,6 +3401,7 @@ mod tests {
             .collect();
         Arc::new(MediaProviders {
             demuxer: Arc::new(FakeDemuxerProvider {
+                gate: Arc::default(),
                 info: two_variant_info(),
                 seek_works: true,
                 first_key_at: 0,
