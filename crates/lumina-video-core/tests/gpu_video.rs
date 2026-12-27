@@ -214,6 +214,64 @@ fn a_device_without_sixteen_bit_textures_renders_ten_bit_like_the_sixteen_bit_pa
     assert!(worst.iter().all(|d| *d <= 1), "{worst:?}");
 }
 
+#[test]
+fn repeating_a_cost_measure_does_not_pile_up_gpu_memory() {
+    let Some((device, queue)) = headless_device() else {
+        return;
+    };
+    let renderer = VideoRenderer::new(&device, TARGET).expect("renderer");
+    let side = 1024;
+    let allocated = || {
+        device
+            .generate_allocator_report()
+            .map(|r| r.total_allocated_bytes)
+    };
+    type Measure<'a> = Box<dyn Fn() + 'a>;
+    let upload = |format| -> Measure<'_> {
+        let (renderer, device, queue) = (&renderer, &device, &queue);
+        Box::new(move || {
+            renderer
+                .measure_upload_ms(device, queue, side, side, format)
+                .expect("upload measure");
+        })
+    };
+    let measures: [(&str, Measure<'_>); 4] = [
+        ("8 bit upload", upload(PixelFormat::Nv12)),
+        ("10 bit upload", upload(PixelFormat::P010)),
+        (
+            "draw",
+            Box::new(|| {
+                renderer
+                    .measure_draw_ms(&device, &queue, side, side, PixelFormat::P010, TARGET)
+                    .expect("draw measure");
+            }),
+        ),
+        (
+            "field",
+            Box::new(|| {
+                renderer
+                    .measure_field_ms(&device, &queue, side, side, DeinterlaceMethod::Bob)
+                    .expect("field measure");
+            }),
+        ),
+    ];
+    for (name, measure) in &measures {
+        measure();
+        let Some(after_one) = allocated() else {
+            return;
+        };
+        for _ in 0..8 {
+            measure();
+        }
+        let after_nine = allocated().unwrap_or(0);
+        let one_frame = u64::from(side) * u64::from(side) * 3;
+        assert!(
+            after_nine <= after_one + one_frame,
+            "{name} measure grew from {after_one} to {after_nine} bytes"
+        );
+    }
+}
+
 fn plane16(values: &[u16], width: usize) -> Plane {
     Plane {
         data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),

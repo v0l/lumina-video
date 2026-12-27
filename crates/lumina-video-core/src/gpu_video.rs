@@ -907,6 +907,7 @@ impl VideoRenderer {
         let run = || {
             let started = std::time::Instant::now();
             let tex = self.upload_cpu(device, queue, &frame, None);
+            queue.submit([]);
             device
                 .poll(wgpu::PollType::wait_indefinitely())
                 .map_err(|e| GpuVideoError::Import(format!("upload measure: {e}")))?;
