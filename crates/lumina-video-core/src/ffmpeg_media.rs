@@ -1,4 +1,5 @@
 use std::any::Any;
+use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -387,14 +388,29 @@ fn input_of(
     })
 }
 
-fn open_ranged(
-    location: &str,
-    cancel: &Arc<AtomicBool>,
-) -> Option<Result<ffmpeg::format::context::Input, MediaError>> {
+enum Ranged {
+    Playlist,
+    Input(ffmpeg::format::context::Input),
+}
+
+const PLAYLIST_TAG: &[u8] = b"#EXTM3U";
+
+fn starts_like_a_playlist(reader: &mut (impl Read + Seek)) -> std::io::Result<bool> {
+    let mut head = [0; PLAYLIST_TAG.len()];
+    let found = match reader.read_exact(&mut head) {
+        Ok(()) => head == PLAYLIST_TAG,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => return Err(e),
+    };
+    reader.rewind()?;
+    Ok(found)
+}
+
+fn open_ranged(location: &str, cancel: &Arc<AtomicBool>) -> Option<Result<Ranged, MediaError>> {
     if !is_plain_http_location(location) {
         return None;
     }
-    let reader = match crate::ranged_http::RangedHttp::open(
+    let mut reader = match crate::ranged_http::RangedHttp::open(
         location,
         NETWORK_READ_TIMEOUT,
         Arc::clone(cancel),
@@ -409,6 +425,14 @@ fn open_ranged(
             return None;
         }
     };
+    match starts_like_a_playlist(&mut reader) {
+        Ok(true) => return Some(Ok(Ranged::Playlist)),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::debug!("ranged read failed, using the FFmpeg client: {e}");
+            return None;
+        }
+    }
     let io = match ffmpeg::format::context::StreamIo::from_read_seek_with_capacity(
         reader,
         crate::ranged_http::AVIO_BUFFER_BYTES,
@@ -416,7 +440,27 @@ fn open_ranged(
         Ok(io) => io,
         Err(e) => return Some(Err(MediaError::Open(format!("stream io: {e}")))),
     };
-    Some(input_of(io, location, Arc::clone(cancel)))
+    Some(input_of(io, location, Arc::clone(cancel)).map(Ranged::Input))
+}
+
+fn open_hls(
+    location: &str,
+    opening: crate::hls_stream::Opening,
+    cancel: &Arc<AtomicBool>,
+) -> Result<Box<dyn Demuxer>, MediaError> {
+    let opened = hls::open(location, opening, cancel)?;
+    let main = hls_demuxer(opened.main);
+    if opened.audio.is_empty() {
+        return Ok(main);
+    }
+    let audio = opened
+        .audio
+        .into_iter()
+        .map(|(stream, rendition)| (hls_demuxer(stream), rendition))
+        .collect();
+    Ok(Box::new(crate::merged_demuxer::MergedDemuxer::new(
+        main, audio,
+    )))
 }
 
 fn is_network_location(location: &str) -> bool {
@@ -499,47 +543,35 @@ fn open_demuxer(
                 crate::media_info::redact_credentials(url)
             )));
         }
-        let mut left = None;
         if crate::hls_stream::handles(location) {
-            match hls::open(location, opening, &cancel)? {
-                hls::Opened::Lumina(main, audio) => {
-                    let main = hls_demuxer(*main);
-                    if audio.is_empty() {
-                        return Ok(main);
-                    }
-                    let audio = audio
-                        .into_iter()
-                        .map(|(stream, rendition)| (hls_demuxer(stream), rendition))
-                        .collect();
-                    return Ok(Box::new(crate::merged_demuxer::MergedDemuxer::new(
-                        main, audio,
-                    )));
-                }
-                hls::Opened::Ffmpeg(counters) => left = Some(counters),
+            return open_hls(location, opening, &cancel);
+        }
+        match open_ranged(location, &cancel).transpose()? {
+            Some(Ranged::Playlist) => return open_hls(location, opening, &cancel),
+            Some(Ranged::Input(input)) => {
+                let info = container_info(&input);
+                return Ok(Box::new(FfmpegDemuxer::new(input, info)));
             }
+            None => {}
         }
-        if let Some(input) = open_ranged(location, &cancel) {
-            let input = input?;
-            let info = container_info(&input);
-            return Ok(Box::new(FfmpegDemuxer::new(input, info)));
-        }
+        let interrupted = Arc::clone(&cancel);
         let playlist =
             crate::hls_stream::handles(location) || crate::media_info::is_adaptive_url(location);
         let by = (playlist && (is_network_location(location) || location.starts_with("data:")))
             .then(|| Instant::now() + REQUEST_DEADLINE);
-        let opening = Arc::new(AtomicBool::new(true));
-        let still_opening = Arc::clone(&opening);
+        let opening_done = Arc::new(AtomicBool::new(true));
+        let still_opening = Arc::clone(&opening_done);
         let input = ffmpeg::format::input_with_interrupt_and_dictionary(
             location,
             move || {
-                cancel.load(Ordering::Acquire)
+                interrupted.load(Ordering::Acquire)
                     || by.is_some_and(|by| {
                         still_opening.load(Ordering::Acquire) && Instant::now() >= by
                     })
             },
             open_options(location),
         );
-        opening.store(false, Ordering::Release);
+        opening_done.store(false, Ordering::Release);
         if by.is_some_and(|by| Instant::now() >= by) {
             return Err(MediaError::Open(format!(
                 "Failed to open {}: the open did not finish within {REQUEST_DEADLINE:?}",
@@ -552,20 +584,12 @@ fn open_demuxer(
                 crate::media_info::redact_credentials(url)
             ))
         })?;
-        let info = container_info(&input);
-        if left.is_none() && input.format().name() == "hls" {
-            let why = "the address does not end in .m3u8";
-            tracing::warn!(
-                "hls {}: left to FFmpeg to fetch, {why}",
-                crate::media_info::redact_credentials(url.split(['?', '#']).next().unwrap_or(url))
-            );
-            let counters = crate::media_info::HlsCounters::default();
-            counters.update(|r| r.left_to_ffmpeg = Some(why.to_string()));
-            left = Some(counters);
+        if input.format().name() == "hls" && is_network_location(location) {
+            drop(input);
+            return open_hls(location, opening, &cancel);
         }
-        let mut demuxer = FfmpegDemuxer::new(input, info);
-        demuxer.counters = left;
-        Ok(Box::new(demuxer))
+        let info = container_info(&input);
+        Ok(Box::new(FfmpegDemuxer::new(input, info)))
     }
 }
 
@@ -1082,24 +1106,30 @@ const PMT_PACKETS: usize = 4096;
 
 fn probe_input(url: &str, deadline: std::time::Instant) -> Option<ffmpeg::format::context::Input> {
     init().ok()?;
-    if crate::hls_stream::handles(url) {
+    let hls = || {
         let left = deadline.saturating_duration_since(std::time::Instant::now());
-        match hls::open_within(url, crate::hls_stream::Opening::Best, left, &Arc::default()).ok()? {
-            hls::Opened::Lumina(main, _) => {
-                let (input, _, fetch) = *main;
-                fetch.limit(deadline.saturating_duration_since(std::time::Instant::now()));
-                return Some(input);
-            }
-            hls::Opened::Ffmpeg(_) => {}
-        }
+        let opening = crate::hls_stream::Opening::Best;
+        let (input, _, fetch) = hls::open_within(url, opening, left, &Arc::default())
+            .ok()?
+            .main;
+        fetch.limit(deadline.saturating_duration_since(std::time::Instant::now()));
+        Some(input)
+    };
+    if crate::hls_stream::handles(url) {
+        return hls();
     }
     let path = url.strip_prefix("file://").unwrap_or(url);
-    ffmpeg::format::input_with_interrupt_and_dictionary(
+    let input = ffmpeg::format::input_with_interrupt_and_dictionary(
         path,
         move || std::time::Instant::now() >= deadline,
         open_options(path),
     )
-    .ok()
+    .ok()?;
+    if input.format().name() != "hls" || !is_network_location(path) {
+        return Some(input);
+    }
+    drop(input);
+    hls()
 }
 
 fn is_annexb(data: &[u8]) -> bool {

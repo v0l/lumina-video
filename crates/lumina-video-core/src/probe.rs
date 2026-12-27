@@ -1425,7 +1425,6 @@ fn hls_json(report: Option<crate::media_info::HlsReport>) -> Value {
     report.map_or(Value::Null, |r| {
         json!({
             "fetched_by": if r.fetched_by_lumina { "lumina" } else { "ffmpeg" },
-            "left_to_ffmpeg": r.left_to_ffmpeg,
             "playlists_fetched": r.playlists,
             "segments_fetched": r.segments,
             "bytes": r.bytes,

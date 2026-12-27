@@ -177,7 +177,6 @@ impl VariantControl {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HlsReport {
     pub fetched_by_lumina: bool,
-    pub left_to_ffmpeg: Option<String>,
     pub playlists: u64,
     pub segments: u64,
     pub bytes: u64,
@@ -190,9 +189,6 @@ pub struct HlsReport {
 impl HlsReport {
     pub fn add(&mut self, other: &HlsReport) {
         self.fetched_by_lumina |= other.fetched_by_lumina;
-        if self.left_to_ffmpeg.is_none() {
-            self.left_to_ffmpeg = other.left_to_ffmpeg.clone();
-        }
         self.playlists += other.playlists;
         self.segments += other.segments;
         self.bytes += other.bytes;
@@ -681,7 +677,10 @@ pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
     let mut media = HlsMedia {
         parts: Vec::new(),
         ended: playlist.ended,
-        encryption: playlist.segments.iter().find_map(|s| s.key.clone()),
+        encryption: playlist
+            .segments
+            .iter()
+            .find_map(|s| s.key.as_ref().map(|k| k.method.clone())),
     };
     let mut emitted = None;
     for segment in playlist.segments {

@@ -20,7 +20,14 @@ pub struct Segment {
     pub init: Option<Init>,
     pub duration: Duration,
     pub discontinuity: bool,
-    pub key: Option<String>,
+    pub key: Option<SegmentKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentKey {
+    pub method: String,
+    pub uri: String,
+    pub iv: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,6 +137,13 @@ pub fn parse(base_url: &str, body: &[u8]) -> Result<Playlist, String> {
     }
 }
 
+fn initialisation_vector(text: &str) -> Option<[u8; 16]> {
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    u128::from_str_radix(hex, 16).ok().map(u128::to_be_bytes)
+}
+
 fn media_playlist(
     media: m3u8_rs::MediaPlaylist,
     resolve: impl Fn(&str) -> String,
@@ -153,12 +167,17 @@ fn media_playlist(
             });
         }
         if let Some(tag) = segment.key {
-            key = match tag.method {
+            let method = match tag.method {
                 KeyMethod::None => None,
                 KeyMethod::AES128 => Some("AES-128".to_string()),
                 KeyMethod::SampleAES => Some("SAMPLE-AES".to_string()),
                 KeyMethod::Other(other) => Some(other),
             };
+            key = method.map(|method| SegmentKey {
+                method,
+                uri: tag.uri.as_deref().map_or_else(String::new, &resolve),
+                iv: tag.iv.as_deref().and_then(initialisation_vector),
+            });
         }
         if segment.discontinuity {
             period += 1;

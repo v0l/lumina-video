@@ -4,12 +4,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use base64::Engine;
 use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
 use crate::hls_playlist::{
-    parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, VariantEntry,
+    parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, SegmentKey,
+    VariantEntry,
 };
 use crate::media_info::{
     finish_variants, is_adaptive_url, redact_credentials, HlsCounters, SegmentSample, Variant,
@@ -23,10 +26,59 @@ use crate::ranged_http::{
 
 const JOIN_SEGMENTS_FROM_EDGE: usize = 3;
 const OPEN_END: u64 = i64::MAX as u64;
+const AES_BLOCK: usize = 16;
 
-pub enum Route {
-    Lumina(Box<HlsSession>, Vec<(HlsSession, Rendition)>),
-    Ffmpeg(String),
+pub type Renditions = Vec<(HlsSession, Rendition)>;
+
+struct Decrypt {
+    cipher: cbc::Decryptor<aes::Aes128>,
+    pending: Vec<u8>,
+}
+
+impl Decrypt {
+    fn new(key: [u8; AES_BLOCK], iv: [u8; AES_BLOCK]) -> Decrypt {
+        Decrypt {
+            cipher: cbc::Decryptor::new(&key.into(), &iv.into()),
+            pending: Vec::new(),
+        }
+    }
+
+    fn blocks(&mut self, mut data: Vec<u8>) -> Vec<u8> {
+        for block in data.as_chunks_mut::<AES_BLOCK>().0 {
+            self.cipher
+                .decrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+        data
+    }
+
+    fn push(&mut self, data: &[u8]) -> Bytes {
+        self.pending.extend_from_slice(data);
+        let kept = match self.pending.len() % AES_BLOCK {
+            0 => AES_BLOCK.min(self.pending.len()),
+            partial => partial,
+        };
+        let rest = self.pending.split_off(self.pending.len() - kept);
+        let ready = std::mem::replace(&mut self.pending, rest);
+        self.blocks(ready).into()
+    }
+
+    fn finish(mut self) -> io::Result<Bytes> {
+        let last = std::mem::take(&mut self.pending);
+        if last.len() != AES_BLOCK {
+            return Err(io::Error::other("not a whole number of AES blocks"));
+        }
+        let mut clear = self.blocks(last);
+        let padding = clear.last().copied().map_or(0, usize::from);
+        if padding == 0 || padding > AES_BLOCK {
+            return Err(io::Error::other("the key does not decrypt the segment"));
+        }
+        clear.truncate(AES_BLOCK - padding);
+        Ok(clear.into())
+    }
+}
+
+fn is_clear_mp4(data: &[u8]) -> bool {
+    matches!(data.get(4..8), Some(b"ftyp" | b"moov"))
 }
 
 struct Http {
@@ -107,6 +159,8 @@ struct Transfer {
     started: Instant,
     waited: Duration,
     length: Duration,
+    decrypt: Option<Decrypt>,
+    done: bool,
 }
 
 impl Transfer {
@@ -125,6 +179,8 @@ impl Transfer {
             started: Instant::now(),
             waited: Duration::ZERO,
             length: Duration::ZERO,
+            decrypt: None,
+            done: false,
         }
     }
 
@@ -191,19 +247,36 @@ impl Transfer {
 
     fn next(&mut self, http: &Http) -> io::Result<Option<Bytes>> {
         loop {
+            if self.done {
+                return Ok(None);
+            }
             let asked = Instant::now();
             let got = self.chunk(http);
             self.waited += asked.elapsed();
             let error = match got {
                 Ok(Some(data)) => {
+                    let first = self.received == 0;
                     self.received += data.len() as u64;
                     self.failures = 0;
                     if self.media {
                         http.counters.update(|r| r.bytes += data.len() as u64);
                     }
-                    return Ok(Some(data));
+                    if first && self.sequence.is_none() && is_clear_mp4(&data) {
+                        self.decrypt = None;
+                    }
+                    let Some(decrypt) = self.decrypt.as_mut() else {
+                        return Ok(Some(data));
+                    };
+                    let clear = decrypt.push(&data);
+                    if clear.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(clear));
                 }
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    self.done = true;
+                    return self.decrypt.take().map(Decrypt::finish).transpose();
+                }
                 Err(error) => error,
             };
             if error.kind() == io::ErrorKind::Interrupted {
@@ -303,6 +376,7 @@ pub struct HlsSession {
     failure: Option<String>,
     control: Option<VariantControl>,
     switched: Option<usize>,
+    key: Option<(String, [u8; AES_BLOCK])>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -365,9 +439,19 @@ fn join_sequence(playlist: &MediaPlaylist) -> u64 {
     playlist.segments.get(from).map_or(0, |s| s.sequence)
 }
 
-fn encryption(playlist: &MediaPlaylist) -> Option<String> {
-    let method = playlist.segments.iter().find_map(|s| s.key.as_deref())?;
-    Some(format!("encrypted with {method}"))
+fn readable(playlist: &MediaPlaylist) -> Result<(), String> {
+    let unknown = playlist
+        .segments
+        .iter()
+        .filter_map(|s| s.key.as_ref())
+        .find(|k| k.method != "AES-128");
+    match unknown {
+        Some(key) => Err(format!(
+            "encrypted with {}, which lumina does not decrypt",
+            key.method
+        )),
+        None => Ok(()),
+    }
 }
 
 fn media_playlist_of(http: &Http, url: &str) -> Result<MediaPlaylist, String> {
@@ -383,6 +467,7 @@ fn start_session(
     playlist: MediaPlaylist,
     control: Option<VariantControl>,
 ) -> Result<HlsSession, String> {
+    readable(&playlist)?;
     let live = !playlist.ended;
     if !live && playlist.segments.is_empty() {
         return Err("the playlist has no segments".to_string());
@@ -419,6 +504,7 @@ fn start_session(
         failure: None,
         control,
         switched: None,
+        key: None,
     })
 }
 
@@ -429,7 +515,7 @@ pub fn route(
     open_within: Duration,
     cancel: Arc<AtomicBool>,
     counters: HlsCounters,
-) -> Result<Route, String> {
+) -> Result<(HlsSession, Renditions), String> {
     let open_by = (Instant::now() + open_within, open_within);
     let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
     let mut url = url.to_string();
@@ -453,23 +539,17 @@ pub fn route(
     let Playlist::Media(playlist) = playlist else {
         return Err("the variant of the master is another master".to_string());
     };
-    if let Some(why) = encryption(&playlist) {
-        return Ok(Route::Ffmpeg(why));
-    }
     let mut audio = Vec::new();
     for rendition in renditions {
         let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
         let playlist = media_playlist_of(&http, &rendition.uri)?;
-        if let Some(why) = encryption(&playlist) {
-            return Ok(Route::Ffmpeg(why));
-        }
         let session = start_session(http, rendition.uri.clone(), playlist, None)?;
         audio.push((session, rendition));
     }
     let control =
         (variants.len() > 1).then(|| VariantControl::new(variants, variant, playlist.target));
     let session = start_session(http, url, playlist, control)?;
-    Ok(Route::Lumina(Box::new(session), audio))
+    Ok((session, audio))
 }
 
 impl HlsSession {
@@ -703,13 +783,52 @@ impl HlsSession {
         }
     }
 
+    fn decrypting(
+        &mut self,
+        key: &SegmentKey,
+        sequence: u64,
+        explicit_iv_only: bool,
+    ) -> Result<Option<Decrypt>, String> {
+        let iv = match key.iv {
+            Some(iv) => iv,
+            None if explicit_iv_only => return Ok(None),
+            None => u128::from(sequence).to_be_bytes(),
+        };
+        let known = self.key.as_ref().filter(|(uri, _)| *uri == key.uri);
+        let bytes = match known {
+            Some((_, bytes)) => *bytes,
+            None => {
+                let label = format!("key of segment {sequence}");
+                let (_, body) = Transfer::new(label, key.uri.clone(), None, false)
+                    .whole(&self.http)
+                    .map_err(|e| format!("key {}: {e}", without_query(&key.uri)))?;
+                let bytes = <[u8; AES_BLOCK]>::try_from(body.as_slice()).map_err(|_| {
+                    format!(
+                        "key {}: {} bytes, not {AES_BLOCK}",
+                        without_query(&key.uri),
+                        body.len()
+                    )
+                })?;
+                self.key = Some((key.uri.clone(), bytes));
+                bytes
+            }
+        };
+        Ok(Some(Decrypt::new(bytes, iv)))
+    }
+
     fn take(&mut self, segment: Segment) -> Result<(), String> {
-        if let Some(method) = &segment.key {
-            return Err(format!(
-                "segment {} is encrypted with {method}, which lumina does not fetch",
-                segment.sequence
-            ));
-        }
+        let decrypt = match &segment.key {
+            Some(key) if key.method == "AES-128" => {
+                self.decrypting(key, segment.sequence, false)?
+            }
+            Some(key) => {
+                return Err(format!(
+                    "segment {} is encrypted with {}, which lumina does not decrypt",
+                    segment.sequence, key.method
+                ))
+            }
+            None => None,
+        };
         if let Some(period) = self.period.as_mut() {
             period.segments += 1;
             period.number = segment.period;
@@ -724,6 +843,7 @@ impl HlsSession {
         );
         transfer.sequence = Some(segment.sequence);
         transfer.length = segment.duration;
+        transfer.decrypt = decrypt;
         self.queue.push_back(transfer);
         Ok(())
     }
@@ -770,12 +890,18 @@ impl HlsSession {
         self.current = None;
         self.chunk = Bytes::new();
         if let Some(init) = segment.init.clone() {
-            self.queue.push_back(Transfer::new(
+            let decrypt = match segment.key.as_ref().filter(|k| k.method == "AES-128") {
+                Some(key) => self.decrypting(key, segment.sequence, true)?,
+                None => None,
+            };
+            let mut transfer = Transfer::new(
                 format!("init segment of {}", segment.sequence),
                 init.uri,
                 init.range,
                 true,
-            ));
+            );
+            transfer.decrypt = decrypt;
+            self.queue.push_back(transfer);
         }
         let at = self.time_of(segment.sequence);
         self.take(segment)?;

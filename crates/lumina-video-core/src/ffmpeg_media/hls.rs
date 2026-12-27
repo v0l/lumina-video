@@ -6,7 +6,7 @@ use ffmpeg_next::Rescale;
 
 use super::{container_info, ffi, ffmpeg, input_of, NETWORK_READ_TIMEOUT};
 use crate::hls_playlist::Rendition;
-use crate::hls_stream::{route, HlsSession, Opening, PeriodReader, PeriodStart, Route};
+use crate::hls_stream::{route, HlsSession, Opening, PeriodReader, PeriodStart};
 use crate::media_backend::{
     ContainerInfo, MediaError, StreamInfo, StreamKind, VariantStream, REQUEST_DEADLINE,
 };
@@ -14,9 +14,9 @@ use crate::media_info::{redact_credentials, HlsCounters, VariantControl};
 
 pub(super) type Stream = (ffmpeg::format::context::Input, ContainerInfo, HlsInput);
 
-pub(super) enum Opened {
-    Lumina(Box<Stream>, Vec<(Stream, Rendition)>),
-    Ffmpeg(HlsCounters),
+pub(super) struct Opened {
+    pub(super) main: Stream,
+    pub(super) audio: Vec<(Stream, Rendition)>,
 }
 
 pub(super) struct HlsInput {
@@ -82,7 +82,7 @@ pub(super) fn open_within(
     let open_error = |why: String| {
         MediaError::Open(format!("Failed to open {}: {why}", redact_credentials(url)))
     };
-    let routed = route(
+    let (session, audio) = route(
         url,
         opening,
         NETWORK_READ_TIMEOUT,
@@ -91,17 +91,6 @@ pub(super) fn open_within(
         counters.clone(),
     )
     .map_err(open_error)?;
-    let (session, audio) = match routed {
-        Route::Lumina(session, audio) => (*session, audio),
-        Route::Ffmpeg(why) => {
-            tracing::warn!(
-                "hls {}: left to FFmpeg to fetch, {why}",
-                redact_credentials(url.split(['?', '#']).next().unwrap_or(url))
-            );
-            counters.update(|r| r.left_to_ffmpeg = Some(why));
-            return Ok(Opened::Ffmpeg(counters));
-        }
-    };
     let main = read_session(session, url, cancel, &counters)?;
     let audio = audio
         .into_iter()
@@ -110,7 +99,7 @@ pub(super) fn open_within(
             Ok((stream, rendition))
         })
         .collect::<Result<_, MediaError>>()?;
-    Ok(Opened::Lumina(Box::new(main), audio))
+    Ok(Opened { main, audio })
 }
 
 fn read_session(

@@ -447,19 +447,22 @@ fn a_page_that_is_not_a_playlist_is_not_read_as_segment_addresses() {
 }
 
 #[test]
-fn an_address_without_the_extension_is_left_to_ffmpeg_with_the_reason() {
+fn an_address_without_the_extension_is_fetched_by_lumina() {
     let dir = common::scratch_dir("hls-fetch-noext");
     hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
     std::fs::copy(dir.join("v.m3u8"), dir.join("listing")).unwrap();
-    let options = Options {
-        no_ranges: true,
-        ..Options::default()
-    };
-    let server = serve(dir.clone(), options);
-    let demuxer = open(&server.url("listing"));
-    let report = demuxer.hls().expect("counters").report();
-    assert!(!report.fetched_by_lumina, "{report:?}");
-    assert!(report.left_to_ffmpeg.expect("a reason").contains(".m3u8"));
+    for no_ranges in [false, true] {
+        let options = Options {
+            no_ranges,
+            ..Options::default()
+        };
+        let server = serve(dir.clone(), options);
+        let mut demuxer = open(&server.url("listing"));
+        assert_played_through(&read_up_to(demuxer.as_mut(), usize::MAX), 2);
+        let report = demuxer.hls().expect("counters").report();
+        assert!(report.fetched_by_lumina, "{report:?}");
+        assert_eq!(report.segments, 2, "{report:?}");
+    }
 }
 
 #[test]
@@ -1114,31 +1117,98 @@ fn each_audio_rendition_is_a_track_and_only_the_chosen_one_is_fetched_on_from_th
     server.assert_only_lumina();
 }
 
+fn encrypt_file(path: &Path, key: [u8; 16], iv: [u8; 16]) {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockEncryptMut, KeyIvInit};
+    let mut data = std::fs::read(path).unwrap();
+    let padding = 16 - data.len() % 16;
+    data.extend(std::iter::repeat_n(padding as u8, padding));
+    let mut cipher = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into());
+    for block in data.as_chunks_mut::<16>().0 {
+        cipher.encrypt_block_mut(GenericArray::from_mut_slice(block));
+    }
+    std::fs::write(path, data).unwrap();
+}
+
 #[test]
-fn what_lumina_does_not_fetch_is_left_to_ffmpeg_with_the_reason() {
-    let dir = common::scratch_dir("hls-fetch-left");
-    hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
+fn aes_128_segments_are_decrypted_by_lumina() {
+    let dir = common::scratch_dir("hls-fetch-aes");
     std::fs::write(dir.join("key"), [7u8; 16]).unwrap();
     std::fs::write(
         dir.join("key.info"),
         format!("key\n{}\n", dir.join("key").display()),
     )
     .unwrap();
+    let encrypted = [
+        "-hls_playlist_type",
+        "vod",
+        "-hls_key_info_file",
+        "key.info",
+    ];
+    hls(&dir, 3, "ts", &encrypted);
     hls(
         &dir,
-        2,
-        "aes",
+        3,
+        "mp4",
         &[
             "-hls_playlist_type",
             "vod",
-            "-hls_key_info_file",
-            "key.info",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
         ],
     );
+    let clear_init = lines_of(&dir, "mp4.m3u8");
+    let mut sequence = 0u128;
+    let mut locked = String::new();
+    for line in clear_init.lines() {
+        if line.starts_with("#EXT-X-MAP") {
+            locked.push_str("#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n");
+        }
+        if !line.starts_with('#') {
+            encrypt_file(&dir.join(line), [7; 16], sequence.to_be_bytes());
+            sequence += 1;
+        }
+        locked.push_str(line);
+        locked.push('\n');
+    }
+    assert_eq!(sequence, 3, "{locked}");
+    std::fs::write(dir.join("mp4.m3u8"), locked).unwrap();
+    let listed = lines_of(&dir, "ts.m3u8");
+    let implicit: String = listed
+        .lines()
+        .map(|l| match l.split_once(",IV=") {
+            Some((head, _)) => format!("{head}\n"),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    assert_ne!(implicit, listed, "ffmpeg wrote no IV to take away");
+    std::fs::write(dir.join("implicit.m3u8"), implicit).unwrap();
     let server = serve(dir.clone(), Options::default());
-    let demuxer = open(&server.url("aes.m3u8"));
-    let report = demuxer.hls().expect("counters").report();
-    assert!(!report.fetched_by_lumina, "{report:?}");
-    let why = report.left_to_ffmpeg.expect("a reason");
-    assert!(why.contains("AES-128"), "{why}");
+    for name in ["ts.m3u8", "implicit.m3u8", "mp4.m3u8"] {
+        let mut demuxer = open(&server.url(name));
+        let read = read_up_to(demuxer.as_mut(), usize::MAX);
+        assert_eq!((read.error, read.video.len()), (None, 75), "{name}");
+        let report = demuxer.hls().expect("counters").report();
+        assert!(report.fetched_by_lumina, "{name}: {report:?}");
+    }
+    server.assert_only_lumina();
+}
+
+#[test]
+fn an_encryption_lumina_does_not_decrypt_is_refused_with_its_name() {
+    let dir = common::scratch_dir("hls-fetch-sample-aes");
+    std::fs::write(
+        dir.join("sample.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let error = FfmpegDemuxerProvider
+        .open(&server.url("sample.m3u8"))
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(error.contains("SAMPLE-AES"), "{error}");
 }
