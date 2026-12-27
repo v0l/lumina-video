@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use m3u8_rs::{AlternativeMediaType, KeyMethod};
 
+const MAX_SECONDS: u64 = u32::MAX as u64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Init {
     pub uri: String,
@@ -88,7 +90,13 @@ fn media_playlist(
     let mut period = media.discontinuity_sequence;
     let mut next_offsets: HashMap<String, u64> = HashMap::new();
     let mut segments = Vec::with_capacity(media.segments.len());
-    for (sequence, segment) in (media.media_sequence..).zip(media.segments) {
+    let first = media
+        .media_sequence
+        .min(u64::MAX - media.segments.len() as u64);
+    for (sequence, segment) in (0u64..)
+        .map(|i| first.saturating_add(i))
+        .zip(media.segments)
+    {
         if let Some(map) = segment.map {
             init = Some(Init {
                 uri: resolve(&map.uri),
@@ -118,13 +126,15 @@ fn media_playlist(
             uri,
             range,
             init: init.clone(),
-            duration: Duration::try_from_secs_f32(segment.duration).unwrap_or_default(),
+            duration: Duration::try_from_secs_f32(segment.duration)
+                .unwrap_or_default()
+                .min(Duration::from_secs(MAX_SECONDS)),
             discontinuity: segment.discontinuity,
             key: key.clone(),
         });
     }
     MediaPlaylist {
-        target: Duration::from_secs(media.target_duration.max(1)),
+        target: Duration::from_secs(media.target_duration.clamp(1, MAX_SECONDS)),
         segments,
         ended: media.end_list,
     }

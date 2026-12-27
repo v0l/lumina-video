@@ -511,7 +511,7 @@ impl HlsSession {
             if first > self.next {
                 let to = join_sequence(&self.playlist);
                 self.skip_to(to, "fell behind the live window");
-            } else if first + 2 * listed < self.next {
+            } else if first.saturating_add(listed.saturating_mul(2)) < self.next {
                 self.next = join_sequence(&self.playlist);
                 if let Some(period) = self.period.as_mut() {
                     period.restarted = true;

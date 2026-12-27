@@ -226,7 +226,11 @@ pub(crate) async fn send_following_redirects(
         if let Some((offset, len)) = range {
             builder = builder.header(
                 header::RANGE,
-                format!("bytes={}-{}", offset, offset + len.saturating_sub(1)),
+                format!(
+                    "bytes={}-{}",
+                    offset,
+                    offset.saturating_add(len.saturating_sub(1))
+                ),
             );
         }
         let req = builder

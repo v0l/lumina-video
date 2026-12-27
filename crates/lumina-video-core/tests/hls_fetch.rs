@@ -481,8 +481,13 @@ fn fmp4_segments_get_their_init_segment_once() {
 
 #[test]
 fn byte_ranges_are_asked_for_as_listed() {
-    for kind in ["mpegts", "fmp4"] {
-        let dir = common::scratch_dir(&format!("hls-fetch-range-{kind}"));
+    for (kind, no_ranges) in [
+        ("mpegts", false),
+        ("fmp4", false),
+        ("mpegts", true),
+        ("fmp4", true),
+    ] {
+        let dir = common::scratch_dir(&format!("hls-fetch-range-{kind}-{no_ranges}"));
         hls(
             &dir,
             4,
@@ -497,7 +502,11 @@ fn byte_ranges_are_asked_for_as_listed() {
             ],
         );
         assert!(lines_of(&dir, "r.m3u8").contains("#EXT-X-BYTERANGE:"));
-        let server = serve(dir.clone(), Options::default());
+        let options = Options {
+            no_ranges,
+            ..Options::default()
+        };
+        let server = serve(dir.clone(), options);
         let mut demuxer = open(&server.url("r.m3u8"));
         assert_played_through(&read_up_to(demuxer.as_mut(), usize::MAX), 4);
         server.assert_only_lumina();
@@ -567,6 +576,74 @@ fn a_live_join_starts_three_segments_from_the_edge() {
     let _demuxer = open(&server.url("live.m3u8"));
     let first = server.paths().into_iter().find(|p| p.ends_with(".ts"));
     assert_eq!(first.as_deref(), Some("v5.ts"));
+}
+
+#[test]
+fn a_live_join_just_before_a_discontinuity_plays_across_it() {
+    let dir = common::scratch_dir("hls-fetch-edge-disc");
+    hls(&dir, 8, "v", &[]);
+    let server = live(&dir, |source, fetch| {
+        window(source, 0, 8, fetch > 0).replace(
+            "#EXTINF:1.000000,\nv6.ts",
+            "#EXT-X-DISCONTINUITY\n#EXTINF:1.000000,\nv6.ts",
+        )
+    });
+    let mut demuxer = open(&server.url("live.m3u8"));
+    let read = read_up_to(demuxer.as_mut(), usize::MAX);
+    assert_eq!((read.error, read.video.len()), (None, 75));
+    assert!(read
+        .video
+        .windows(2)
+        .all(|p| p[1] > p[0] && p[1] - p[0] < 2.0 / FPS));
+    let first = server.paths().into_iter().find(|p| p.ends_with(".ts"));
+    assert_eq!(first.as_deref(), Some("v5.ts"));
+}
+
+#[test]
+fn huge_durations_in_a_playlist_do_not_panic() {
+    let dir = common::scratch_dir("hls-fetch-huge");
+    hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
+    std::fs::write(
+        dir.join("huge.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:18446744073709551615\n#EXTINF:10000000000000000000,\nv0.ts\n#EXTINF:10000000000000000000,\nv1.ts\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("huge.m3u8"));
+    let origin = demuxer.info().origin();
+    demuxer.seek(origin + Duration::from_secs(1)).expect("seek");
+    assert_eq!(read_up_to(demuxer.as_mut(), usize::MAX).error, None);
+}
+
+#[test]
+fn a_raised_cancel_flag_ends_a_wait_for_the_next_live_segment() {
+    let dir = common::scratch_dir("hls-fetch-cancel");
+    hls(&dir, 3, "v", &[]);
+    let server = live(&dir, |source, _| window(source, 0, 3, false));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut demuxer = FfmpegDemuxerProvider
+        .open_cancellable(&server.url("live.m3u8"), Arc::clone(&cancel))
+        .expect("open");
+    let raised = Arc::clone(&cancel);
+    let timer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        raised.store(true, Ordering::Relaxed);
+        Instant::now()
+    });
+    let read = read_up_to(demuxer.as_mut(), usize::MAX);
+    let raised_at = timer.join().unwrap();
+    assert!(read.error.expect("an error").contains("cancelled"));
+    assert!(raised_at.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn a_playlist_at_the_top_of_the_sequence_range_is_read() {
+    let body = format!(
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:{}\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n",
+        u64::MAX
+    );
+    let media = lumina_video_core::media_info::parse_hls_media("http://h/v.m3u8", &body);
+    assert_eq!(media.segment_count(), 2);
 }
 
 #[test]
