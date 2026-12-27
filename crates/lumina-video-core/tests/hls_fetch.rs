@@ -25,6 +25,7 @@ use lumina_video_core::video::VideoDecoderBackend;
 struct Request {
     path: String,
     agent: String,
+    connection: String,
     range: Option<(u64, u64)>,
 }
 
@@ -91,6 +92,7 @@ fn respond(mut stream: TcpStream, dir: &Path, options: &Options, state: &Shared)
         .trim_start_matches('/')
         .to_string();
     let mut agent = String::new();
+    let mut connection = String::new();
     let mut range = None;
     loop {
         let mut line = String::new();
@@ -103,6 +105,9 @@ fn respond(mut stream: TcpStream, dir: &Path, options: &Options, state: &Shared)
         if name.eq_ignore_ascii_case("user-agent") {
             agent = value.trim().to_string();
         }
+        if name.eq_ignore_ascii_case("connection") {
+            connection = value.trim().to_ascii_lowercase();
+        }
         if name.eq_ignore_ascii_case("range") {
             range = value
                 .trim()
@@ -114,6 +119,7 @@ fn respond(mut stream: TcpStream, dir: &Path, options: &Options, state: &Shared)
     state.log.lock().unwrap().push(Request {
         path: path.clone(),
         agent,
+        connection,
         range,
     });
     let name = path.split('?').next().unwrap_or("").to_string();
@@ -454,6 +460,49 @@ fn an_address_without_the_extension_is_left_to_ffmpeg_with_the_reason() {
     let report = demuxer.hls().expect("counters").report();
     assert!(!report.fetched_by_lumina, "{report:?}");
     assert!(report.left_to_ffmpeg.expect("a reason").contains(".m3u8"));
+}
+
+#[test]
+fn every_ffmpeg_hls_open_asks_the_server_to_close_the_connection() {
+    let dir = common::scratch_dir("hls-fetch-close");
+    hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
+    std::fs::copy(dir.join("v.m3u8"), dir.join("listing")).unwrap();
+    std::fs::write(
+        dir.join("two.m3u8"),
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nv.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nv.m3u8\n",
+    )
+    .unwrap();
+    type Opener = fn(&str);
+    let demux: Opener = |url| drop(open(url));
+    let probe: Opener = |url| {
+        drop(lumina_video_core::stream_probe::probe(
+            url,
+            Duration::from_secs(5),
+        ))
+    };
+    let cases = [
+        ("demuxer, master", "two.m3u8", demux),
+        ("demuxer, no extension", "listing", demux),
+        ("probe, master", "two.m3u8", probe),
+        ("probe, no extension", "listing", probe),
+    ];
+    for (case, address, opener) in cases {
+        let options = Options {
+            no_ranges: true,
+            ..Options::default()
+        };
+        let server = serve(dir.clone(), options);
+        opener(&server.url(address));
+        let by_ffmpeg: Vec<Request> = server
+            .requests()
+            .into_iter()
+            .filter(|r| !r.agent.starts_with("lumina-video/"))
+            .collect();
+        assert!(!by_ffmpeg.is_empty(), "{case}: FFmpeg asked for nothing");
+        for request in by_ffmpeg {
+            assert_eq!(request.connection, "close", "{case}: {request:?}");
+        }
+    }
 }
 
 #[test]
@@ -805,11 +854,26 @@ fn a_stuck_open_errors_by_the_request_deadline() {
     )
     .unwrap();
     let entries = lines_of(&dir, "v.m3u8");
+    hls(
+        &dir,
+        3,
+        "f",
+        &[
+            "-hls_playlist_type",
+            "vod",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
+        ],
+    );
+    let fmp4_entries = lines_of(&dir, "f.m3u8");
     let cases = [
         ("playlist", "v.m3u8", "v.m3u8", false),
         ("segment", "v.m3u8", "v0.ts", false),
         ("trickled segment", "v.m3u8", "v0.ts", true),
         ("live segments", "live.m3u8", "v0.ts", false),
+        ("live fmp4 init segment", "live-f.m3u8", "init.mp4", false),
         ("left to ffmpeg, stuck variant", "two.m3u8", "v.m3u8", false),
         (RESOLVED, "two.m3u8", "v.m3u8", false),
         (
@@ -823,11 +887,23 @@ fn a_stuck_open_errors_by_the_request_deadline() {
     let mut servers = Vec::new();
     for (case, address, stuck, trickle) in cases {
         let entries = entries.clone();
+        let fmp4_entries = fmp4_entries.clone();
         let mut options = Options {
-            playlists: BTreeMap::from([(
-                "live.m3u8".to_string(),
-                Box::new(move |_| window(&entries, 0, 1, false)) as Playlist,
-            )]),
+            playlists: BTreeMap::from([
+                (
+                    "live.m3u8".to_string(),
+                    Box::new(move |_| window(&entries, 0, 1, false)) as Playlist,
+                ),
+                (
+                    "live-f.m3u8".to_string(),
+                    Box::new(move |_| {
+                        window(&fmp4_entries, 0, 1, false).replace(
+                            "#EXT-X-TARGETDURATION:1\n",
+                            "#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"init.mp4\"\n",
+                        )
+                    }) as Playlist,
+                ),
+            ]),
             ..Options::default()
         };
         match trickle {
