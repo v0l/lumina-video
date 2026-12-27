@@ -1656,9 +1656,13 @@ mod cpal_impl {
                     pump.set_device_delay(delay, device_delay_samples(delay, samples_per_sec));
                     pump.fill_with(data, playing.load(Ordering::Acquire), T::from_sample);
                 },
-                move |err| {
-                    tracing::error!("cpal audio error: {err}");
-                    error_handle.report_start_failure(format!("cpal audio error: {err}"));
+                move |err: cpal::Error| {
+                    if crate::audio_output::ends_stream(err.kind()) {
+                        tracing::error!("cpal audio error: {err}");
+                        error_handle.report_start_failure(format!("cpal audio error: {err}"));
+                    } else {
+                        tracing::warn!("cpal audio event: {err}");
+                    }
                 },
                 None,
             )

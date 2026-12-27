@@ -369,10 +369,27 @@ pub fn system_host() -> cpal::Host {
     forced_host().unwrap_or_else(|| replace_rejected(cpal::default_host().id()))
 }
 
+pub(crate) fn ends_stream(kind: cpal::ErrorKind) -> bool {
+    !matches!(
+        kind,
+        cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+    )
+}
+
+fn same_device(wanted: &str, listed: &str) -> bool {
+    wanted == listed
+        || wanted
+            .strip_prefix("pulseaudio:")
+            .is_some_and(|node| listed.strip_prefix("pipewire:") == Some(node))
+}
+
 pub(crate) fn open_output_device(host: &cpal::Host) -> Result<cpal::Device, String> {
     if let Some(wanted) = preferred_output() {
         let found = host.output_devices().ok().and_then(|mut it| {
-            it.find(|d| d.id().ok().map(|i| i.to_string()).as_deref() == Some(wanted.as_str()))
+            it.find(|d| {
+                d.id()
+                    .is_ok_and(|i| same_device(&wanted, &i.to_string()))
+            })
         });
         match found {
             Some(d) => return Ok(d),
@@ -549,7 +566,11 @@ mod tests {
                     if chosen != PipeWire {
                         assert!(rejected[0].starts_with("PipeWire: "), "{rejected:?}");
                     }
-                    if chosen == Alsa && socket && has(broken, PulseAudio) {
+                    if chosen == Alsa
+                        && socket
+                        && has(broken, PulseAudio)
+                        && !has(missing, PulseAudio)
+                    {
                         assert!(rejected.iter().any(|r| r.contains("boom")));
                     }
                 }
@@ -581,6 +602,25 @@ mod tests {
         );
         assert_eq!(surround_node("pulseaudio:hdmi", 2), None);
         assert_eq!(surround_node("alsa:default", 8), None);
+    }
+
+    #[test]
+    fn only_events_that_end_the_stream_are_failures() {
+        use cpal::ErrorKind::*;
+        for kind in [Xrun, DeviceChanged, RealtimeDenied] {
+            assert!(!ends_stream(kind), "{kind:?}");
+        }
+        for kind in [DeviceNotAvailable, StreamInvalidated, BackendError] {
+            assert!(ends_stream(kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_saved_pulse_device_is_the_same_node_under_pipewire() {
+        assert!(same_device("pipewire:hdmi", "pipewire:hdmi"));
+        assert!(same_device("pulseaudio:hdmi", "pipewire:hdmi"));
+        assert!(!same_device("pulseaudio:hdmi", "pipewire:usb"));
+        assert!(!same_device("alsa:hdmi", "pipewire:hdmi"));
     }
 
     #[cfg(target_os = "linux")]
