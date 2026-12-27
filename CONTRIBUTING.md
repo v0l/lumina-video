@@ -29,7 +29,7 @@ Be respectful and constructive. We're all here to build great software.
    ```bash
    # Ubuntu/Debian
    sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-                    libswresample-dev libclang-dev libasound2-dev pkg-config
+                    libswresample-dev libclang-dev libasound2-dev libpipewire-0.3-dev pkg-config
 
    # Fedora
    sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel pipewire-devel

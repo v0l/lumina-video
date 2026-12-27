@@ -70,7 +70,7 @@ Build against the FFmpeg development packages, or build the pinned LGPL FFmpeg w
 
 ```bash
 sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-    libswresample-dev libclang-dev libasound2-dev pkg-config
+    libswresample-dev libclang-dev libasound2-dev libpipewire-0.3-dev pkg-config
 
 cargo add lumina-video
 cargo build
