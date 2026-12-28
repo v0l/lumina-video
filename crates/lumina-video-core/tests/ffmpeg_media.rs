@@ -1001,6 +1001,41 @@ fn pause_ramp_mka(dir: &std::path::Path, seconds: u32, rate: u32) -> std::path::
 }
 
 #[test]
+fn the_slow_link_keeps_its_rate_when_the_timer_oversleeps() {
+    let began = std::time::Instant::now();
+    let mut out = Vec::new();
+    common::send_paced(&mut out, &[0u8; 30_000], 60_000, |d| {
+        std::thread::sleep(d + Duration::from_millis(100));
+    });
+    let took = began.elapsed();
+    assert_eq!(out.len(), 30_000);
+    assert!(
+        took < Duration::from_millis(1000),
+        "0.5 s of data at the link's rate took {took:?}"
+    );
+}
+
+#[test]
+fn the_idle_server_closes_a_stalled_connection_on_demand() {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    let dir = common::scratch_dir("stalled-close");
+    std::fs::write(dir.join("big.bin"), vec![0u8; 64 << 20]).expect("write the body");
+    let (server, _stop) = common::serve_idle(dir.clone(), Duration::from_secs(60), None);
+    let mut stream =
+        std::net::TcpStream::connect(("127.0.0.1", server.port)).expect("connect to the server");
+    stream
+        .write_all(b"GET /big.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+        .expect("ask for the body");
+    std::thread::sleep(Duration::from_millis(500));
+    server.close_stalled();
+    let closes = server.stats.idle_closes.load(Ordering::Relaxed);
+    server.stop();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(closes, 1, "the stalled connection stayed open");
+}
+
+#[test]
 fn the_idle_server_waits_for_a_request_that_arrives_late() {
     use std::io::{Read, Write};
     let dir = common::scratch_dir("late-request");

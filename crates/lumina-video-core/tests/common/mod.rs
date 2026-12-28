@@ -173,6 +173,21 @@ pub fn serve_ranged_dropping(
     port
 }
 
+pub fn send_paced(out: &mut impl Write, body: &[u8], limit: usize, sleep: impl Fn(Duration)) {
+    let began = std::time::Instant::now();
+    let mut sent = 0;
+    for part in body.chunks((limit / 20).max(1)) {
+        if out.write_all(part).is_err() {
+            break;
+        }
+        sent += part.len();
+        let due = Duration::from_secs_f64(sent as f64 / limit as f64);
+        if let Some(early) = due.checked_sub(began.elapsed()) {
+            sleep(early);
+        }
+    }
+}
+
 fn serve_inner(
     root: PathBuf,
     stop: Arc<AtomicBool>,
@@ -236,17 +251,7 @@ fn serve_inner(
                         if limit == 0 || path.ends_with(".m3u8") {
                             let _ = stream.write_all(&body);
                         } else {
-                            let chunk = (limit / 20).max(1);
-                            let began = std::time::Instant::now();
-                            let mut sent = 0;
-                            for part in body.chunks(chunk) {
-                                if stream.write_all(part).is_err() {
-                                    break;
-                                }
-                                sent += part.len();
-                                let due = Duration::from_secs_f64(sent as f64 / limit as f64);
-                                std::thread::sleep(due.saturating_sub(began.elapsed()));
-                            }
+                            send_paced(&mut stream, &body, limit, std::thread::sleep);
                         }
                     }
                     Err(_) => {
