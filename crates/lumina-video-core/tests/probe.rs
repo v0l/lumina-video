@@ -840,7 +840,7 @@ fn lumina_probe_never_prints_the_token_of_a_jellyfin_style_url() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-fn serve_without_ranges(body: Vec<u8>, sized: bool) -> u16 {
+fn serve_without_ranges(body: Vec<u8>, sized: bool, claims: &'static str) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("addr").port();
     std::thread::spawn(move || {
@@ -856,7 +856,7 @@ fn serve_without_ranges(body: Vec<u8>, sized: bool) -> u16 {
                     String::new()
                 };
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n{length}Connection: close\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n{length}{claims}Connection: close\r\n\r\n"
                 );
                 let _ = socket.write_all(head.as_bytes());
                 let _ = socket.write_all(&body);
@@ -866,7 +866,11 @@ fn serve_without_ranges(body: Vec<u8>, sized: bool) -> u16 {
     port
 }
 
-fn rewound_on_a_server_without_ranges(tag: &str, sized: bool) -> Option<serde_json::Value> {
+fn rewound_on_a_server_without_ranges(
+    tag: &str,
+    sized: bool,
+    claims: &'static str,
+) -> Option<serde_json::Value> {
     lavapipe();
     if !common::ffmpeg_available() {
         return None;
@@ -877,7 +881,7 @@ fn rewound_on_a_server_without_ranges(tag: &str, sized: bool) -> Option<serde_js
     };
     let body = std::fs::read(&path).unwrap();
     let _ = std::fs::remove_file(&path);
-    let port = serve_without_ranges(body, sized);
+    let port = serve_without_ranges(body, sized, claims);
     let report = check(
         &format!("http://127.0.0.1:{port}/clip.mkv"),
         &CheckOptions {
@@ -898,7 +902,22 @@ fn rewound_on_a_server_without_ranges(tag: &str, sized: bool) -> Option<serde_js
 
 #[test]
 fn a_rewind_while_playing_works_on_a_server_that_ignores_range() {
-    let Some(j) = rewound_on_a_server_without_ranges("rewind-sized", true) else {
+    let Some(j) = rewound_on_a_server_without_ranges("rewind-sized", true, "") else {
+        return;
+    };
+    assert!(
+        j["rewind"]["frames_after"].as_u64() > Some(10),
+        "{} {}",
+        j["rewind"],
+        j["failure"]
+    );
+    assert!(j["failure"].is_null(), "{}", j["failure"]);
+}
+
+#[test]
+fn a_rewind_works_on_a_server_that_claims_ranges_and_ignores_them() {
+    let claim = "Accept-Ranges: bytes\r\n";
+    let Some(j) = rewound_on_a_server_without_ranges("rewind-claimed", true, claim) else {
         return;
     };
     assert!(
@@ -912,7 +931,7 @@ fn a_rewind_while_playing_works_on_a_server_that_ignores_range() {
 
 #[test]
 fn a_rewind_with_no_length_and_no_range_works() {
-    let Some(j) = rewound_on_a_server_without_ranges("rewind-unsized", false) else {
+    let Some(j) = rewound_on_a_server_without_ranges("rewind-unsized", false, "") else {
         return;
     };
     assert!(

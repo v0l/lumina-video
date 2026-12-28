@@ -86,6 +86,7 @@ pub(crate) const RETRY_PAUSE: Duration = Duration::from_millis(200);
 #[derive(Debug)]
 pub enum RangedOpenError {
     Unsupported(String),
+    RangeIgnored,
     Failed(String),
 }
 
@@ -340,9 +341,14 @@ impl RangedHttp {
             }
             (200, _) => {
                 if !whole_body {
-                    return Err(RangedOpenError::Unsupported(
-                        "the server ignored the Range header".into(),
-                    ));
+                    let further = self.request(1, 1).map_err(RangedOpenError::Failed)?;
+                    return Err(if further.status().as_u16() == 206 {
+                        RangedOpenError::Unsupported(
+                            "the server ignored the Range header only from the start".into(),
+                        )
+                    } else {
+                        RangedOpenError::RangeIgnored
+                    });
                 }
                 self.declared = content_length(&res).filter(|n| *n > 0);
                 let total = self.declared.unwrap_or(LENGTH_UNKNOWN);

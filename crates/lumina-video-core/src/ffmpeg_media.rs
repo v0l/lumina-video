@@ -387,6 +387,7 @@ fn input_of(
 enum Ranged {
     Playlist,
     Input(ffmpeg::format::context::Input),
+    RangeIgnored,
 }
 
 const PLAYLIST_TAG: &[u8] = b"#EXTM3U";
@@ -412,6 +413,10 @@ fn open_ranged(location: &str, cancel: &Arc<AtomicBool>) -> Option<Result<Ranged
         Arc::clone(cancel),
     ) {
         Ok(reader) => reader,
+        Err(crate::ranged_http::RangedOpenError::RangeIgnored) => {
+            tracing::debug!("ranged open not used: the server ignored the Range header");
+            return Some(Ok(Ranged::RangeIgnored));
+        }
         Err(crate::ranged_http::RangedOpenError::Unsupported(why)) => {
             tracing::debug!("ranged open not used: {why}");
             return None;
@@ -574,12 +579,14 @@ fn open_demuxer(
         if crate::hls_stream::handles(location) {
             return open_hls(location, opening, &cancel);
         }
+        let mut range_ignored = false;
         match open_ranged(location, &cancel).transpose()? {
             Some(Ranged::Playlist) => return open_hls(location, opening, &cancel),
             Some(Ranged::Input(input)) => {
                 let info = container_info(&input);
                 return Ok(Box::new(FfmpegDemuxer::new(input, info)));
             }
+            Some(Ranged::RangeIgnored) => range_ignored = true,
             None => {}
         }
         let interrupted = Arc::clone(&cancel);
@@ -617,7 +624,7 @@ fn open_demuxer(
         }
         let info = container_info(&input);
         let mut demuxer = FfmpegDemuxer::new(input, info);
-        if is_plain_http_location(location) {
+        if range_ignored {
             demuxer.reopen = Some((location.to_owned(), cancel));
         }
         Ok(Box::new(demuxer))
@@ -630,6 +637,7 @@ struct FfmpegDemuxer {
     hls: Option<hls::HlsInput>,
     counters: Option<crate::media_info::HlsCounters>,
     reopen: Option<(String, Arc<AtomicBool>)>,
+    read_to: Option<i64>,
 }
 
 fn is_end_of_stream(error: &ffmpeg::Error) -> bool {
@@ -656,6 +664,7 @@ impl Demuxer for FfmpegDemuxer {
                         .hls
                         .as_ref()
                         .and_then(|h| h.variant_of(packet.stream()));
+                    self.note_read(&packet);
                     return Ok(Some(Packet {
                         stream: packet.stream(),
                         pts: packet.pts(),
@@ -721,7 +730,7 @@ impl Demuxer for FfmpegDemuxer {
         if let Some(hls) = self.hls.as_mut() {
             return hls.seek(&mut self.input, &self.info, position);
         }
-        self.reopen_to_seek()?;
+        self.reopen_to_seek(position.as_micros() as i64)?;
         self.seek_micros(position.as_micros() as i64)
     }
 
@@ -774,11 +783,26 @@ impl FfmpegDemuxer {
             hls: None,
             counters: None,
             reopen: None,
+            read_to: None,
         }
     }
 
-    fn reopen_to_seek(&mut self) -> Result<(), MediaError> {
-        if io_seeks(&self.input) {
+    fn note_read(&mut self, packet: &ffmpeg::Packet) {
+        let micros = self
+            .input
+            .stream(packet.stream())
+            .zip(packet.pts().or(packet.dts()))
+            .map(|(stream, ts)| {
+                let base = stream.time_base();
+                let scale = 1_000_000 * i128::from(base.numerator());
+                (i128::from(ts) * scale / i128::from(base.denominator().max(1))) as i64
+            });
+        self.read_to = self.read_to.max(micros);
+    }
+
+    fn reopen_to_seek(&mut self, micros: i64) -> Result<(), MediaError> {
+        let behind = self.read_to.is_some_and(|read| micros <= read);
+        if !behind && !io_seeks(&self.input) {
             return Ok(());
         }
         let Some((location, cancel)) = &self.reopen else {
@@ -796,6 +820,7 @@ impl FfmpegDemuxer {
             }
         }
         self.input = input;
+        self.reopen = None;
         Ok(())
     }
 
