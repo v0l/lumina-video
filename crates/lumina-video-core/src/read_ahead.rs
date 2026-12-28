@@ -228,7 +228,7 @@ fn declared_rate(info: &ContainerInfo) -> Option<f64> {
         }
         bits = bits.saturating_add(stream.bit_rate);
     }
-    (bits > 0).then(|| bits as f64 / 8.0)
+    (bits > 0).then_some(bits as f64 / 8.0)
 }
 
 type Gauge = Arc<(Mutex<Fill>, Condvar)>;

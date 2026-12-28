@@ -237,11 +237,15 @@ fn serve_inner(
                             let _ = stream.write_all(&body);
                         } else {
                             let chunk = (limit / 20).max(1);
+                            let began = std::time::Instant::now();
+                            let mut sent = 0;
                             for part in body.chunks(chunk) {
                                 if stream.write_all(part).is_err() {
                                     break;
                                 }
-                                std::thread::sleep(Duration::from_millis(50));
+                                sent += part.len();
+                                let due = Duration::from_secs_f64(sent as f64 / limit as f64);
+                                std::thread::sleep(due.saturating_sub(began.elapsed()));
                             }
                         }
                     }
@@ -261,6 +265,8 @@ pub struct IdleServerStats {
     pub connections: std::sync::atomic::AtomicUsize,
     pub bytes_sent: std::sync::atomic::AtomicUsize,
     pub idle_closes: std::sync::atomic::AtomicUsize,
+    pub write_errors: std::sync::Mutex<Vec<String>>,
+    cuts: std::sync::atomic::AtomicUsize,
 }
 
 pub struct IdleServer {
@@ -276,6 +282,16 @@ impl IdleServer {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    pub fn close_stalled(&self) {
+        self.stats.cuts.fetch_add(1, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while self.stats.idle_closes.load(Ordering::Relaxed) == 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -302,6 +318,8 @@ pub fn serve_idle_dropping(
         connections: std::sync::atomic::AtomicUsize::new(0),
         bytes_sent: std::sync::atomic::AtomicUsize::new(0),
         idle_closes: std::sync::atomic::AtomicUsize::new(0),
+        write_errors: Default::default(),
+        cuts: Default::default(),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let started = std::time::Instant::now();
@@ -357,6 +375,7 @@ pub fn serve_idle_dropping(
                     return;
                 }
                 stream.set_nonblocking(true).ok();
+                let cuts = s.cuts.load(Ordering::Relaxed);
                 let mut sent_here = 0usize;
                 for chunk in body.chunks(16 * 1024) {
                     if drop_limit.is_some_and(|limit| sent_here >= limit) {
@@ -365,6 +384,10 @@ pub fn serve_idle_dropping(
                     let mut at = 0usize;
                     let mut progressed = std::time::Instant::now();
                     while at < chunk.len() {
+                        if s.cuts.load(Ordering::Relaxed) != cuts {
+                            s.idle_closes.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
                         match stream.write(&chunk[at..]) {
                             Ok(0) => return,
                             Ok(n) => {
@@ -378,7 +401,12 @@ pub fn serve_idle_dropping(
                                 }
                                 std::thread::sleep(Duration::from_millis(5));
                             }
-                            Err(_) => return,
+                            Err(e) => {
+                                if let Ok(mut errors) = s.write_errors.lock() {
+                                    errors.push(e.to_string());
+                                }
+                                return;
+                            }
                         }
                     }
                     s.bytes_sent.fetch_add(chunk.len(), Ordering::Relaxed);

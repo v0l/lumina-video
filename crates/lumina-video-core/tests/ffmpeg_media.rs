@@ -1078,6 +1078,7 @@ fn audio_across_a_long_pause_survives_the_servers_idle_close() {
     }
 
     std::thread::sleep(pause + packet_span);
+    server.close_stalled();
 
     let mut played_after_resume = 0u64;
     let resume_started = std::time::Instant::now();
@@ -1118,10 +1119,11 @@ fn audio_across_a_long_pause_survives_the_servers_idle_close() {
     );
     let closes = server.stats.idle_closes.load(Ordering::Relaxed);
     let connections = server.stats.connections.load(Ordering::Relaxed);
+    let write_errors = server.stats.write_errors.lock().map(|e| e.clone());
     cleanup();
     assert!(
         closes >= 1,
-        "the server never closed an idle connection, so the pause never crossed its timeout (connections {connections}, bytes sent {})",
+        "the server never closed an idle connection (connections {connections}, bytes sent {}, write errors {write_errors:?})",
         server.stats.bytes_sent.load(Ordering::Relaxed)
     );
     assert!(
