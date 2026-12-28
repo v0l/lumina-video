@@ -159,7 +159,7 @@ let state = lumina_player_state(nil)
 lumina_frame_release(nil)
 SWIFT
 
-LINK_FRAMEWORKS="-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework Metal -framework IOSurface -framework QuartzCore -framework Security -framework CoreFoundation -framework SystemConfiguration"
+LINK_FRAMEWORKS="-framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework CoreGraphics -framework ImageIO -framework AudioToolbox -framework Metal -framework IOSurface -framework QuartzCore -framework Security -framework CoreFoundation -framework SystemConfiguration"
 
 swift_link_test() {
     local TARGET_TRIPLE="$1"
