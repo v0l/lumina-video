@@ -1043,6 +1043,7 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
         json: json!({
             "source": redact_credentials(source),
             "gpu": probed.inputs.gpu.name,
+            "drm_format_modifier": probed.inputs.gpu.drm_format_modifier,
             "dmabuf_import": match &probed.inputs.gpu.dmabuf_import {
                 Ok(()) => json!({
                     "ok": true,

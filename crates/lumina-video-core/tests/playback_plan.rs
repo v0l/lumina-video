@@ -128,6 +128,7 @@ fn gpus() -> Vec<GpuCaps> {
                     name: format!("gpu norm16={norm16} rgb10={rgb10} side={side}"),
                     texture_format_16bit_norm: norm16,
                     external_memory_fd: true,
+                    drm_format_modifier: true,
                     rgb10a2_surface: rgb10,
                     max_texture_dimension: side,
                     dmabuf_import: Err("no import".into()),
@@ -1792,6 +1793,34 @@ fn slow_detile_inputs(ms_per_megapixel: f64, width: u32, height: u32) -> Playbac
 const PI_DETILE_MS_PER_MEGAPIXEL: f64 = 11.464;
 const PI_DECODE_MS_PER_FRAME: f64 = 84.5;
 const PI_SHOWN_MS_PER_FRAME: f64 = 161.3;
+#[test]
+fn a_gpu_without_drm_format_modifiers_copies_tiled_dmabuf_frames() {
+    use lumina_video_core::playback_plan::{frame_route, DMABUF, SAND_DETILE};
+    for modifiers in [false, true] {
+        for detiled in [false, true] {
+            for depth in [8u8, 10] {
+                let mut gpu = gpus().pop().unwrap();
+                gpu.texture_format_16bit_norm = true;
+                gpu.dmabuf_import = Ok(());
+                gpu.drm_format_modifier = modifiers;
+                let mut hw = decoder("hw hevc", true, "hevc", &[8, 10], 4096);
+                hw.native = vec![DMABUF.into()];
+                if detiled {
+                    hw.native.push(SAND_DETILE.into());
+                }
+                let route = frame_route(&hw, &gpu, depth);
+                let cell = format!("modifiers={modifiers} detiled={detiled} depth={depth}");
+                if modifiers || detiled {
+                    assert_eq!(route, Ok(FrameRoute::DmaBuf), "{cell}");
+                } else {
+                    let why = route.expect_err(&cell);
+                    assert!(why.contains("VK_EXT_image_drm_format_modifier"), "{why}");
+                }
+            }
+        }
+    }
+}
+
 const PI_SOFTWARE_CORES: f64 = 1.0;
 
 fn pi_megapixels() -> f64 {

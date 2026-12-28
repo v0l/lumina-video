@@ -307,6 +307,7 @@ fn frame_inputs(
             name: "unused".into(),
             texture_format_16bit_norm: false,
             external_memory_fd: false,
+            drm_format_modifier: false,
             rgb10a2_surface: false,
             max_texture_dimension: 0,
             dmabuf_import: Ok(()),

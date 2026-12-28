@@ -726,6 +726,17 @@ pub mod linux {
         }
     }
 
+    pub fn is_drm_format_modifier_enabled(device: &wgpu::Device) -> bool {
+        unsafe {
+            with_hal::<wgpu::hal::api::Vulkan, bool>(device, |hal_device| {
+                hal_device.is_some_and(|d| {
+                    d.enabled_device_extensions()
+                        .contains(&EXT_IMAGE_DRM_FORMAT_MODIFIER)
+                })
+            })
+        }
+    }
+
     /// Finds a suitable memory type index for the given requirements.
     fn find_memory_type_index(
         instance: &ash::Instance,
