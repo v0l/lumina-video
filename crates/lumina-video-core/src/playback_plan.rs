@@ -23,6 +23,7 @@ pub struct GpuCaps {
     pub name: String,
     pub texture_format_16bit_norm: bool,
     pub external_memory_fd: bool,
+    pub drm_format_modifier: bool,
     pub rgb10a2_surface: bool,
     pub max_texture_dimension: u32,
     pub dmabuf_import: Result<(), String>,
@@ -45,6 +46,7 @@ impl GpuCaps {
             name: String::new(),
             texture_format_16bit_norm: false,
             external_memory_fd: false,
+            drm_format_modifier: false,
             rgb10a2_surface: false,
             max_texture_dimension: 0,
             dmabuf_import: Err("no GPU has been opened yet".into()),
@@ -388,6 +390,12 @@ fn dmabuf_refusal(decoder: &DecoderCaps, gpu: &GpuCaps, depth: u8) -> Option<Str
     let detiled = decoder.native.iter().any(|k| k == SAND_DETILE);
     if detiled && !gpu.sand_detile {
         return Some("the renderer does not de-tile SAND frames".into());
+    }
+    if !detiled && !gpu.drm_format_modifier {
+        return Some(format!(
+            "{} enables no VK_EXT_image_drm_format_modifier, so tiled or offset planes cannot be imported",
+            gpu.name
+        ));
     }
     (depth > 8 && !gpu.texture_format_16bit_norm && !detiled).then(|| {
         format!(

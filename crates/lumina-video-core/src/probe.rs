@@ -755,16 +755,13 @@ fn measure_software_decode(
 pub fn probe_source(source: &str, options: &ProbeOptions) -> Result<Probed, String> {
     let mut notes = Vec::new();
     let providers = default_providers().ok_or("this build has no media backend")?;
-    let opened = crate::hls_open::resolve(&url_of(source), options.variant_height);
-    let url = opened
-        .as_ref()
-        .map_or_else(|| url_of(source), |r| r.url.clone());
+    let url = crate::hls_open::with_wanted_height(&url_of(source), options.variant_height);
     let mut demuxer = providers
         .demuxer
-        .open(&url)
+        .open_adaptive(&url, Default::default())
         .map_err(|e| redact_credentials(&format!("open {source}: {e:?}")))?;
     let info = demuxer.info().clone();
-    let video_stream = crate::media_decoder::opening_video_stream(&info);
+    let video_stream = info.best(StreamKind::Video);
     let colour = video_stream.and_then(crate::ffmpeg_media::stream_colour);
     let video = video_stream.map(|s| VideoSource {
         codec: s.codec.clone(),
@@ -1051,6 +1048,7 @@ pub fn plan(source: &str, options: &ProbeOptions) -> Result<Report, String> {
         json: json!({
             "source": redact_credentials(source),
             "gpu": probed.inputs.gpu.name,
+            "drm_format_modifier": probed.inputs.gpu.drm_format_modifier,
             "dmabuf_import": match &probed.inputs.gpu.dmabuf_import {
                 Ok(()) => json!({
                     "ok": true,
@@ -1337,8 +1335,7 @@ pub fn first_sound(
         return Ok(None);
     };
     let started = Instant::now();
-    let url = crate::hls_open::resolve(&url_of(source), variant_height)
-        .map_or_else(|| url_of(source), |r| r.url);
+    let url = crate::hls_open::with_wanted_height(&url_of(source), variant_height);
     let mut audio = match crate::media_decoder::MediaAudioDecoder::open(
         &url,
         Arc::new(providers),
@@ -1430,7 +1427,6 @@ fn hls_json(report: Option<crate::media_info::HlsReport>) -> Value {
     report.map_or(Value::Null, |r| {
         json!({
             "fetched_by": if r.fetched_by_lumina { "lumina" } else { "ffmpeg" },
-            "left_to_ffmpeg": r.left_to_ffmpeg,
             "playlists_fetched": r.playlists,
             "segments_fetched": r.segments,
             "bytes": r.bytes,
@@ -1450,6 +1446,47 @@ fn check_probe_options(options: &CheckOptions) -> ProbeOptions {
         probe.decoder_override = Some(crate::playback_plan::DecoderOverride::Hardware);
     }
     probe
+}
+
+struct Rebuffers {
+    shortest: Duration,
+    since: Option<Instant>,
+    counted: bool,
+    count: u32,
+    ended: Duration,
+}
+
+impl Rebuffers {
+    fn new(frame_rate: Option<f32>) -> Rebuffers {
+        Rebuffers {
+            shortest: frame_rate
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .map_or(Duration::ZERO, |f| Duration::from_secs_f32(1.0 / f)),
+            since: None,
+            counted: false,
+            count: 0,
+            ended: Duration::ZERO,
+        }
+    }
+
+    fn observe(&mut self, dry: bool, now: Instant) {
+        if !dry {
+            self.ended = self.total(now);
+            self.since = None;
+            self.counted = false;
+            return;
+        }
+        let since = *self.since.get_or_insert(now);
+        if !self.counted && now.saturating_duration_since(since) > self.shortest {
+            self.counted = true;
+            self.count += 1;
+        }
+    }
+
+    fn total(&self, now: Instant) -> Duration {
+        let open = self.since.filter(|_| self.counted);
+        self.ended + open.map_or(Duration::ZERO, |s| now.saturating_duration_since(s))
+    }
 }
 
 pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
@@ -1533,7 +1570,6 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             .map(|v| v.decoder.name.clone()),
         "opened": path.as_ref().and_then(|p| p.decoder.clone()),
     });
-    let hls = player.hls_open();
     let opened_ms = started.elapsed().as_secs_f64() * 1000.0;
     let renderer =
         VideoRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm).map_err(|e| e.to_string())?;
@@ -1614,6 +1650,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut tap_info = crate::audio_tap::TapInfo::default();
     let mut pause_state = PauseWalk::new(options.pause_for);
     let mut switch_state = SwitchWalk::new(options.switch_audio.clone());
+    let mut rebuffers = Rebuffers::new(player.frame_rate());
     while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
         pause_state.step(&mut player, play_start.elapsed());
         switch_state.step(&mut player, play_start.elapsed());
@@ -1645,7 +1682,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             }
         }
         let pull_started = Instant::now();
-        let Some(frame) = player.poll_new_frame() else {
+        let polled = player.poll_new_frame();
+        let dry = player.scheduler().is_stalled() || player.is_audio_stall();
+        rebuffers.observe(dry && first_frame_ms.is_some(), Instant::now());
+        let Some(frame) = polled else {
             std::thread::sleep(Duration::from_millis(2));
             continue;
         };
@@ -1739,15 +1779,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             },
             "opened_ms": opened_ms,
             "open_phases_ms": {
-                "open_master": hls.as_ref().map(|h| h.master_fetch_ms),
-                "open_decoder_after_master": hls.as_ref().map(|h| opened_ms - h.master_fetch_ms),
                 "opened": opened_ms,
                 "first_frame": first_frame_ms,
                 "first_frame_after_open": first_frame_ms.map(|f| f - opened_ms),
                 "first_sound": first.as_ref().map(|f| f.time_to_first_sound_ms),
             },
-            "hls_variants_in_master": hls.as_ref().map(|h| h.variants_in_master),
-            "hls_variants_opened": hls.as_ref().map(|h| h.variants_kept),
             "variant_height_requested": options.probe.variant_height,
             "variant_switches": variant_switches_json(&player),
             "decoder_attempts": player.decoder_pick().map(|p| {
@@ -1858,6 +1894,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     report.json["audio"]["host"] = json!(audio_host_name());
     report.json["decoder"] = decoder_pair;
     report.json["hls"] = hls_json(player.media_info().hls);
+    report.json["rebuffers"] = json!(rebuffers.count);
+    report.json["rebuffer_seconds"] = json!(rebuffers.total(Instant::now()).as_secs_f64());
     Ok(report)
 }
 

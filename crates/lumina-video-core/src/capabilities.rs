@@ -72,6 +72,7 @@ pub fn gpu_caps(adapter: &wgpu::Adapter, device: &wgpu::Device) -> crate::playba
         name: adapter.get_info().name,
         texture_format_16bit_norm: features.contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
         external_memory_fd: features.contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_FD),
+        drm_format_modifier: drm_format_modifier(device),
         rgb10a2_surface: rgb10,
         max_texture_dimension: device.limits().max_texture_dimension_2d,
         dmabuf_import: dmabuf_import(device),
@@ -399,6 +400,16 @@ pub fn measure_route_rates(
     remember_rates(gpu);
 }
 
+#[cfg(target_os = "linux")]
+fn drm_format_modifier(device: &wgpu::Device) -> bool {
+    crate::zero_copy::linux::is_drm_format_modifier_enabled(device)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn drm_format_modifier(_device: &wgpu::Device) -> bool {
+    false
+}
+
 #[cfg(all(target_os = "linux", feature = "hwmedia"))]
 pub fn dmabuf_import(device: &wgpu::Device) -> Result<(), String> {
     use hwmedia::wgpu_import::dma_heap::{heap_names, probe_heap};
@@ -568,6 +579,7 @@ static DECODE_RATES: std::sync::Mutex<Vec<(String, SoftwareDecodeRate)>> =
     std::sync::Mutex::new(Vec::new());
 
 fn decode_key(url: &str, stream: &crate::media_backend::StreamInfo) -> String {
+    let url = url.split('#').next().unwrap_or(url);
     format!(
         "{url}|{}|{}x{}|{}",
         stream.codec,
@@ -1045,6 +1057,7 @@ mod tests {
                 name: "test gpu".into(),
                 texture_format_16bit_norm: false,
                 external_memory_fd: true,
+                drm_format_modifier: true,
                 rgb10a2_surface: false,
                 max_texture_dimension: 8192,
                 dmabuf_import: if dmabuf_import {

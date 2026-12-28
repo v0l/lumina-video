@@ -168,7 +168,7 @@ pub struct CorePlayer {
     /// The URL being played
     url: String,
     variant_height: Option<u32>,
-    opened_url: Arc<Mutex<Option<crate::hls_open::ResolvedHls>>>,
+    opened_url: Arc<Mutex<Option<String>>>,
     /// Background thread for async initialization
     init_thread: Option<std::thread::JoinHandle<()>>,
     init_cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -461,19 +461,14 @@ impl CorePlayer {
 
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
-                let url = match crate::hls_open::resolve(&url, variant_height) {
-                    Some(r) => {
-                        tracing::info!(
-                            "HLS master fetched once: {} variants, {} kept, {:.0} ms",
-                            r.variants_in_master,
-                            r.variants_kept,
-                            r.master_fetch_ms
-                        );
-                        *opened_url.lock() = Some(r.clone());
-                        r.url
-                    }
-                    None => url,
-                };
+                #[cfg(ffmpeg_backend)]
+                let url = crate::hls_stream::keep_master(
+                    &url,
+                    crate::media_backend::REQUEST_DEADLINE,
+                    Arc::clone(&init_cancel),
+                );
+                let url = crate::hls_open::with_wanted_height(&url, variant_height);
+                *opened_url.lock() = Some(url.clone());
                 match crate::decode_open::open_session(&url, &decode_pin, Arc::clone(&init_cancel))
                 {
                     Ok(opened) => {
@@ -941,13 +936,8 @@ impl CorePlayer {
     fn audio_url(&self) -> String {
         self.opened_url
             .lock()
-            .as_ref()
-            .map(|r| r.url.clone())
-            .unwrap_or_else(|| self.url.clone())
-    }
-
-    pub fn hls_open(&self) -> Option<crate::hls_open::ResolvedHls> {
-        self.opened_url.lock().clone()
+            .clone()
+            .unwrap_or_else(|| crate::hls_open::with_wanted_height(&self.url, self.variant_height))
     }
 
     // =========================================================================

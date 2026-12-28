@@ -1041,8 +1041,7 @@ impl AudioThread {
 
         let handle = thread::spawn(move || {
             let url_owned = match variant_height {
-                Some(height) => crate::hls_open::resolve(&url_owned, height)
-                    .map_or(url_owned, |resolved| resolved.url),
+                Some(height) => crate::hls_open::with_wanted_height(&url_owned, height),
                 None => url_owned,
             };
             let mut from = None;

@@ -217,7 +217,6 @@ fn serve(dir: PathBuf, options: Options) -> Server {
 }
 
 const FPS: f64 = 25.0;
-const RESOLVED: &str = "left to ffmpeg, master as the player hands it over";
 
 fn ffmpeg(dir: &Path, args: &[&str]) {
     assert!(common::ffmpeg_available(), "ffmpeg missing");
@@ -447,19 +446,22 @@ fn a_page_that_is_not_a_playlist_is_not_read_as_segment_addresses() {
 }
 
 #[test]
-fn an_address_without_the_extension_is_left_to_ffmpeg_with_the_reason() {
+fn an_address_without_the_extension_is_fetched_by_lumina() {
     let dir = common::scratch_dir("hls-fetch-noext");
     hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
     std::fs::copy(dir.join("v.m3u8"), dir.join("listing")).unwrap();
-    let options = Options {
-        no_ranges: true,
-        ..Options::default()
-    };
-    let server = serve(dir.clone(), options);
-    let demuxer = open(&server.url("listing"));
-    let report = demuxer.hls().expect("counters").report();
-    assert!(!report.fetched_by_lumina, "{report:?}");
-    assert!(report.left_to_ffmpeg.expect("a reason").contains(".m3u8"));
+    for no_ranges in [false, true] {
+        let options = Options {
+            no_ranges,
+            ..Options::default()
+        };
+        let server = serve(dir.clone(), options);
+        let mut demuxer = open(&server.url("listing"));
+        assert_played_through(&read_up_to(demuxer.as_mut(), usize::MAX), 2);
+        let report = demuxer.hls().expect("counters").report();
+        assert!(report.fetched_by_lumina, "{report:?}");
+        assert_eq!(report.segments, 2, "{report:?}");
+    }
 }
 
 #[test]
@@ -467,11 +469,6 @@ fn every_ffmpeg_hls_open_asks_the_server_to_close_the_connection() {
     let dir = common::scratch_dir("hls-fetch-close");
     hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
     std::fs::copy(dir.join("v.m3u8"), dir.join("listing")).unwrap();
-    std::fs::write(
-        dir.join("two.m3u8"),
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nv.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nv.m3u8\n",
-    )
-    .unwrap();
     type Opener = fn(&str);
     let demux: Opener = |url| drop(open(url));
     let probe: Opener = |url| {
@@ -481,9 +478,7 @@ fn every_ffmpeg_hls_open_asks_the_server_to_close_the_connection() {
         ))
     };
     let cases = [
-        ("demuxer, master", "two.m3u8", demux),
         ("demuxer, no extension", "listing", demux),
-        ("probe, master", "two.m3u8", probe),
         ("probe, no extension", "listing", probe),
     ];
     for (case, address, opener) in cases {
@@ -874,14 +869,8 @@ fn a_stuck_open_errors_by_the_request_deadline() {
         ("trickled segment", "v.m3u8", "v0.ts", true),
         ("live segments", "live.m3u8", "v0.ts", false),
         ("live fmp4 init segment", "live-f.m3u8", "init.mp4", false),
-        ("left to ffmpeg, stuck variant", "two.m3u8", "v.m3u8", false),
-        (RESOLVED, "two.m3u8", "v.m3u8", false),
-        (
-            "left to ffmpeg, trickled segment",
-            "two.m3u8",
-            "v0.ts",
-            true,
-        ),
+        ("master, stuck variant", "two.m3u8", "v.m3u8", false),
+        ("master, trickled segment", "two.m3u8", "v0.ts", true),
     ];
     let (done, results) = std::sync::mpsc::channel();
     let mut servers = Vec::new();
@@ -912,14 +901,6 @@ fn a_stuck_open_errors_by_the_request_deadline() {
         }
         let server = serve(dir.clone(), options);
         let url = server.url(address);
-        let url = match case == RESOLVED {
-            true => {
-                lumina_video_core::hls_open::resolve(&url, None)
-                    .unwrap()
-                    .url
-            }
-            false => url,
-        };
         servers.push(server);
         let done = done.clone();
         std::thread::spawn(move || {
@@ -993,9 +974,7 @@ fn a_master_with_one_muxed_variant_is_fetched_by_lumina() {
     let url = server.url("master.m3u8");
     for url in [
         url.clone(),
-        lumina_video_core::hls_open::resolve(&url, None)
-            .unwrap()
-            .url,
+        lumina_video_core::hls_open::with_wanted_height(&url, Some(180)),
     ] {
         let mut demuxer = open(&url);
         assert_played_through(&read_up_to(demuxer.as_mut(), usize::MAX), 4);
@@ -1005,37 +984,276 @@ fn a_master_with_one_muxed_variant_is_fetched_by_lumina() {
 }
 
 #[test]
-fn what_lumina_does_not_fetch_is_left_to_ffmpeg_with_the_reason() {
-    let dir = common::scratch_dir("hls-fetch-left");
-    hls(&dir, 2, "v", &["-hls_playlist_type", "vod"]);
+fn a_variant_asked_for_is_fetched_from_the_next_segment_without_reopening() {
+    let dir = common::scratch_dir("hls-fetch-switch");
+    hls(&dir, 8, "low", &["-hls_playlist_type", "vod"]);
+    hls(&dir, 8, "high", &["-hls_playlist_type", "vod"]);
+    std::fs::write(
+        dir.join("master.m3u8"),
+        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nlow.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nhigh.m3u8\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("master.m3u8"));
+    let variants = demuxer.variants().expect("two variants");
+    assert_eq!((variants.fetching(), variants.variants().len()), (0, 2));
+    let video = demuxer.info().best(StreamKind::Video).expect("video").index;
+    let mut pts = Vec::new();
+    let mut tagged = Vec::new();
+    let mut asked = None;
+    while let Some(packet) = demuxer.read().expect("read") {
+        if packet.stream != video {
+            continue;
+        }
+        pts.push(packet.pts.expect("pts"));
+        let tag = packet.payload.variant().map(|v| v.variant);
+        if tagged.last() != Some(&tag) {
+            tagged.push(tag);
+        }
+        if pts.len() == 10 && asked.is_none() {
+            variants.request(1);
+            asked = Some(1);
+        }
+        if pts.len() == 100 && asked == Some(1) {
+            variants.request(0);
+            asked = Some(0);
+        }
+    }
+    assert_eq!(tagged, [None, Some(1), Some(0)]);
+    assert_eq!(pts.len(), 200);
+    pts.sort_unstable();
+    assert!(pts.windows(2).all(|w| w[1] - w[0] == 3600), "{pts:?}");
+    let segments: Vec<String> = server
+        .paths()
+        .into_iter()
+        .filter(|p| p.ends_with(".ts"))
+        .collect();
+    assert_eq!(
+        segments.len(),
+        8,
+        "a segment was fetched twice: {segments:?}"
+    );
+    server.assert_only_lumina();
+}
+
+#[test]
+fn each_audio_rendition_is_a_track_and_only_the_chosen_one_is_fetched_on_from_the_switch() {
+    let dir = common::scratch_dir("hls-fetch-renditions");
+    hls(&dir, 12, "v", &["-hls_playlist_type", "vod", "-an"]);
+    hls(&dir, 12, "en", &["-hls_playlist_type", "vod", "-vn"]);
+    hls(&dir, 12, "fr", &["-hls_playlist_type", "vod", "-vn"]);
+    std::fs::write(
+        dir.join("master.m3u8"),
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"en.m3u8\"\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"French\",LANGUAGE=\"fr\",URI=\"fr.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180,AUDIO=\"a\"\nv.m3u8\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("master.m3u8"));
+    let streams = demuxer.info().streams.clone();
+    let audio: Vec<_> = streams
+        .iter()
+        .filter(|s| s.kind == StreamKind::Audio)
+        .map(|s| (s.language.as_deref(), s.default, s.index))
+        .collect();
+    assert_eq!(audio, [(Some("en"), true, 1), (Some("fr"), false, 2)]);
+    demuxer.set_active_streams(&[0, 1]).expect("english");
+    let mut heard = [Vec::new(), Vec::new(), Vec::new()];
+    let read = |demuxer: &mut dyn Demuxer, video: usize, heard: &mut [Vec<f64>; 3]| {
+        while heard[0].len() < video {
+            let Some(p) = demuxer.read().expect("read") else {
+                break;
+            };
+            let base = streams[p.stream].time_base;
+            let Some(ticks) = p.dts.or(p.pts) else {
+                continue;
+            };
+            let at = ticks_to_duration(ticks, base).expect("time");
+            heard[p.stream].push(at.as_secs_f64());
+        }
+    };
+    read(demuxer.as_mut(), 100, &mut heard);
+    assert!(heard[2].is_empty(), "french was not asked for");
+    demuxer.set_active_streams(&[0, 2]).expect("french");
+    let english = heard[1].len();
+    read(demuxer.as_mut(), usize::MAX, &mut heard);
+    assert_eq!(heard[0].len(), 300);
+    assert_eq!(heard[1].len(), english, "english was dropped");
+    let switched_at = heard[0][99];
+    let first = heard[2][0];
+    assert!(
+        (first - switched_at).abs() < 0.1,
+        "french starts at {first} s, switched at {switched_at} s"
+    );
+    assert!(heard[2].last().unwrap() - heard[0][0] > 11.9);
+    let french: Vec<String> = server
+        .paths()
+        .into_iter()
+        .filter(|p| p.starts_with("fr") && p.ends_with(".ts"))
+        .collect();
+    assert!(
+        !french.iter().any(|p| p == "fr1.ts"),
+        "french was fetched before the switch: {french:?}"
+    );
+    server.assert_only_lumina();
+}
+
+#[test]
+fn split_audio_and_video_stay_together_across_a_discontinuity() {
+    let dir = common::scratch_dir("hls-fetch-split-disc");
+    let vod = |seconds, name: &str, only: &str| {
+        hls(&dir, seconds, name, &["-hls_playlist_type", "vod", only]);
+    };
+    vod(2, "va", "-an");
+    vod(2, "vb", "-an");
+    vod(3, "aa", "-vn");
+    vod(2, "ab", "-vn");
+    for (name, first, second) in [("video", "va", "vb"), ("audio", "aa", "ab")] {
+        let tail: String = lines_of(&dir, &format!("{second}.m3u8"))
+            .lines()
+            .skip_while(|l| !l.starts_with("#EXTINF"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let joined = lines_of(&dir, &format!("{first}.m3u8"))
+            .replace("#EXT-X-ENDLIST\n", &format!("#EXT-X-DISCONTINUITY\n{tail}"));
+        std::fs::write(dir.join(format!("{name}.m3u8")), joined).unwrap();
+    }
+    std::fs::write(
+        dir.join("master.m3u8"),
+        "#EXTM3U\n\
+         #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",DEFAULT=YES,URI=\"audio.m3u8\"\n\
+         #EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"a\"\nvideo.m3u8\n",
+    )
+    .unwrap();
+    let server = serve(dir.clone(), Options::default());
+    let mut demuxer = open(&server.url("master.m3u8"));
+    let streams = demuxer.info().streams.clone();
+    let mut times = [Vec::new(), Vec::new()];
+    while let Some(p) = demuxer.read().expect("read") {
+        if let Some(ticks) = p.pts {
+            let at = ticks_to_duration(ticks, streams[p.stream].time_base).expect("time");
+            times[p.stream].push(at.as_secs_f64());
+        }
+    }
+    let after_the_gap = |times: &[f64]| {
+        times
+            .windows(2)
+            .find(|w| w[1] - w[0] > 0.5 || w[1] < w[0] - 0.5)
+            .map(|w| w[1])
+    };
+    let video_start = times[0][0];
+    let video_resumed = times[0]
+        .iter()
+        .copied()
+        .find(|t| *t >= video_start + 1.999)
+        .expect("video goes on");
+    let audio_resumed = after_the_gap(&times[1]).unwrap_or_else(|| {
+        times[1]
+            .iter()
+            .copied()
+            .find(|t| *t >= times[1][0] + 2.999)
+            .expect("audio goes on")
+    });
+    assert!(
+        (audio_resumed - video_resumed).abs() < 0.1,
+        "after the discontinuity video resumes at {video_resumed} s and audio at {audio_resumed} s"
+    );
+}
+
+fn encrypt_file(path: &Path, key: [u8; 16], iv: [u8; 16]) {
+    use aes::cipher::generic_array::GenericArray;
+    use aes::cipher::{BlockEncryptMut, KeyIvInit};
+    let mut data = std::fs::read(path).unwrap();
+    let padding = 16 - data.len() % 16;
+    data.extend(std::iter::repeat_n(padding as u8, padding));
+    let mut cipher = cbc::Encryptor::<aes::Aes128>::new(&key.into(), &iv.into());
+    for block in data.as_chunks_mut::<16>().0 {
+        cipher.encrypt_block_mut(GenericArray::from_mut_slice(block));
+    }
+    std::fs::write(path, data).unwrap();
+}
+
+#[test]
+fn aes_128_segments_are_decrypted_by_lumina() {
+    let dir = common::scratch_dir("hls-fetch-aes");
     std::fs::write(dir.join("key"), [7u8; 16]).unwrap();
     std::fs::write(
         dir.join("key.info"),
         format!("key\n{}\n", dir.join("key").display()),
     )
     .unwrap();
+    let encrypted = [
+        "-hls_playlist_type",
+        "vod",
+        "-hls_key_info_file",
+        "key.info",
+    ];
+    hls(&dir, 3, "ts", &encrypted);
     hls(
         &dir,
-        2,
-        "aes",
+        3,
+        "mp4",
         &[
             "-hls_playlist_type",
             "vod",
-            "-hls_key_info_file",
-            "key.info",
+            "-hls_segment_type",
+            "fmp4",
+            "-hls_fmp4_init_filename",
+            "init.mp4",
         ],
     );
+    let clear_init = lines_of(&dir, "mp4.m3u8");
+    let mut sequence = 0u128;
+    let mut locked = String::new();
+    for line in clear_init.lines() {
+        if line.starts_with("#EXT-X-MAP") {
+            locked.push_str("#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n");
+        }
+        if !line.starts_with('#') {
+            encrypt_file(&dir.join(line), [7; 16], sequence.to_be_bytes());
+            sequence += 1;
+        }
+        locked.push_str(line);
+        locked.push('\n');
+    }
+    assert_eq!(sequence, 3, "{locked}");
+    std::fs::write(dir.join("mp4.m3u8"), locked).unwrap();
+    let listed = lines_of(&dir, "ts.m3u8");
+    let implicit: String = listed
+        .lines()
+        .map(|l| match l.split_once(",IV=") {
+            Some((head, _)) => format!("{head}\n"),
+            None => format!("{l}\n"),
+        })
+        .collect();
+    assert_ne!(implicit, listed, "ffmpeg wrote no IV to take away");
+    std::fs::write(dir.join("implicit.m3u8"), implicit).unwrap();
+    let server = serve(dir.clone(), Options::default());
+    for name in ["ts.m3u8", "implicit.m3u8", "mp4.m3u8"] {
+        let mut demuxer = open(&server.url(name));
+        let read = read_up_to(demuxer.as_mut(), usize::MAX);
+        assert_eq!((read.error, read.video.len()), (None, 75), "{name}");
+        let report = demuxer.hls().expect("counters").report();
+        assert!(report.fetched_by_lumina, "{name}: {report:?}");
+    }
+    server.assert_only_lumina();
+}
+
+#[test]
+fn an_encryption_lumina_does_not_decrypt_is_refused_with_its_name() {
+    let dir = common::scratch_dir("hls-fetch-sample-aes");
     std::fs::write(
-        dir.join("two.m3u8"),
-        "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=320x180\nv.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=640x360\nv.m3u8\n",
+        dir.join("sample.m3u8"),
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"key\"\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST\n",
     )
     .unwrap();
     let server = serve(dir.clone(), Options::default());
-    for (name, reason) in [("aes.m3u8", "AES-128"), ("two.m3u8", "2 variants")] {
-        let demuxer = open(&server.url(name));
-        let report = demuxer.hls().expect("counters").report();
-        assert!(!report.fetched_by_lumina, "{report:?}");
-        let why = report.left_to_ffmpeg.expect("a reason");
-        assert!(why.contains(reason), "{why}");
-    }
+    let error = FfmpegDemuxerProvider
+        .open(&server.url("sample.m3u8"))
+        .err()
+        .expect("an error")
+        .to_string();
+    assert!(error.contains("SAMPLE-AES"), "{error}");
 }

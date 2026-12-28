@@ -4,12 +4,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use aes::cipher::generic_array::GenericArray;
+use aes::cipher::{BlockDecryptMut, KeyIvInit};
 use base64::Engine;
 use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
-use crate::hls_playlist::{parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Segment};
-use crate::media_info::{is_adaptive_url, redact_credentials, HlsCounters};
+use crate::hls_open::split_wanted_height;
+use crate::hls_playlist::{
+    parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, SegmentKey,
+    VariantEntry,
+};
+use crate::media_info::{
+    finish_variants, is_adaptive_url, redact_credentials, HlsCounters, SegmentSample, Variant,
+    VariantControl,
+};
 use crate::network::{https_client, HttpClient, MAX_BODY_BYTES};
 use crate::packet_player::{stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS};
 use crate::ranged_http::{
@@ -18,10 +27,60 @@ use crate::ranged_http::{
 
 const JOIN_SEGMENTS_FROM_EDGE: usize = 3;
 const OPEN_END: u64 = i64::MAX as u64;
+const AES_BLOCK: usize = 16;
+const KEPT_MASTER: &str = "#master;base64,";
 
-pub enum Route {
-    Lumina(Box<HlsSession>),
-    Ffmpeg(String),
+pub type Renditions = Vec<(HlsSession, Rendition)>;
+
+struct Decrypt {
+    cipher: cbc::Decryptor<aes::Aes128>,
+    pending: Vec<u8>,
+}
+
+impl Decrypt {
+    fn new(key: [u8; AES_BLOCK], iv: [u8; AES_BLOCK]) -> Decrypt {
+        Decrypt {
+            cipher: cbc::Decryptor::new(&key.into(), &iv.into()),
+            pending: Vec::new(),
+        }
+    }
+
+    fn blocks(&mut self, mut data: Vec<u8>) -> Vec<u8> {
+        for block in data.as_chunks_mut::<AES_BLOCK>().0 {
+            self.cipher
+                .decrypt_block_mut(GenericArray::from_mut_slice(block));
+        }
+        data
+    }
+
+    fn push(&mut self, data: &[u8]) -> Bytes {
+        self.pending.extend_from_slice(data);
+        let kept = match self.pending.len() % AES_BLOCK {
+            0 => AES_BLOCK.min(self.pending.len()),
+            partial => partial,
+        };
+        let rest = self.pending.split_off(self.pending.len() - kept);
+        let ready = std::mem::replace(&mut self.pending, rest);
+        self.blocks(ready).into()
+    }
+
+    fn finish(mut self) -> io::Result<Bytes> {
+        let last = std::mem::take(&mut self.pending);
+        if last.len() != AES_BLOCK {
+            return Err(io::Error::other("not a whole number of AES blocks"));
+        }
+        let mut clear = self.blocks(last);
+        let padding = clear.last().copied().map_or(0, usize::from);
+        if padding == 0 || padding > AES_BLOCK {
+            return Err(io::Error::other("the key does not decrypt the segment"));
+        }
+        clear.truncate(AES_BLOCK - padding);
+        Ok(clear.into())
+    }
+}
+
+fn is_clear_mp4(data: &[u8]) -> bool {
+    matches!(data.get(4..8), Some(b"ftyp" | b"moov"))
 }
 
 struct Http {
@@ -34,6 +93,26 @@ struct Http {
 }
 
 impl Http {
+    fn new(
+        deadline: Duration,
+        open_by: (Instant, Duration),
+        cancel: Arc<AtomicBool>,
+        counters: HlsCounters,
+    ) -> Result<Http, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(Http {
+            runtime,
+            client: https_client().map_err(|e| e.to_string())?,
+            deadline,
+            open_by: Some(open_by),
+            cancel,
+            counters,
+        })
+    }
+
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Acquire)
     }
@@ -81,6 +160,9 @@ struct Transfer {
     failures: u32,
     started: Instant,
     waited: Duration,
+    length: Duration,
+    decrypt: Option<Decrypt>,
+    done: bool,
 }
 
 impl Transfer {
@@ -98,6 +180,9 @@ impl Transfer {
             failures: 0,
             started: Instant::now(),
             waited: Duration::ZERO,
+            length: Duration::ZERO,
+            decrypt: None,
+            done: false,
         }
     }
 
@@ -164,19 +249,36 @@ impl Transfer {
 
     fn next(&mut self, http: &Http) -> io::Result<Option<Bytes>> {
         loop {
+            if self.done {
+                return Ok(None);
+            }
             let asked = Instant::now();
             let got = self.chunk(http);
             self.waited += asked.elapsed();
             let error = match got {
                 Ok(Some(data)) => {
+                    let first = self.received == 0;
                     self.received += data.len() as u64;
                     self.failures = 0;
                     if self.media {
                         http.counters.update(|r| r.bytes += data.len() as u64);
                     }
-                    return Ok(Some(data));
+                    if first && self.sequence.is_none() && is_clear_mp4(&data) {
+                        self.decrypt = None;
+                    }
+                    let Some(decrypt) = self.decrypt.as_mut() else {
+                        return Ok(Some(data));
+                    };
+                    let clear = decrypt.push(&data);
+                    if clear.is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(clear));
                 }
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    self.done = true;
+                    return self.decrypt.take().map(Decrypt::finish).transpose();
+                }
                 Err(error) => error,
             };
             if error.kind() == io::ErrorKind::Interrupted {
@@ -227,25 +329,16 @@ fn without_query(url: &str) -> String {
 }
 
 fn fetch_playlist(http: &Http, url: &str) -> Result<Playlist, String> {
-    let (final_url, body) = match url
-        .strip_prefix("data:")
-        .and_then(|rest| rest.split_once(";base64,"))
-    {
-        Some((_, encoded)) => {
-            let encoded = encoded.split('#').next().unwrap_or(encoded);
-            let body = base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .map_err(|e| format!("the kept master cannot be read: {e}"))?;
-            ("http://localhost/".to_string(), body)
-        }
-        None => {
-            let got = Transfer::new("playlist".into(), url.to_string(), None, false)
-                .whole(http)
-                .map_err(|e| format!("playlist {}: {e}", without_query(url)))?;
-            http.counters.update(|r| r.playlists += 1);
-            got
-        }
-    };
+    if let Some((base, kept)) = url.split_once(KEPT_MASTER) {
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(kept)
+            .map_err(|e| format!("the kept master cannot be read: {e}"))?;
+        return parse(base, &body);
+    }
+    let (final_url, body) = Transfer::new("playlist".into(), url.to_string(), None, false)
+        .whole(http)
+        .map_err(|e| format!("playlist {}: {e}", without_query(url)))?;
+    http.counters.update(|r| r.playlists += 1);
     parse(&final_url, &body).map_err(|e| format!("playlist {}: {e}", without_query(url)))
 }
 
@@ -274,26 +367,85 @@ pub struct HlsSession {
     chunk: Bytes,
     lost_in_a_row: u32,
     failure: Option<String>,
+    control: Option<VariantControl>,
+    switched: Option<usize>,
+    key: Option<(String, [u8; AES_BLOCK])>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeriodStart {
+    pub at: Duration,
+    pub period: u64,
+    pub target: Duration,
+    pub variant: Option<usize>,
+    pub same_timeline: bool,
 }
 
 pub fn handles(url: &str) -> bool {
-    if url.starts_with("data:") {
-        return url.ends_with("#.m3u8");
-    }
     let path = url.split(['?', '#']).next().unwrap_or("");
     (url.starts_with("http://") || url.starts_with("https://"))
         && is_adaptive_url(url)
         && !path.to_ascii_lowercase().ends_with(".mpd")
 }
 
-fn left_for_master(master: &MasterPlaylist) -> Option<String> {
-    (master.variants.len() != 1 || master.renditions > 0).then(|| {
-        format!(
-            "a master with {} variants and {} separate renditions is not one media playlist",
-            master.variants.len(),
-            master.renditions
-        )
-    })
+pub fn keep_master(url: &str, deadline: Duration, cancel: Arc<AtomicBool>) -> String {
+    let fetched = handles(url).then(|| {
+        let open_by = (Instant::now() + deadline, deadline);
+        let http = Http::new(deadline, open_by, cancel, HlsCounters::default()).ok()?;
+        let (address, body) = Transfer::new("playlist".into(), url.to_string(), None, false)
+            .whole(&http)
+            .ok()?;
+        matches!(parse(&address, &body), Ok(Playlist::Master(_))).then(|| {
+            let kept = base64::engine::general_purpose::STANDARD.encode(body);
+            format!("{address}{KEPT_MASTER}{kept}")
+        })
+    });
+    fetched.flatten().unwrap_or_else(|| url.to_string())
+}
+
+fn variants_of(master: &MasterPlaylist) -> Vec<Variant> {
+    let pictured = master.variants.iter().any(|v| v.height.is_some());
+    let entry = |v: &VariantEntry| Variant {
+        index: 0,
+        bitrate: v.bandwidth,
+        width: v.width,
+        height: v.height,
+        codecs: v.codecs.clone(),
+        uri: Some(v.uri.clone()),
+    };
+    finish_variants(
+        master
+            .variants
+            .iter()
+            .filter(|v| !pictured || v.height.is_some())
+            .map(entry)
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    Best,
+    Cheapest,
+}
+
+fn opening_variant(variants: &[Variant], opening: Opening) -> usize {
+    let by_rate = variants.iter().enumerate().map(|(i, v)| (v.bitrate, i));
+    match opening {
+        Opening::Best => by_rate.rev().max_by_key(|(rate, _)| *rate),
+        Opening::Cheapest => by_rate.min_by_key(|(rate, _)| *rate),
+    }
+    .map_or(0, |(_, i)| i)
+}
+
+fn variant_of_height(variants: &[Variant], wanted: u32) -> Option<usize> {
+    let heights = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Some((v.height?, i)))
+        .collect::<Option<Vec<_>>>()?;
+    let at_least = heights.iter().filter(|(h, _)| *h >= wanted).min();
+    at_least.or_else(|| heights.iter().max()).map(|&(_, i)| i)
 }
 
 fn join_sequence(playlist: &MediaPlaylist) -> u64 {
@@ -304,40 +456,35 @@ fn join_sequence(playlist: &MediaPlaylist) -> u64 {
     playlist.segments.get(from).map_or(0, |s| s.sequence)
 }
 
-pub fn route(
-    url: &str,
-    deadline: Duration,
-    open_within: Duration,
-    cancel: Arc<AtomicBool>,
-    counters: HlsCounters,
-) -> Result<Route, String> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let http = Http {
-        runtime,
-        client: https_client().map_err(|e| e.to_string())?,
-        deadline,
-        open_by: Some((Instant::now() + open_within, open_within)),
-        cancel,
-        counters,
-    };
-    let mut url = url.to_string();
-    let mut playlist = fetch_playlist(&http, &url)?;
-    if let Playlist::Master(master) = &playlist {
-        if let Some(why) = left_for_master(master) {
-            return Ok(Route::Ffmpeg(why));
-        }
-        url = master.variants.first().cloned().unwrap_or_default();
-        playlist = fetch_playlist(&http, &url)?;
+fn readable(playlist: &MediaPlaylist) -> Result<(), String> {
+    let unknown = playlist
+        .segments
+        .iter()
+        .filter_map(|s| s.key.as_ref())
+        .find(|k| k.method != "AES-128");
+    match unknown {
+        Some(key) => Err(format!(
+            "encrypted with {}, which lumina does not decrypt",
+            key.method
+        )),
+        None => Ok(()),
     }
-    let Playlist::Media(playlist) = playlist else {
-        return Err("the variant of the master is another master".to_string());
-    };
-    if let Some(method) = playlist.segments.iter().find_map(|s| s.key.as_deref()) {
-        return Ok(Route::Ffmpeg(format!("encrypted with {method}")));
+}
+
+fn media_playlist_of(http: &Http, url: &str) -> Result<MediaPlaylist, String> {
+    match fetch_playlist(http, url)? {
+        Playlist::Media(playlist) => Ok(playlist),
+        Playlist::Master(_) => Err("the variant of the master is another master".to_string()),
     }
+}
+
+fn start_session(
+    http: Http,
+    url: String,
+    playlist: MediaPlaylist,
+    control: Option<VariantControl>,
+) -> Result<HlsSession, String> {
+    readable(&playlist)?;
     let live = !playlist.ended;
     if !live && playlist.segments.is_empty() {
         return Err("the playlist has no segments".to_string());
@@ -355,7 +502,7 @@ pub fn route(
         playlist.segments.len(),
         playlist.target
     );
-    Ok(Route::Lumina(Box::new(HlsSession {
+    Ok(HlsSession {
         http,
         url,
         playlist,
@@ -372,7 +519,64 @@ pub fn route(
         chunk: Bytes::new(),
         lost_in_a_row: 0,
         failure: None,
-    })))
+        control,
+        switched: None,
+        key: None,
+    })
+}
+
+pub fn route(
+    url: &str,
+    opening: Opening,
+    deadline: Duration,
+    open_within: Duration,
+    cancel: Arc<AtomicBool>,
+    counters: HlsCounters,
+) -> Result<(HlsSession, Renditions), String> {
+    let open_by = (Instant::now() + open_within, open_within);
+    let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
+    let (url, wanted_height) = split_wanted_height(url);
+    let mut url = url.to_string();
+    let mut playlist = fetch_playlist(&http, &url)?;
+    let mut variants = Vec::new();
+    let mut variant = 0;
+    let mut renditions = Vec::new();
+    if let Playlist::Master(master) = &playlist {
+        if master.variants.is_empty() {
+            return Err("the master playlist lists no variants".to_string());
+        }
+        variants = variants_of(master);
+        let wanted = wanted_height.and_then(|height| variant_of_height(&variants, height));
+        variant = wanted.unwrap_or_else(|| opening_variant(&variants, opening));
+        let group = variants
+            .get(variant)
+            .filter(|_| wanted.is_some())
+            .and_then(|v| v.uri.as_deref());
+        renditions = master.audio_renditions(group);
+        if wanted.is_some() {
+            variants = variants.into_iter().skip(variant).take(1).collect();
+            variant = 0;
+        }
+        url = variants
+            .get(variant)
+            .and_then(|v| v.uri.clone())
+            .unwrap_or_default();
+        playlist = fetch_playlist(&http, &url)?;
+    }
+    let Playlist::Media(playlist) = playlist else {
+        return Err("the variant of the master is another master".to_string());
+    };
+    let mut audio = Vec::new();
+    for rendition in renditions {
+        let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
+        let playlist = media_playlist_of(&http, &rendition.uri)?;
+        let session = start_session(http, rendition.uri.clone(), playlist, None)?;
+        audio.push((session, rendition));
+    }
+    let control =
+        (variants.len() > 1).then(|| VariantControl::new(variants, variant, playlist.target));
+    let session = start_session(http, url, playlist, control)?;
+    Ok((session, audio))
 }
 
 impl HlsSession {
@@ -398,6 +602,53 @@ impl HlsSession {
 
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+
+    pub fn control(&self) -> Option<VariantControl> {
+        self.control.clone()
+    }
+
+    fn switch_if_wanted(&mut self) {
+        let Some(control) = self.control.clone() else {
+            return;
+        };
+        let Some(index) = control.take_wanted() else {
+            return;
+        };
+        let fresh = control
+            .uri(index)
+            .ok_or_else(|| format!("no variant {index}"))
+            .and_then(|url| match fetch_playlist(&self.http, &url)? {
+                Playlist::Media(playlist) if !playlist.segments.is_empty() => Ok((url, playlist)),
+                Playlist::Media(_) => Err("the playlist has no segments".to_string()),
+                Playlist::Master(_) => Err("the variant of the master is another master".into()),
+            });
+        match fresh {
+            Err(why) => control.refuse(index, why),
+            Ok((url, playlist)) => {
+                tracing::info!(
+                    "hls variant {} -> {index} at segment {}: {}",
+                    control.fetching(),
+                    self.next,
+                    without_query(&url)
+                );
+                self.url = url;
+                self.playlist = playlist;
+                self.fetched_at = Instant::now();
+                self.changed = true;
+                self.switched = Some(index);
+                control.switched(index);
+                if self.live
+                    && self
+                        .playlist
+                        .segments
+                        .first()
+                        .is_some_and(|s| s.sequence > self.next)
+                {
+                    self.skip_to(join_sequence(&self.playlist), "the variant starts later");
+                }
+            }
+        }
     }
 
     pub fn duration(&self) -> Option<Duration> {
@@ -559,13 +810,52 @@ impl HlsSession {
         }
     }
 
+    fn decrypting(
+        &mut self,
+        key: &SegmentKey,
+        sequence: u64,
+        explicit_iv_only: bool,
+    ) -> Result<Option<Decrypt>, String> {
+        let iv = match key.iv {
+            Some(iv) => iv,
+            None if explicit_iv_only => return Ok(None),
+            None => u128::from(sequence).to_be_bytes(),
+        };
+        let known = self.key.as_ref().filter(|(uri, _)| *uri == key.uri);
+        let bytes = match known {
+            Some((_, bytes)) => *bytes,
+            None => {
+                let label = format!("key of segment {sequence}");
+                let (_, body) = Transfer::new(label, key.uri.clone(), None, false)
+                    .whole(&self.http)
+                    .map_err(|e| format!("key {}: {e}", without_query(&key.uri)))?;
+                let bytes = <[u8; AES_BLOCK]>::try_from(body.as_slice()).map_err(|_| {
+                    format!(
+                        "key {}: {} bytes, not {AES_BLOCK}",
+                        without_query(&key.uri),
+                        body.len()
+                    )
+                })?;
+                self.key = Some((key.uri.clone(), bytes));
+                bytes
+            }
+        };
+        Ok(Some(Decrypt::new(bytes, iv)))
+    }
+
     fn take(&mut self, segment: Segment) -> Result<(), String> {
-        if let Some(method) = &segment.key {
-            return Err(format!(
-                "segment {} is encrypted with {method}, which lumina does not fetch",
-                segment.sequence
-            ));
-        }
+        let decrypt = match &segment.key {
+            Some(key) if key.method == "AES-128" => {
+                self.decrypting(key, segment.sequence, false)?
+            }
+            Some(key) => {
+                return Err(format!(
+                    "segment {} is encrypted with {}, which lumina does not decrypt",
+                    segment.sequence, key.method
+                ))
+            }
+            None => None,
+        };
         if let Some(period) = self.period.as_mut() {
             period.segments += 1;
             period.number = segment.period;
@@ -579,28 +869,40 @@ impl HlsSession {
             true,
         );
         transfer.sequence = Some(segment.sequence);
+        transfer.length = segment.duration;
+        transfer.decrypt = decrypt;
         self.queue.push_back(transfer);
         Ok(())
     }
 
     fn starts_another_period(&self, segment: &Segment) -> bool {
         self.period.as_ref().is_some_and(|p| {
-            segment.init != p.init
+            self.switched.is_some()
+                || segment.init != p.init
                 || p.restarted
                 || (segment.discontinuity && p.segments > 0)
                 || (p.skipped && segment.period != p.number)
         })
     }
 
-    pub fn begin_period(&mut self) -> Result<Option<Duration>, String> {
+    pub fn begin_period(&mut self) -> Result<Option<PeriodStart>, String> {
         let segment = match self.held.take() {
             Some(segment) => segment,
-            None => match self.next_segment()? {
-                Some(segment) => segment,
-                None => return Ok(None),
-            },
+            None => {
+                self.switch_if_wanted();
+                match self.next_segment()? {
+                    Some(segment) => segment,
+                    None => return Ok(None),
+                }
+            }
         };
-        if self.period.is_some() {
+        let variant = self.switched.take();
+        let same_timeline = variant.is_some()
+            && self
+                .period
+                .as_ref()
+                .is_some_and(|p| p.number == segment.period && !p.restarted && !p.skipped);
+        if self.period.is_some() && !same_timeline {
             self.http.counters.update(|r| r.discontinuities += 1);
             tracing::info!("hls new timeline at segment {}", segment.sequence);
         }
@@ -615,16 +917,29 @@ impl HlsSession {
         self.current = None;
         self.chunk = Bytes::new();
         if let Some(init) = segment.init.clone() {
-            self.queue.push_back(Transfer::new(
+            let decrypt = match segment.key.as_ref().filter(|k| k.method == "AES-128") {
+                Some(key) => self.decrypting(key, segment.sequence, true)?,
+                None => None,
+            };
+            let mut transfer = Transfer::new(
                 format!("init segment of {}", segment.sequence),
                 init.uri,
                 init.range,
                 true,
-            ));
+            );
+            transfer.decrypt = decrypt;
+            self.queue.push_back(transfer);
         }
-        let start = self.time_of(segment.sequence);
+        let at = self.time_of(segment.sequence);
+        let period = segment.period;
         self.take(segment)?;
-        Ok(Some(start))
+        Ok(Some(PeriodStart {
+            at,
+            period,
+            target: self.playlist.target,
+            variant,
+            same_timeline,
+        }))
     }
 
     fn transfer_failed(&mut self, transfer: Transfer, error: io::Error) -> Result<(), String> {
@@ -660,6 +975,14 @@ impl HlsSession {
                     if transfer.sequence.is_some() {
                         self.lost_in_a_row = 0;
                         self.http.counters.update(|r| r.segments += 1);
+                        if let Some(control) = &self.control {
+                            control.add_sample(SegmentSample {
+                                variant: control.fetching(),
+                                bytes: usize::try_from(transfer.received).unwrap_or(usize::MAX),
+                                waited: transfer.waited,
+                                media: transfer.length,
+                            });
+                        }
                         tracing::debug!(
                             "hls {}: {} bytes in {:?}, {:?} of it waiting on the network",
                             transfer.label,
@@ -681,6 +1004,7 @@ impl HlsSession {
         if self.held.is_some() {
             return Ok(false);
         }
+        self.switch_if_wanted();
         let Some(segment) = self.next_segment()? else {
             return Ok(false);
         };

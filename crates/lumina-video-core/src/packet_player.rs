@@ -4,9 +4,9 @@ use std::time::Duration;
 use crate::media_backend::{ContainerInfo, Demuxer, Packet};
 use crate::media_clock::{DeviceReading, MediaClock};
 use crate::packet_audio::PacketAudio;
+pub use crate::read_ahead::PACKETS_PER_POLL;
 use crate::read_ahead::{ReadAhead, ReadAheadFill};
 
-pub const PACKETS_PER_POLL: usize = 64;
 pub const SINK_BACKLOG_WINDOW: Duration = Duration::from_secs(1);
 pub const SINK_BACKLOG_FLOOR: usize = 32;
 
@@ -60,6 +60,7 @@ pub enum PacketEvent {
     Position(f64),
     Note(String),
     Buffering(bool),
+    Refilling(u8),
     Ended,
 }
 
@@ -260,6 +261,8 @@ pub struct PacketPlayer<S: PacketSink> {
     silence: SilenceWatch,
     stall: StallWatch,
     audio_packets: u64,
+    arrivals_seen: u64,
+    refill_percent: u8,
     last_audio_us: Option<i64>,
     started_at: std::time::Instant,
     demux_done: bool,
@@ -368,6 +371,8 @@ impl<S: PacketSink> PacketPlayer<S> {
             silence: SilenceWatch::default(),
             stall,
             audio_packets: 0,
+            arrivals_seen: 0,
+            refill_percent: 0,
             last_audio_us: None,
             started_at: std::time::Instant::now(),
             demux_done: false,
@@ -550,6 +555,10 @@ impl<S: PacketSink> PacketPlayer<S> {
 
     fn end_of_stream(&mut self) -> Result<(), String> {
         self.demux_done = true;
+        if self.stall.buffering {
+            self.stall.buffering = false;
+            self.note_flowing();
+        }
         if let Some(sink) = self.sink.as_mut() {
             sink.finish()?;
         }
@@ -594,6 +603,9 @@ impl<S: PacketSink> PacketPlayer<S> {
         if let Some(a) = self.audio.as_mut() {
             a.service();
         }
+        if self.refill()? {
+            return Ok(());
+        }
         for _ in 0..PACKETS_PER_POLL {
             if self.demux_done || self.video_queue.len() > self.backlog_limit {
                 self.stall.hold(self.started_at.elapsed());
@@ -625,6 +637,25 @@ impl<S: PacketSink> PacketPlayer<S> {
         }
         self.share_clock();
         Ok(())
+    }
+
+    fn refill(&mut self) -> Result<bool, String> {
+        let Some(percent) = self.demux.refill() else {
+            self.refill_percent = 0;
+            return Ok(false);
+        };
+        if percent > self.refill_percent {
+            self.refill_percent = percent;
+            self.events.push_back(PacketEvent::Refilling(percent));
+        }
+        let arrivals = self.demux.arrivals();
+        if arrivals != self.arrivals_seen {
+            self.arrivals_seen = arrivals;
+            self.stall.hold(self.started_at.elapsed());
+        } else {
+            self.watch_stall()?;
+        }
+        Ok(true)
     }
 
     fn stall_packet(&mut self, packet: &Packet) {
@@ -695,6 +726,8 @@ impl<S: PacketSink> PacketPlayer<S> {
         {
             StallVerdict::Flowing | StallVerdict::Waiting => Ok(()),
             StallVerdict::Buffering(why) => {
+                self.demux.rebuffer();
+                self.arrivals_seen = self.demux.arrivals();
                 self.events.push_back(PacketEvent::Buffering(true));
                 self.events
                     .push_back(PacketEvent::Note(format!("buffering: {why}")));

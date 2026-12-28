@@ -84,6 +84,7 @@ pub mod media_clock;
 pub mod media_decoder;
 pub mod media_info;
 pub mod media_names;
+pub mod merged_demuxer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;
 pub mod numbered_audio;

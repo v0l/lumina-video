@@ -63,8 +63,9 @@ fn build_variants(dir: &Path, kind: Segments) -> bool {
         .args(["-master_pl_name", "master.m3u8"])
         .args(["-var_stream_map", "v:0 v:1 v:2"])
         .arg("-hls_segment_filename")
-        .arg(dir.join(format!("s_%v_%d.{extension}")))
-        .arg(dir.join("v_%v.m3u8"))
+        .arg(format!("s_%v_%d.{extension}"))
+        .arg("v_%v.m3u8")
+        .current_dir(dir)
         .status()
         .is_ok_and(|s| s.success())
 }

@@ -811,6 +811,7 @@ mod tests {
             name: name.into(),
             texture_format_16bit_norm: true,
             external_memory_fd: true,
+            drm_format_modifier: true,
             rgb10a2_surface: true,
             max_texture_dimension: 8192,
             dmabuf_import: Ok(()),

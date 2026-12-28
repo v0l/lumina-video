@@ -55,10 +55,136 @@ pub struct Variant {
     pub uri: Option<String>,
 }
 
+pub const BUFFERED_TARGETS: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SegmentSample {
+    pub variant: usize,
+    pub bytes: usize,
+    pub waited: Duration,
+    pub media: Duration,
+}
+
+#[derive(Debug, Default)]
+struct VariantState {
+    variants: Vec<Variant>,
+    target: Duration,
+    capped: bool,
+    fetching: usize,
+    wanted: Option<usize>,
+    taken: Option<usize>,
+    refused: Option<(usize, String)>,
+    sample: Option<SegmentSample>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct VariantControl(Arc<Mutex<VariantState>>);
+
+impl VariantControl {
+    pub fn new(variants: Vec<Variant>, fetching: usize, target: Duration) -> Self {
+        Self(Arc::new(Mutex::new(VariantState {
+            variants,
+            target,
+            fetching,
+            ..VariantState::default()
+        })))
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, VariantState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn variants(&self) -> Vec<Variant> {
+        self.state().variants.clone()
+    }
+
+    pub fn target(&self) -> Duration {
+        self.state().target
+    }
+
+    pub fn cap_read_ahead(&self) {
+        self.state().capped = true;
+    }
+
+    pub fn read_ahead_cap(&self) -> Option<usize> {
+        let state = self.state();
+        let bitrate = state.variants.get(state.fetching)?.bitrate;
+        let buffered = state.target.saturating_mul(BUFFERED_TARGETS);
+        let bytes = u128::from(bitrate) * buffered.as_millis() / 8000;
+        (state.capped && bytes > 0).then(|| usize::try_from(bytes).unwrap_or(usize::MAX))
+    }
+
+    pub fn bitrate(&self, index: usize) -> u64 {
+        self.state().variants.get(index).map_or(0, |v| v.bitrate)
+    }
+
+    pub fn uri(&self, index: usize) -> Option<String> {
+        self.state().variants.get(index)?.uri.clone()
+    }
+
+    pub fn fetching(&self) -> usize {
+        self.state().fetching
+    }
+
+    pub fn request(&self, index: usize) -> Option<usize> {
+        let mut state = self.state();
+        let heading = state.taken.unwrap_or(state.fetching);
+        let wanted = (index != heading).then_some(index);
+        std::mem::replace(&mut state.wanted, wanted).filter(|&old| Some(old) != wanted)
+    }
+
+    pub fn take_wanted(&self) -> Option<usize> {
+        let mut state = self.state();
+        let wanted = state.wanted.take();
+        state.taken = wanted.or(state.taken);
+        wanted
+    }
+
+    pub fn switched(&self, index: usize) {
+        let mut state = self.state();
+        state.fetching = index;
+        state.taken = None;
+        if state.wanted == Some(index) {
+            state.wanted = None;
+        }
+    }
+
+    pub fn refuse(&self, index: usize, why: String) {
+        let mut state = self.state();
+        state.taken = None;
+        if state.wanted == Some(index) || state.wanted == Some(state.fetching) {
+            state.wanted = None;
+        }
+        state.refused = Some((index, why));
+    }
+
+    pub fn take_refused(&self) -> Option<(usize, String)> {
+        self.state().refused.take()
+    }
+
+    pub fn add_sample(&self, sample: SegmentSample) {
+        let mut state = self.state();
+        let total = state
+            .sample
+            .take()
+            .filter(|s| s.variant == sample.variant)
+            .unwrap_or_default();
+        state.sample = Some(SegmentSample {
+            variant: sample.variant,
+            bytes: total.bytes.saturating_add(sample.bytes),
+            waited: total.waited.saturating_add(sample.waited),
+            media: total.media.saturating_add(sample.media),
+        });
+    }
+
+    pub fn take_sample(&self) -> Option<SegmentSample> {
+        self.state().sample.take()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HlsReport {
     pub fetched_by_lumina: bool,
-    pub left_to_ffmpeg: Option<String>,
     pub playlists: u64,
     pub segments: u64,
     pub bytes: u64,
@@ -71,9 +197,6 @@ pub struct HlsReport {
 impl HlsReport {
     pub fn add(&mut self, other: &HlsReport) {
         self.fetched_by_lumina |= other.fetched_by_lumina;
-        if self.left_to_ffmpeg.is_none() {
-            self.left_to_ffmpeg = other.left_to_ffmpeg.clone();
-        }
         self.playlists += other.playlists;
         self.segments += other.segments;
         self.bytes += other.bytes;
@@ -562,7 +685,10 @@ pub fn parse_hls_media(base_url: &str, body: &str) -> HlsMedia {
     let mut media = HlsMedia {
         parts: Vec::new(),
         ended: playlist.ended,
-        encryption: playlist.segments.iter().find_map(|s| s.key.clone()),
+        encryption: playlist
+            .segments
+            .iter()
+            .find_map(|s| s.key.as_ref().map(|k| k.method.clone())),
     };
     let mut emitted = None;
     for segment in playlist.segments {

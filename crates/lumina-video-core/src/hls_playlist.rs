@@ -20,7 +20,14 @@ pub struct Segment {
     pub init: Option<Init>,
     pub duration: Duration,
     pub discontinuity: bool,
-    pub key: Option<String>,
+    pub key: Option<SegmentKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentKey {
+    pub method: String,
+    pub uri: String,
+    pub iv: Option<[u8; 16]>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,9 +38,44 @@ pub struct MediaPlaylist {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantEntry {
+    pub uri: String,
+    pub bandwidth: u64,
+    pub codecs: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub audio_group: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rendition {
+    pub uri: String,
+    pub group: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MasterPlaylist {
-    pub variants: Vec<String>,
-    pub renditions: usize,
+    pub variants: Vec<VariantEntry>,
+    pub audio: Vec<Rendition>,
+}
+
+impl MasterPlaylist {
+    pub fn audio_renditions(&self, variant: Option<&str>) -> Vec<Rendition> {
+        let group = self
+            .variants
+            .iter()
+            .filter(|v| v.audio_group.is_some() && variant.is_none_or(|uri| v.uri == uri))
+            .max_by_key(|v| v.bandwidth)
+            .and_then(|v| v.audio_group.as_deref());
+        self.audio
+            .iter()
+            .filter(|r| Some(r.group.as_str()) == group)
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,25 +102,46 @@ pub fn parse(base_url: &str, body: &[u8]) -> Result<Playlist, String> {
                 .variants
                 .iter()
                 .filter(|v| !v.is_i_frame)
-                .map(|v| resolve(&v.uri))
+                .map(|v| VariantEntry {
+                    uri: resolve(&v.uri),
+                    bandwidth: v.bandwidth,
+                    codecs: v.codecs.clone(),
+                    width: v
+                        .resolution
+                        .map(|r| r.width.min(u64::from(u32::MAX)) as u32),
+                    height: v
+                        .resolution
+                        .map(|r| r.height.min(u64::from(u32::MAX)) as u32),
+                    audio_group: v.audio.clone(),
+                })
                 .collect(),
-            renditions: master
+            audio: master
                 .alternatives
                 .iter()
-                .filter(|a| {
-                    a.uri.is_some()
-                        && matches!(
-                            a.media_type,
-                            AlternativeMediaType::Audio | AlternativeMediaType::Subtitles
-                        )
+                .filter(|a| a.media_type == AlternativeMediaType::Audio)
+                .filter_map(|a| {
+                    Some(Rendition {
+                        uri: resolve(a.uri.as_deref()?),
+                        group: a.group_id.clone(),
+                        name: a.name.clone(),
+                        language: a.language.clone(),
+                        default: a.default,
+                    })
                 })
-                .count(),
+                .collect(),
         })),
         Ok(m3u8_rs::Playlist::MediaPlaylist(media)) => {
             Ok(Playlist::Media(media_playlist(media, resolve)))
         }
         Err(_) => Err("not an HLS playlist".to_string()),
     }
+}
+
+fn initialisation_vector(text: &str) -> Option<[u8; 16]> {
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))?;
+    u128::from_str_radix(hex, 16).ok().map(u128::to_be_bytes)
 }
 
 fn media_playlist(
@@ -104,12 +167,17 @@ fn media_playlist(
             });
         }
         if let Some(tag) = segment.key {
-            key = match tag.method {
+            let method = match tag.method {
                 KeyMethod::None => None,
                 KeyMethod::AES128 => Some("AES-128".to_string()),
                 KeyMethod::SampleAES => Some("SAMPLE-AES".to_string()),
                 KeyMethod::Other(other) => Some(other),
             };
+            key = method.map(|method| SegmentKey {
+                method,
+                uri: tag.uri.as_deref().map_or_else(String::new, &resolve),
+                iv: tag.iv.as_deref().and_then(initialisation_vector),
+            });
         }
         if segment.discontinuity {
             period += 1;
