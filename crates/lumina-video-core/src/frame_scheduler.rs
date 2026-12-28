@@ -24,6 +24,7 @@ pub struct FrameScheduler {
     frames_since_recovery: u32,
     rate: f32,
     period: Option<Duration>,
+    awaiting_audio: Option<Duration>,
 }
 
 impl FrameScheduler {
@@ -42,6 +43,7 @@ impl FrameScheduler {
             frames_since_recovery: 0,
             rate: 1.0,
             period: None,
+            awaiting_audio: None,
         }
     }
 
@@ -138,6 +140,7 @@ impl FrameScheduler {
         self.current_frame = None;
         self.stalled = false;
         self.clock.seek(wall, position, !self.playback_requested);
+        self.awaiting_audio = self.audio_is_live().then_some(position);
         self.sync_metrics.reset();
         self.sync_metrics.set_grace_period(SEEK_GRACE_SAMPLES);
         if let Some(audio) = self.audio_handle.as_ref() {
@@ -152,11 +155,22 @@ impl FrameScheduler {
         }
     }
 
+    fn audio_is_live(&self) -> bool {
+        self.audio_handle
+            .as_ref()
+            .is_some_and(|a| a.is_available() && a.status().error.is_none())
+    }
+
     pub fn position(&self) -> Duration {
         self.position_at(self.wall())
     }
 
     pub fn position_at(&self, wall: Duration) -> Duration {
+        if self.audio_is_live() && self.device().is_none() {
+            if let Some(at) = self.awaiting_audio {
+                return at;
+            }
+        }
         self.clock
             .now(wall, self.device())
             .unwrap_or(self.current_position)
@@ -211,9 +225,17 @@ impl FrameScheduler {
             return self.current_frame.clone();
         }
         self.open_audio();
-        self.clock.observe(wall, self.device());
-        let Some(now) = self.clock.now(wall, self.device()) else {
-            return self.current_frame.clone();
+        let device = self.device();
+        if device.is_some() || !self.audio_is_live() {
+            self.awaiting_audio = None;
+        }
+        self.clock.observe(wall, device);
+        let now = match self.awaiting_audio.filter(|_| device.is_none()) {
+            Some(at) => at,
+            None => match self.clock.now(wall, device) {
+                Some(now) => now,
+                None => return self.current_frame.clone(),
+            },
         };
         if let Some(audio) = self.audio_handle.as_ref() {
             if audio.device_reading().is_none() {
@@ -755,6 +777,36 @@ mod tests {
         rig.decode(5);
         assert_eq!(rig.present(), Some(ms(90_000)));
         assert!(rig.audio.playback_epoch().is_some());
+    }
+
+    #[test]
+    fn a_seek_with_live_audio_holds_the_clock_until_the_device_reports_again() {
+        let mut rig = Rig::new(Duration::ZERO, Some(Duration::ZERO));
+        rig.decode(100);
+        rig.present();
+        rig.queue.flush();
+        rig.scheduler.set_rate(2.0);
+        rig.scheduler.seek_at(rig.wall, ms(90_000));
+        rig.next_pts = ms(90_000);
+        rig.decode(20);
+        assert_eq!(rig.present(), Some(ms(90_000)));
+        rig.audio.set_audio_base_pts(ms(90_000));
+        for _ in 0..20 {
+            rig.advance(ms(20), false);
+            rig.present();
+            assert_eq!(
+                rig.clock(),
+                ms(90_000),
+                "the clock ran ahead of the restarted audio"
+            );
+        }
+        rig.advance(ms(20), true);
+        rig.present();
+        let after = rig.clock();
+        assert!(
+            after >= ms(90_000) && after <= ms(90_080),
+            "the clock handed over at {after:?}"
+        );
     }
 
     #[test]
