@@ -439,6 +439,38 @@ fn open_ranged(location: &str, cancel: &Arc<AtomicBool>) -> Option<Result<Ranged
     Some(input_of(io, location, Arc::clone(cancel)).map(Ranged::Input))
 }
 
+fn io_seeks(input: &ffmpeg::format::context::Input) -> bool {
+    // SAFETY: input owns an opened AVFormatContext; pb is null for formats without an IO context and is only read here.
+    unsafe {
+        let pb = (*input.as_ptr()).pb;
+        !pb.is_null() && (*pb).seekable != 0
+    }
+}
+
+fn open_in_order(
+    location: &str,
+    cancel: &Arc<AtomicBool>,
+) -> Result<ffmpeg::format::context::Input, MediaError> {
+    let failed = |why: String| {
+        MediaError::Open(format!(
+            "Failed to open {} in order: {why}",
+            crate::media_info::redact_credentials(location)
+        ))
+    };
+    let reader = crate::ranged_http::RangedHttp::open_in_order(
+        location,
+        NETWORK_READ_TIMEOUT,
+        Arc::clone(cancel),
+    )
+    .map_err(|e| failed(format!("{e:?}")))?;
+    let io = ffmpeg::format::context::StreamIo::from_read_seek_with_capacity(
+        reader,
+        crate::ranged_http::AVIO_BUFFER_BYTES,
+    )
+    .map_err(|e| failed(e.to_string()))?;
+    input_of(io, location, Arc::clone(cancel))
+}
+
 fn open_hls(
     location: &str,
     opening: crate::hls_stream::Opening,
@@ -584,6 +616,12 @@ fn open_demuxer(
             return open_hls(location, opening, &cancel);
         }
         let info = container_info(&input);
+        if info.duration.is_some() && is_plain_http_location(location) && !io_seeks(&input) {
+            drop(input);
+            let input = open_in_order(location, &cancel)?;
+            let info = container_info(&input);
+            return Ok(Box::new(FfmpegDemuxer::new(input, info)));
+        }
         Ok(Box::new(FfmpegDemuxer::new(input, info)))
     }
 }
@@ -661,17 +699,13 @@ impl Demuxer for FfmpegDemuxer {
         if let Some(hls) = &self.hls {
             return !hls.is_live();
         }
-        // SAFETY: self.input owns an opened AVFormatContext; iformat is set for every opened input and pb may be null.
-        let (flagged, format, io_seeks) = unsafe {
+        // SAFETY: self.input owns an opened AVFormatContext; iformat is set for every opened input.
+        let (flagged, format) = unsafe {
             let ctx = self.input.as_ptr();
             let name = std::ffi::CStr::from_ptr((*(*ctx).iformat).name).to_string_lossy();
-            let pb = (*ctx).pb;
-            (
-                (*ctx).ctx_flags & ffi::AVFMTCTX_UNSEEKABLE != 0,
-                name,
-                !pb.is_null() && (*pb).seekable != 0,
-            )
+            ((*ctx).ctx_flags & ffi::AVFMTCTX_UNSEEKABLE != 0, name)
         };
+        let io_seeks = io_seeks(&self.input);
         let timed = self.info.duration.is_some();
         !flagged
             && match format.as_ref() {

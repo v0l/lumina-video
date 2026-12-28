@@ -46,6 +46,7 @@ pub struct CheckOptions {
     pub pause_for: Option<f64>,
     pub prepared: bool,
     pub switch_audio: Option<AudioSwitch>,
+    pub rewind_after: Option<f64>,
 }
 
 pub struct Report {

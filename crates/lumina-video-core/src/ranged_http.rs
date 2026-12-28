@@ -185,6 +185,7 @@ pub struct RangedHttp {
     client: HttpClient,
     uri: Uri,
     total: u64,
+    declared: Option<u64>,
     pos: u64,
     window: Option<Window>,
     chunk: Bytes,
@@ -193,6 +194,15 @@ pub struct RangedHttp {
     cancel: Arc<AtomicBool>,
     requests: u64,
     failures: u32,
+    in_order: bool,
+    skip: u64,
+}
+
+fn content_length(res: &hyper::Response<Incoming>) -> Option<u64> {
+    res.headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse().ok())
 }
 
 fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
@@ -209,6 +219,8 @@ fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
 fn io_error(message: impl Into<String>) -> io::Error {
     io::Error::other(message.into())
 }
+
+const LENGTH_UNKNOWN: u64 = u64::MAX;
 
 const REFUSAL_STATUSES: [u16; 3] = [401, 403, 410];
 
@@ -243,6 +255,23 @@ impl RangedHttp {
         read_timeout: Duration,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, RangedOpenError> {
+        Self::open_with(url, read_timeout, cancel, false)
+    }
+
+    pub fn open_in_order(
+        url: &str,
+        read_timeout: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, RangedOpenError> {
+        Self::open_with(url, read_timeout, cancel, true)
+    }
+
+    fn open_with(
+        url: &str,
+        read_timeout: Duration,
+        cancel: Arc<AtomicBool>,
+        any_length: bool,
+    ) -> Result<Self, RangedOpenError> {
         let uri: Uri = url
             .parse()
             .map_err(|_| RangedOpenError::Unsupported("not a valid http uri".into()))?;
@@ -256,6 +285,7 @@ impl RangedHttp {
             client,
             uri,
             total: 0,
+            declared: None,
             pos: 0,
             window: None,
             chunk: Bytes::new(),
@@ -264,8 +294,10 @@ impl RangedHttp {
             cancel,
             requests: 0,
             failures: 0,
+            in_order: false,
+            skip: 0,
         };
-        reader.open_first_window()?;
+        reader.open_first_window(any_length)?;
         Ok(reader)
     }
 
@@ -289,7 +321,7 @@ impl RangedHttp {
         .map_err(|e| e.to_string())
     }
 
-    fn open_first_window(&mut self) -> Result<(), RangedOpenError> {
+    fn open_first_window(&mut self, any_length: bool) -> Result<(), RangedOpenError> {
         let opened = Instant::now();
         let wanted = self.plan.window(0);
         let res = self.request(0, wanted).map_err(RangedOpenError::Failed)?;
@@ -307,9 +339,20 @@ impl RangedHttp {
                 ));
             }
             (200, _) => {
-                return Err(RangedOpenError::Unsupported(
-                    "the server ignored the Range header".into(),
-                ));
+                self.declared = content_length(&res).filter(|n| *n > 0);
+                if self.declared.is_none() && !any_length {
+                    return Err(RangedOpenError::Unsupported(
+                        "the server ignored the Range header and gave no length".into(),
+                    ));
+                }
+                let total = self.declared.unwrap_or(LENGTH_UNKNOWN);
+                tracing::info!(
+                    "ranged http host {} ignores Range, reading in order and asking again to go back, length {:?}",
+                    self.uri.host().unwrap_or("unknown"),
+                    self.declared
+                );
+                self.in_order = true;
+                (0, total - 1, total)
             }
             (other, _) => return Err(RangedOpenError::Failed(format!("HTTP status {other}"))),
         };
@@ -331,7 +374,48 @@ impl RangedHttp {
         Ok(())
     }
 
+    fn open_whole_body_for(&mut self, from: u64) -> io::Result<()> {
+        let opened = Instant::now();
+        let res = request_within(
+            &self.runtime,
+            &self.client,
+            &mut self.uri,
+            None,
+            self.read_timeout,
+            &self.cancel,
+        )?;
+        let status = res.status().as_u16();
+        if REFUSAL_STATUSES.contains(&status) {
+            return Err(io::Error::other(RangeRefused {
+                status,
+                pos: from,
+                total: self.total,
+            }));
+        }
+        if status != 200 || content_length(&res).filter(|n| *n > 0) != self.declared {
+            return Err(io_error(format!(
+                "asking again to reach byte {from} answered HTTP status {status} with length {:?}, was {:?}",
+                content_length(&res),
+                self.declared
+            )));
+        }
+        self.requests += 1;
+        self.skip = from;
+        self.window = Some(Window {
+            body: res.into_body(),
+            ends_at: self.total,
+            opened,
+            first_byte: None,
+            requested: self.total,
+            started_at: 0,
+        });
+        Ok(())
+    }
+
     fn open_window_at(&mut self, from: u64) -> io::Result<()> {
+        if self.in_order {
+            return self.open_whole_body_for(from);
+        }
         let needed = AVIO_BUFFER_BYTES as u64;
         let wanted = self.plan.window(needed).min(self.total - from);
         let opened = Instant::now();
@@ -425,6 +509,12 @@ impl Read for RangedHttp {
             return Ok(0);
         }
         loop {
+            if !self.chunk.is_empty() && self.skip > 0 {
+                let passed = self.skip.min(self.chunk.len() as u64);
+                drop(self.chunk.split_to(passed as usize));
+                self.skip -= passed;
+                continue;
+            }
             if !self.chunk.is_empty() {
                 let n = self.chunk.len().min(buf.len());
                 let Some(head) = buf.get_mut(..n) else {
@@ -432,6 +522,9 @@ impl Read for RangedHttp {
                 };
                 head.copy_from_slice(&self.chunk.split_to(n));
                 self.pos += n as u64;
+                if self.in_order {
+                    self.failures = 0;
+                }
                 return Ok(n);
             }
             if self.window.as_ref().is_some_and(|w| self.pos >= w.ends_at) {
@@ -440,6 +533,9 @@ impl Read for RangedHttp {
             }
             if let Err(e) = self.fill_chunk() {
                 self.recover(e)?;
+            }
+            if self.pos >= self.total && self.chunk.is_empty() {
+                return Ok(0);
             }
         }
     }
@@ -457,7 +553,10 @@ impl RangedHttp {
             None => {
                 let ended_early = self.window.as_ref().is_some_and(|w| self.pos < w.ends_at);
                 self.window = None;
-                if ended_early {
+                if self.total == LENGTH_UNKNOWN {
+                    self.total = self.pos - self.skip;
+                    self.skip = 0;
+                } else if ended_early {
                     return Err(io_error("the connection closed before the range ended"));
                 }
             }
@@ -514,10 +613,16 @@ impl Seek for RangedHttp {
         let target = match to {
             SeekFrom::Start(p) => Some(p),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
-            SeekFrom::End(d) => self.total.checked_add_signed(d),
+            SeekFrom::End(d) => Some(self.total)
+                .filter(|total| *total != LENGTH_UNKNOWN)
+                .and_then(|total| total.checked_add_signed(d)),
         }
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek before the start"))?;
-        if target != self.pos {
+        if self.in_order && self.window.is_some() && target >= self.pos {
+            self.skip += target - self.pos;
+            self.pos = target;
+        } else if target != self.pos {
+            self.skip = 0;
             self.chunk = Bytes::new();
             self.close_window();
             self.pos = target;
@@ -529,6 +634,55 @@ impl Seek for RangedHttp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn serve_whole(body: Vec<u8>, sized: bool) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let _ = std::io::Read::read(&mut socket, &mut [0; 4096]);
+                    let length = if sized {
+                        format!("Content-Length: {}\r\n", body.len())
+                    } else {
+                        String::new()
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n");
+                    let _ = std::io::Write::write_all(&mut socket, head.as_bytes());
+                    let _ = std::io::Write::write_all(&mut socket, &body);
+                });
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn a_server_that_ignores_range_still_seeks_both_ways() {
+        let body: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        for sized in [true, false] {
+            let port = serve_whole(body.clone(), sized);
+            let mut reader = RangedHttp::open_in_order(
+                &format!("http://127.0.0.1:{port}/a"),
+                Duration::from_secs(5),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+            for at in [0, 150_000, 10, 199_990, 0] {
+                reader.seek(SeekFrom::Start(at)).unwrap();
+                let mut got = [0; 10];
+                reader.read_exact(&mut got).unwrap();
+                assert_eq!(
+                    Some(&got[..]),
+                    body.get(at as usize..at as usize + 10),
+                    "sized {sized} at {at}"
+                );
+            }
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest.len(), body.len() - 10, "sized {sized}");
+        }
+    }
 
     const FIRST: u64 = 32 * 1024;
 

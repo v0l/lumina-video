@@ -148,6 +148,7 @@ fn check_of_an_interlaced_clip_times_each_stage_and_counts_frames_once_and_field
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -211,6 +212,7 @@ fn prepared_check_times_prepare_and_start_apart_with_no_sound_before_start() {
             pause_for: None,
             prepared: true,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -253,6 +255,7 @@ fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns()
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -281,6 +284,7 @@ fn check_on_a_null_sink_reports_the_tap_sample_rate_and_channels() {
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -385,6 +389,7 @@ fn check_of_an_audio_stream_reset_by_the_server_reports_the_error() {
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -508,6 +513,7 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -553,6 +559,7 @@ fn check_of_a_ten_bit_clip_no_hardware_decoder_takes_names_why_hardware_was_pass
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -669,6 +676,7 @@ fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, f
             pause_for: None,
             prepared: false,
             switch_audio: None,
+            rewind_after: None,
         },
     )
     .expect("check");
@@ -830,4 +838,88 @@ fn lumina_probe_never_prints_the_token_of_a_jellyfin_style_url() {
     assert_eq!(code, 2, "{text}");
     assert!(text.contains("LUMINA_TEST_UNSET"), "{text}");
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn serve_without_ranges(body: Vec<u8>, sized: bool) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut socket) = stream else { continue };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                let length = if sized {
+                    format!("Content-Length: {}\r\n", body.len())
+                } else {
+                    String::new()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\n{length}Connection: close\r\n\r\n"
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(&body);
+            });
+        }
+    });
+    port
+}
+
+fn rewound_on_a_server_without_ranges(tag: &str, sized: bool) -> Option<serde_json::Value> {
+    lavapipe();
+    if !common::ffmpeg_available() {
+        return None;
+    }
+    let Some(path) = av_clip(tag, 6) else {
+        common::fixture_failed("the rewind fixture could not be made");
+        return None;
+    };
+    let body = std::fs::read(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let port = serve_without_ranges(body, sized);
+    let report = check(
+        &format!("http://127.0.0.1:{port}/clip.mkv"),
+        &CheckOptions {
+            probe: masked(),
+            seconds: 5.0,
+            null_audio: true,
+            software: true,
+            hardware: false,
+            pause_for: None,
+            prepared: false,
+            switch_audio: None,
+            rewind_after: Some(2.0),
+        },
+    )
+    .expect("check");
+    Some(report.json)
+}
+
+#[test]
+fn a_rewind_while_playing_works_on_a_server_that_ignores_range() {
+    let Some(j) = rewound_on_a_server_without_ranges("rewind-sized", true) else {
+        return;
+    };
+    assert!(
+        j["rewind"]["frames_after"].as_u64() > Some(10),
+        "{} {}",
+        j["rewind"],
+        j["failure"]
+    );
+    assert!(j["failure"].is_null(), "{}", j["failure"]);
+}
+
+#[test]
+fn a_rewind_with_no_length_and_no_range_works() {
+    let Some(j) = rewound_on_a_server_without_ranges("rewind-unsized", false) else {
+        return;
+    };
+    assert!(
+        j["rewind"]["frames_after"].as_u64() > Some(10),
+        "{} {}",
+        j["rewind"],
+        j["failure"]
+    );
+    assert!(j["failure"].is_null(), "{}", j["failure"]);
 }

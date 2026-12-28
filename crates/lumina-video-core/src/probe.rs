@@ -1136,6 +1136,61 @@ impl SwitchWalk {
     }
 }
 
+struct RewindWalk {
+    after: Option<Duration>,
+    from: Option<Duration>,
+    frames_after: u64,
+}
+
+impl RewindWalk {
+    fn new(after: Option<f64>) -> Self {
+        Self {
+            after: after.map(Duration::from_secs_f64),
+            from: None,
+            frames_after: 0,
+        }
+    }
+
+    fn step(&mut self, player: &mut crate::player::CorePlayer, played: Duration, at: Duration) {
+        let due = self
+            .after
+            .is_some_and(|after| played >= after || player.is_eos());
+        if due && self.from.is_none() {
+            self.from = Some(at);
+            player.seek(Duration::ZERO);
+        }
+    }
+
+    fn frame(&mut self, pts: Duration) {
+        if self.from.is_some_and(|from| pts < from) {
+            self.frames_after += 1;
+        }
+    }
+
+    fn waiting(&self) -> bool {
+        self.after.is_some() && self.frames_after == 0
+    }
+
+    fn failure(&self) -> Option<String> {
+        let from = self.from?;
+        (self.frames_after == 0).then(|| {
+            format!(
+                "no picture after the rewind from {:.2} s",
+                from.as_secs_f64()
+            )
+        })
+    }
+
+    fn json(&self) -> Value {
+        self.from.map_or(Value::Null, |from| {
+            json!({
+                "from_s": from.as_secs_f64(),
+                "frames_after": self.frames_after,
+            })
+        })
+    }
+}
+
 enum PausePhase {
     Playing,
     Paused(Instant),
@@ -1651,7 +1706,11 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut pause_state = PauseWalk::new(options.pause_for);
     let mut switch_state = SwitchWalk::new(options.switch_audio.clone());
     let mut rebuffers = Rebuffers::new(player.frame_rate());
-    while play_start.elapsed() < limit + pause_state.total() && !player.is_eos() {
+    let mut rewind = RewindWalk::new(options.rewind_after);
+    while play_start.elapsed() < limit + pause_state.total()
+        && (!player.is_eos() || rewind.waiting())
+    {
+        rewind.step(&mut player, play_start.elapsed(), last_pts);
         pause_state.step(&mut player, play_start.elapsed());
         switch_state.step(&mut player, play_start.elapsed());
         if pause_state.holding() {
@@ -1694,6 +1753,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
         }
         pause_state.frame(frame.pts);
+        rewind.frame(frame.pts);
         last_pts = frame.pts;
         let import_started = Instant::now();
         match renderer.import_frame(&device, &queue, &frame.frame, reuse.take()) {
@@ -1801,6 +1861,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "decode_path": format!("{:?}", path.as_ref().map(|p| &p.path)),
             "decode_path_reason": format!("{:?}", path.as_ref().map(|p| &p.reason)),
             "pause": pause_state.json(),
+            "rewind": rewind.json(),
             "first_frame_ms": first_frame_ms,
             "last_pts_s": last_pts.as_secs_f64(),
             "stage_timings_ms": {
@@ -1886,7 +1947,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             "display": display_kind_label(display.kind),
             "centre_pixel_rgba": centre,
             "gpu_validation_errors": validation,
-            "failure": failure,
+            "failure": failure.or_else(|| rewind.failure()),
             "notes": probed.notes,
         }),
     };
