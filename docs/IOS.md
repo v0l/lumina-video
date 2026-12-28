@@ -1,83 +1,50 @@
-# iOS Integration Guide
+# iOS
 
-Complete guide for building and integrating lumina-video on iOS.
+CI only type checks `lumina-video-ios` for the simulator target. Playback on a device is
+unverified.
 
 ## Prerequisites
 
-- macOS with Xcode 15+ and Command Line Tools
-- [Rust toolchain](https://rustup.rs/) with iOS targets
-- [xcodegen](https://github.com/yonaskolb/XcodeGen) (for test harness only)
+- macOS with Xcode 15 or later
+- Rust, plus [xcodegen](https://github.com/yonaskolb/XcodeGen) for the test harness
 
-```bash
-# Install Rust iOS targets
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-
-# Verify Xcode
-xcodebuild -version   # Xcode 15.0+
-xcrun --sdk iphoneos --show-sdk-path
-```
-
-## Architecture
+## Layers
 
 ```text
-┌─────────────────────────────────┐
-│     Swift App (SwiftUI/UIKit)   │
-├─────────────────────────────────┤
-│     LuminaVideoBridge (Swift)   │  ios/lumina-video-bridge/
-│  LuminaVideoPlayer, delegate,  │
-│  LuminaVideoFrame (IOSurface)  │
-├─────────────────────────────────┤
-│     C FFI (lumina-video-ios)    │  crates/lumina-video-ios/
-│  lumina_player_create/destroy,  │
-│  poll_frame, play/pause/seek    │
-├─────────────────────────────────┤
-│     lumina-video-core (Rust)    │  crates/lumina-video-core/
-│  MacOSVideoDecoder (AVPlayer),  │
-│  VideoToolbox HW decode         │
-└─────────────────────────────────┘
+Swift app
+LuminaVideoBridge (Swift)     ios/lumina-video-bridge/
+C ABI (lumina-video-ios)      crates/lumina-video-ios/
+lumina-video-core             AVPlayer and VideoToolbox
 ```
 
-- **Decoding**: AVPlayer + VideoToolbox (hardware-accelerated, same path as macOS)
-- **Audio**: Native AVFoundation (no FFmpeg dependency)
-- **Rendering**: Zero-copy via IOSurface → MTLTexture (no CPU readback)
-- **FFI**: Poll-based C-ABI, no callbacks. See [FFI contract](ios-ffi-contract.md).
+AVPlayer also plays the audio. Frames are IOSurfaces for Metal. FFmpeg is not used, so the
+containers are those AVFoundation opens (MP4, MOV, HLS, TS and common audio files), not MKV or
+WebM. The C API is polled, see the [FFI contract](ios-ffi-contract.md).
 
-## Building the Static Library
+## Build the static library
 
 ```bash
-# Build for both device and simulator (release mode)
-./scripts/build-ios.sh
-
-# Or debug mode
+./scripts/build-ios.sh          # release
 ./scripts/build-ios.sh --debug
 ```
 
-This script:
-1. Cross-compiles `lumina-video-ios` for `aarch64-apple-ios` and `aarch64-apple-ios-sim`
-2. Verifies all expected FFI symbols are exported
-3. Runs a Swift link smoke test for both targets
+It builds for `aarch64-apple-ios` and `aarch64-apple-ios-sim`, checks the exported symbols and
+runs a Swift link test. The output is `target/<target>/<profile>/liblumina_video_ios.a`.
 
-Output:
-- `target/aarch64-apple-ios/release/liblumina_video_ios.a` (device)
-- `target/aarch64-apple-ios-sim/release/liblumina_video_ios.a` (simulator)
+## Add it to an app
 
-## Integrating into Your App
-
-### 1. Add LuminaVideoBridge as a local SPM dependency
-
-In your Xcode project or `Package.swift`:
+In `Package.swift`:
 
 ```swift
 .package(path: "path/to/lumina-video/ios/lumina-video-bridge")
 ```
 
-Or in xcodegen `project.yml`:
+Or in an xcodegen `project.yml`:
 
 ```yaml
 packages:
   LuminaVideoBridge:
     path: path/to/lumina-video/ios/lumina-video-bridge
-
 targets:
   YourApp:
     dependencies:
@@ -88,15 +55,11 @@ targets:
           - "$(inherited)"
           - "path/to/lumina-video/target/aarch64-apple-ios-sim/release"
           - "path/to/lumina-video/target/aarch64-apple-ios/release"
-        OTHER_LDFLAGS:
-          - "$(inherited)"
-          - "-lz"
-          - "-liconv"
-          - "-lbz2"
-          - "-lc++"
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
 ```
 
-### 2. Create a player and render frames
+The static library links against the VideoToolbox, AudioToolbox, CoreGraphics and ImageIO
+frameworks. Other linker flags are in `ios/test-harness/project.yml`.
 
 ```swift
 import LuminaVideoBridge
@@ -105,72 +68,35 @@ let player = try LuminaVideoPlayer(url: "https://example.com/video.m3u8")
 player.delegate = self
 player.play()
 
-// In delegate callback:
 func luminaPlayer(_ player: LuminaVideoPlayer, didReceiveFrame frame: LuminaVideoFrame) {
-    // frame.ioSurface → MTLTexture via device.makeTexture(descriptor:iosurface:plane:)
-    // Zero-copy: IOSurface is shared GPU memory, no CPU copies needed
+    let texture = device.makeTexture(
+        descriptor: texDesc,
+        iosurface: frame.ioSurface! as IOSurfaceRef,
+        plane: 0
+    )
 }
 ```
 
-### 3. Metal rendering (zero-copy)
+`LuminaVideoPlayer` is `@MainActor`. `ios/test-harness/LuminaTestHarness/MetalVideoUIView.swift`
+has the full Metal drawing code.
 
-```swift
-// Create texture from IOSurface (zero-copy)
-let texture = device.makeTexture(
-    descriptor: texDesc,
-    iosurface: frame.ioSurface! as IOSurfaceRef,
-    plane: 0
-)
-// Render texture with your Metal pipeline
-```
-
-## Test Harness
-
-A complete SwiftUI test app is provided at `ios/test-harness/`:
+## Test harness
 
 ```bash
-# Install xcodegen (one-time)
 brew install xcodegen
-
-# Generate Xcode project
 cd ios/test-harness
 xcodegen generate
-
-# Build for simulator
-xcodebuild -project LuminaTestHarness.xcodeproj \
-  -scheme LuminaTestHarness \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' \
-  build
-
-# Or open in Xcode
-open LuminaTestHarness.xcodeproj
+xcodebuild -project LuminaTestHarness.xcodeproj -scheme LuminaTestHarness \
+  -destination 'generic/platform=iOS Simulator' build
 ```
 
-The test harness validates: player lifecycle, Metal zero-copy rendering, playback controls (play/pause, seek, volume), and diagnostics (codec info, FPS, render path).
-
-## Requirements
-
-| Component | Version |
-|-----------|---------|
-| macOS | 13+ (build host) |
-| Xcode | 15.0+ |
-| iOS Deployment Target | 16.0+ |
-| Device | arm64 (iPhone/iPad) |
-| Simulator | arm64 Apple Silicon Mac |
+The minimum is iOS 16. Only arm64 devices and simulators are built.
 
 ## Troubleshooting
 
-| Error | Cause | Solution |
-|-------|-------|----------|
-| `Undefined symbols: _lumina_player_*` | Missing static library | Run `./scripts/build-ios.sh` first, check `LIBRARY_SEARCH_PATHS` |
-| `No such module 'LuminaVideoBridge'` | SPM dependency not resolved | Add LuminaVideoBridge package path to your project |
-| `building for 'iOS-simulator', but linking in object file built for 'iOS'` | Wrong library arch | Ensure both `aarch64-apple-ios` and `aarch64-apple-ios-sim` are built |
-| `x86_64` linker errors on simulator | Intel simulator slice | Add `EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64` to build settings |
-| Black screen (no video) | IOSurface nil on simulator | CPU-only decode on some simulators; test on device for zero-copy |
-| `-lz` / `-liconv` / `-lbz2` linker errors | Missing system libraries | Add to `OTHER_LDFLAGS`: `-lz -liconv -lbz2 -lc++` |
-
-## Related Documentation
-
-- [FFI contract](ios-ffi-contract.md) — C-ABI function signatures, threading model, memory ownership
-- [Zero-copy rendering](ZERO-COPY.md) — IOSurface architecture across platforms
-- [Platform support](PLATFORMS.md) — Cross-platform comparison
+| Error | Fix |
+|-------|-----|
+| `Undefined symbols: _lumina_player_*` | Run `scripts/build-ios.sh` and check `LIBRARY_SEARCH_PATHS` |
+| `No such module 'LuminaVideoBridge'` | Add the package dependency |
+| Linking a device library into a simulator build | Build both targets and list both search paths |
+| `x86_64` linker errors on simulator | Exclude `x86_64` as above |
