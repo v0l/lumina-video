@@ -12,7 +12,7 @@ With the catalog's latency budget the audio consumer skipped groups until no aud
 
 ## Track priority
 
-In the pinned `moq-lite` a higher track priority ranks first. The worker subscribes video at 100 and audio at 50, so video currently ranks above audio.
+The worker subscribes video at 100 and audio at 50. The pinned `moq-lite` ranks the higher number first, then hands the rank index (0 first) to QUIC, where a higher value is sent first. Which track a sender favours under congestion is unverified.
 
 ## Timestamps
 
