@@ -25,6 +25,10 @@ let package = Package(
                 .linkedFramework("IOSurface"),
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("Security"),
+                .linkedFramework("VideoToolbox"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("AudioToolbox"),
             ]
         ),
     ]

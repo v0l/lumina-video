@@ -19,16 +19,20 @@ Android and iOS builds do not contain FFmpeg.
 
 ## What we publish for the LGPL
 
-Every release archive contains, next to the libraries:
+The release packages contain:
 
 - `THIRD_PARTY_LICENSES`: the licence summary and the replacement instructions
+- `COPYING.LGPLv2.1`: the licence text
 - `CONFIGURE_LINE.txt`: the exact `./configure` line
-- `SOURCE_URL.txt` and `FFMPEG_VERSION.txt`: the upstream tarball the libraries came from
-- `LICENSE-MIT` and `LICENSE-APACHE` for lumina-video itself
+- `SOURCE_URL.txt`: the upstream tarball the libraries came from
+- `LICENSE-MIT` and `LICENSE-APACHE` for lumina-video itself (not in the Flatpak)
+
+The Linux tarball also has `FFMPEG_VERSION.txt`. The AUR `PKGBUILD` ships no libraries and uses
+the system FFmpeg.
 
 We apply no patches to FFmpeg. The sources are the unmodified tarball at
-https://ffmpeg.org/releases/. The GitHub Actions workflow `package-ffmpeg.yml` builds and
-uploads the same libraries for Linux, macOS and Windows as release assets.
+https://ffmpeg.org/releases/. The GitHub Actions workflow `package-ffmpeg.yml` builds the
+libraries for Linux x86_64, macOS arm64 and Windows x86_64 and attaches them to releases.
 
 ## Replacing the libraries
 
@@ -48,7 +52,11 @@ the object files needed to relink.
 bash scripts/build-ffmpeg.sh "$PWD/ffmpeg-lgpl"
 export PKG_CONFIG_PATH="$PWD/ffmpeg-lgpl/lib/pkgconfig"
 cargo build --release --package lumina-video-demo
+LD_LIBRARY_PATH="$PWD/ffmpeg-lgpl/lib" target/release/lumina-video-demo
 ```
+
+The script needs the build tools and libraries that `.github/workflows/ci.yml` installs (nasm,
+dav1d, libxml2 and GnuTLS among them).
 
 A distro FFmpeg also works for development (it needs the libavformat, libavcodec,
 libswresample, libswscale and libavutil development packages). Distro builds are often
@@ -60,5 +68,4 @@ decision; the release archives from this repository never do.
 H.264, HEVC and AAC may be covered by patent pools in some countries. The FFmpeg licence
 does not grant patent rights. A distributor who wants to avoid software HEVC or AAC decode
 can build FFmpeg without those decoders by removing them from the `--enable-decoder` list
-in `scripts/build-ffmpeg.sh`; the player then reports that no software path exists for
-that codec. This is not legal advice.
+in `scripts/build-ffmpeg.sh`. This is not legal advice.

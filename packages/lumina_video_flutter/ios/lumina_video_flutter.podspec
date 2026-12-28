@@ -27,7 +27,7 @@ Pod::Spec.new do |s|
   s.preserve_paths   = 'Classes/CLuminaVideo/**'
 
   s.vendored_frameworks = 'Frameworks/LuminaVideo.xcframework'
-  s.frameworks       = 'AVFoundation', 'CoreMedia', 'Metal', 'IOSurface', 'QuartzCore', 'Security'
+  s.frameworks       = 'AVFoundation', 'CoreMedia', 'Metal', 'IOSurface', 'QuartzCore', 'Security', 'VideoToolbox', 'CoreGraphics', 'ImageIO', 'AudioToolbox'
 
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES',

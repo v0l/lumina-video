@@ -1,41 +1,31 @@
-# MoQ Pitfalls
+# MoQ pitfalls
 
-Hard-learned rules from real bugs. For general rules see [AGENTS.md](../AGENTS.md).
+For general rules see [AGENTS.md](../AGENTS.md).
 
-## `OrderedConsumer::read()` is NOT cancellation-safe
+## `OrderedConsumer::read()` is not cancellation-safe
 
-Its `read_unbuffered()` has two await points. If `tokio::select!` cancels
-between them, the frame is consumed from QUIC but never returned — lost forever.
+It reads a frame with two awaits. If `tokio::select!` drops it between them, the frame is lost. Audio is read in its own task (`spawn_audio_forward_task`); keep it out of shared `select!` loops. The video consumer is still read inside the worker's `select!` loop.
 
-**Rule**: Audio and video consumers MUST run in dedicated `tokio::spawn` tasks.
-Never in a shared `select!` loop.
+## Audio latency budget is zero
 
-This caused ~50% audio frame loss (25fps vs 47fps expected).
+With the catalog's latency budget the audio consumer skipped groups until no audio arrived. It uses `Duration::ZERO` (`AUDIO_CONSUMER_LATENCY`): a late group is dropped and playback stays at the live edge.
 
-## MoQ timestamps use publisher wall-clock time
+## Track priority
 
-MoQ PTS reflects the publisher's time (~7200s into a stream), not the viewer's
-(~0s). Do NOT bind MoQ audio position to `FrameScheduler` — the jump freezes
-video playback.
+The worker subscribes video at 100 and audio at 50. The pinned `moq-lite` ranks the higher number first, then hands the rank index (0 first) to QUIC, where a higher value is sent first. Which track a sender favours under congestion is unverified.
 
-## Audio starves before video
+## Timestamps
 
-Audio gaps cause permanent A/V drift that compounds. Video drops are invisible.
-Audio priority must be numerically lower (= higher priority in WebTransport)
-than video. Currently: audio=50, video=100.
+MoQ PTS is the publisher's timeline and does not start at zero. Audio and video PTS must stay on that same timeline. Do not use floating point for media time.
 
-If adding a new media track, match this pattern.
+AAC has `sample_rate / 1024` frames a second (46.875 at 48 kHz), which is not the video frame rate.
 
-## Integer timestamps only
+## H.264 keyframes and decoder errors
 
-Never use floating-point for media time. Use integer `numerator / timebase`.
+`hang` marks the first frame of each group as a keyframe. That does not make it an IDR, so check the NAL type. Take the NAL length size from the catalog's avcC.
 
-## AAC frame rate ≠ video frame rate
+After a VideoToolbox decode error, an IDR alone may not clear the pixelation. The macOS decoder recreates the session.
 
-AAC: `sample_rate / 1024` frames/sec (48kHz → 46.875 fps). Don't assume
-audio and video run at the same rate.
+## Audio underrun
 
-## Stall-on-underrun
-
-When the audio ring buffer empties (3 consecutive empty cpal callbacks),
-video MUST freeze to prevent A/V drift. Gated by `AudioHandle.is_audio_stalled()`.
+When audio stops, the audio clock stops and video holds with it. `AudioHandle::is_audio_stalled()` is set after 3 empty cpal callbacks.
