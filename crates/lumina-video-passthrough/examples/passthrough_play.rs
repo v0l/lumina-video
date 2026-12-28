@@ -90,6 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prepared: false,
         switch_audio: None,
         rewind_after: None,
+        rewind_to: None,
     };
     println!("{}", check(&media, &options, None, None)?.json);
     Ok(())

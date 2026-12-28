@@ -149,6 +149,7 @@ fn check_of_an_interlaced_clip_times_each_stage_and_counts_frames_once_and_field
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -213,6 +214,7 @@ fn prepared_check_times_prepare_and_start_apart_with_no_sound_before_start() {
             prepared: true,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -256,6 +258,7 @@ fn a_clean_run_to_the_end_of_a_clip_with_audio_on_a_null_sink_has_no_underruns()
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -285,6 +288,7 @@ fn check_on_a_null_sink_reports_the_tap_sample_rate_and_channels() {
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -390,6 +394,7 @@ fn check_of_an_audio_stream_reset_by_the_server_reports_the_error() {
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -514,6 +519,7 @@ fn check_of_an_hdr10_clip_on_a_masked_device_shows_half_floats_tone_mapping_and_
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -560,6 +566,7 @@ fn check_of_a_ten_bit_clip_no_hardware_decoder_takes_names_why_hardware_was_pass
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -677,6 +684,7 @@ fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, f
             prepared: false,
             switch_audio: None,
             rewind_after: None,
+            rewind_to: None,
         },
     )
     .expect("check");
@@ -894,6 +902,7 @@ fn rewound_on_a_server_without_ranges(
             prepared: false,
             switch_audio: None,
             rewind_after: Some(2.0),
+            rewind_to: Some(1.0),
         },
     )
     .expect("check");

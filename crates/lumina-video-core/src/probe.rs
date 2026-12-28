@@ -1138,14 +1138,16 @@ impl SwitchWalk {
 
 struct RewindWalk {
     after: Option<Duration>,
+    to: Duration,
     from: Option<Duration>,
     frames_after: u64,
 }
 
 impl RewindWalk {
-    fn new(after: Option<f64>) -> Self {
+    fn new(after: Option<f64>, to: Option<f64>) -> Self {
         Self {
             after: after.map(Duration::from_secs_f64),
+            to: to.map_or(Duration::ZERO, Duration::from_secs_f64),
             from: None,
             frames_after: 0,
         }
@@ -1157,7 +1159,7 @@ impl RewindWalk {
             .is_some_and(|after| played >= after || player.is_eos());
         if due && self.from.is_none() {
             self.from = Some(at);
-            player.seek(Duration::ZERO);
+            player.seek(self.to);
         }
     }
 
@@ -1185,6 +1187,7 @@ impl RewindWalk {
         self.from.map_or(Value::Null, |from| {
             json!({
                 "from_s": from.as_secs_f64(),
+                "to_s": self.to.as_secs_f64(),
                 "frames_after": self.frames_after,
             })
         })
@@ -1706,7 +1709,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut pause_state = PauseWalk::new(options.pause_for);
     let mut switch_state = SwitchWalk::new(options.switch_audio.clone());
     let mut rebuffers = Rebuffers::new(player.frame_rate());
-    let mut rewind = RewindWalk::new(options.rewind_after);
+    let mut rewind = RewindWalk::new(options.rewind_after, options.rewind_to);
     while play_start.elapsed() < limit + pause_state.total()
         && (!player.is_eos() || rewind.waiting())
     {
