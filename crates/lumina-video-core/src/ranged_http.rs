@@ -270,7 +270,7 @@ impl RangedHttp {
         url: &str,
         read_timeout: Duration,
         cancel: Arc<AtomicBool>,
-        any_length: bool,
+        whole_body: bool,
     ) -> Result<Self, RangedOpenError> {
         let uri: Uri = url
             .parse()
@@ -297,7 +297,7 @@ impl RangedHttp {
             in_order: false,
             skip: 0,
         };
-        reader.open_first_window(any_length)?;
+        reader.open_first_window(whole_body)?;
         Ok(reader)
     }
 
@@ -321,7 +321,7 @@ impl RangedHttp {
         .map_err(|e| e.to_string())
     }
 
-    fn open_first_window(&mut self, any_length: bool) -> Result<(), RangedOpenError> {
+    fn open_first_window(&mut self, whole_body: bool) -> Result<(), RangedOpenError> {
         let opened = Instant::now();
         let wanted = self.plan.window(0);
         let res = self.request(0, wanted).map_err(RangedOpenError::Failed)?;
@@ -339,12 +339,12 @@ impl RangedHttp {
                 ));
             }
             (200, _) => {
-                self.declared = content_length(&res).filter(|n| *n > 0);
-                if self.declared.is_none() && !any_length {
+                if !whole_body {
                     return Err(RangedOpenError::Unsupported(
-                        "the server ignored the Range header and gave no length".into(),
+                        "the server ignored the Range header".into(),
                     ));
                 }
+                self.declared = content_length(&res).filter(|n| *n > 0);
                 let total = self.declared.unwrap_or(LENGTH_UNKNOWN);
                 tracing::info!(
                     "ranged http host {} ignores Range, reading in order and asking again to go back, length {:?}",

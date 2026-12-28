@@ -616,13 +616,11 @@ fn open_demuxer(
             return open_hls(location, opening, &cancel);
         }
         let info = container_info(&input);
-        if info.duration.is_some() && is_plain_http_location(location) && !io_seeks(&input) {
-            drop(input);
-            let input = open_in_order(location, &cancel)?;
-            let info = container_info(&input);
-            return Ok(Box::new(FfmpegDemuxer::new(input, info)));
+        let mut demuxer = FfmpegDemuxer::new(input, info);
+        if is_plain_http_location(location) {
+            demuxer.reopen = Some((location.to_owned(), cancel));
         }
-        Ok(Box::new(FfmpegDemuxer::new(input, info)))
+        Ok(Box::new(demuxer))
     }
 }
 
@@ -631,6 +629,7 @@ struct FfmpegDemuxer {
     info: ContainerInfo,
     hls: Option<hls::HlsInput>,
     counters: Option<crate::media_info::HlsCounters>,
+    reopen: Option<(String, Arc<AtomicBool>)>,
 }
 
 fn is_end_of_stream(error: &ffmpeg::Error) -> bool {
@@ -722,6 +721,7 @@ impl Demuxer for FfmpegDemuxer {
         if let Some(hls) = self.hls.as_mut() {
             return hls.seek(&mut self.input, &self.info, position);
         }
+        self.reopen_to_seek()?;
         self.seek_micros(position.as_micros() as i64)
     }
 
@@ -773,7 +773,30 @@ impl FfmpegDemuxer {
             info,
             hls: None,
             counters: None,
+            reopen: None,
         }
+    }
+
+    fn reopen_to_seek(&mut self) -> Result<(), MediaError> {
+        if io_seeks(&self.input) {
+            return Ok(());
+        }
+        let Some((location, cancel)) = &self.reopen else {
+            return Ok(());
+        };
+        let mut input =
+            open_in_order(location, cancel).map_err(|e| MediaError::Seek(e.to_string()))?;
+        // SAFETY: both contexts are opened and owned here; streams has nb_streams valid entries
+        // and discard is a plain field avformat reads per packet.
+        unsafe {
+            let old = self.input.as_ptr();
+            let new = input.as_mut_ptr();
+            for i in 0..(*old).nb_streams.min((*new).nb_streams) as usize {
+                (**(*new).streams.add(i)).discard = (**(*old).streams.add(i)).discard;
+            }
+        }
+        self.input = input;
+        Ok(())
     }
 
     fn seek_micros(&mut self, micros: i64) -> Result<(), MediaError> {
