@@ -11,4 +11,4 @@ ignore = ["dist"]
 [[hooks]]
 stage = "pre_build"
 command = "sh"
-command_args = ["-c", "[ -d node_modules ] || npm install; node esbuild-moq.mjs"]
+command_arguments = ["-c", "[ -d node_modules ] || npm install; node esbuild-moq.mjs"]

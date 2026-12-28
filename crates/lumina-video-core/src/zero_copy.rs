@@ -40,17 +40,6 @@
 //! lumina-video = { version = "..." }
 //! ```
 //!
-//! To disable zero-copy (e.g., for unsupported platforms like WASM),
-//! use `default-features = false`:
-//!
-//! ```toml
-//! [dependencies]
-//! lumina-video = { version = "...", default-features = false, features = ["macos-native-video"] }
-//! ```
-//!
-//! **Note:** On unsupported platforms (WASM, etc.), compilation will fail
-//! with a clear error message about platform support if zero-copy is enabled.
-//!
 //! # How It Works
 //!
 //! wgpu-hal v24+ provides `Device::texture_from_raw()` on each backend:

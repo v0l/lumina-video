@@ -33,7 +33,6 @@
 //! # Feature Flags
 //!
 //! Decoders:
-//! - `macos-native-video`: AVFoundation + VideoToolbox on macOS
 //! - `ffmpeg` (on by default on Linux, macOS and Windows): demuxer, audio decoder and software video
 //! - `windows-native-video`: Media Foundation + DXVA2 on Windows
 //! - `hwmedia`: hardware decode through hwmedia (VA-API, NVDEC, VideoToolbox, D3D11)
