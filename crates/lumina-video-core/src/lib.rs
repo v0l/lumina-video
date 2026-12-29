@@ -174,6 +174,15 @@ pub mod handle_table;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod network;
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+pub mod pcm_pull;
 pub mod player;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sync_metrics;
