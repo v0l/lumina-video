@@ -25,6 +25,7 @@ pub struct FrameScheduler {
     rate: f32,
     period: Option<Duration>,
     shown_at: Duration,
+    player_paced: bool,
     awaiting_audio: Option<Duration>,
 }
 
@@ -45,8 +46,13 @@ impl FrameScheduler {
             rate: 1.0,
             period: None,
             shown_at: Duration::ZERO,
+            player_paced: false,
             awaiting_audio: None,
         }
+    }
+
+    pub fn set_player_paced(&mut self, on: bool) {
+        self.player_paced = on;
     }
 
     pub fn set_frame_period(&mut self, fps: Option<f32>) {
@@ -297,10 +303,7 @@ impl FrameScheduler {
     }
 
     fn between_player_paced_frames(&self, wall: Duration) -> bool {
-        let paced = self
-            .audio_handle
-            .as_ref()
-            .is_some_and(|a| a.is_using_native_position());
+        let paced = self.player_paced;
         paced
             && self.period.is_some_and(|p| {
                 wall.saturating_sub(self.shown_at) < p * RECOVERY_FRAME_THRESHOLD as u32
@@ -426,9 +429,8 @@ mod tests {
 
     #[test]
     fn an_empty_queue_between_frames_a_platform_player_paces_is_not_an_underrun() {
-        let audio = AudioHandle::new();
-        audio.set_native_position(ms(1));
-        let mut scheduler = FrameScheduler::with_audio_handle(audio);
+        let mut scheduler = FrameScheduler::new();
+        scheduler.set_player_paced(true);
         scheduler.set_frame_period(Some(30.0));
         scheduler.start_at(ms(0));
         let queue = FrameQueue::with_default_capacity();

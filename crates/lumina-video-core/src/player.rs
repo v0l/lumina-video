@@ -643,6 +643,8 @@ impl CorePlayer {
                     }
                     self.audio_handle.set_available(true);
                     self.scheduler.set_audio_handle(self.audio_handle.clone());
+                    self.scheduler
+                        .set_player_paced(cfg!(any(target_os = "android", target_os = "ios")));
                     tracing::info!("Native audio enabled (decoder handles audio internally)");
                 }
 
