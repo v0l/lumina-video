@@ -35,6 +35,7 @@ pub fn check(
     preference: OutputPreference,
     then: Option<OutputPreference>,
     length: Duration,
+    variant_height: Option<u32>,
 ) -> Result<Report, String> {
     prepare()?;
     let built = PlayerBuilder::new(url)
@@ -45,6 +46,7 @@ pub fn check(
     let BuiltPlayer::Frames(mut player) = built else {
         return Err("the frame route opened a layer player".into());
     };
+    player.set_variant_height(variant_height);
     let began = Instant::now();
     let mut started = None;
     let mut frames = 0u64;
@@ -63,6 +65,7 @@ pub fn check(
             player.play();
             started = Some(Instant::now());
         }
+        player.sync_metadata_from_decode_thread();
         if let Some(frame) = player.poll_frame() {
             if shown != Some(frame.pts) {
                 shown = Some(frame.pts);
@@ -97,6 +100,7 @@ pub fn check(
             "preference": preference.label(),
             "decoder": player.decode_path().map(|p| format!("{:?}", p.path)),
             "size": size,
+            "variants": player.media_info().variants.iter().map(|v| v.height).collect::<Vec<_>>(),
             "audio_out": last.as_ref().map(|o| o.display()),
             "passthrough": last.as_ref().map(|o| o.passthrough),
             "sample_rate": last.as_ref().and_then(|o| o.sample_rate),

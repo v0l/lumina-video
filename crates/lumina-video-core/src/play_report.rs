@@ -145,6 +145,7 @@ pub fn check(
         options.probe.preference,
         then,
         std::time::Duration::from_secs_f64(options.seconds),
+        options.probe.variant_height,
     )
 }
 
