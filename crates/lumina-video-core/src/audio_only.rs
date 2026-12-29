@@ -218,6 +218,10 @@ impl crate::video::VideoDecoderBackend for Pictureless {
     fn timeline_origin(&self) -> Option<Duration> {
         self.origin
     }
+
+    fn is_pictureless(&self) -> bool {
+        true
+    }
 }
 
 pub fn codec_id(tag: &str) -> String {

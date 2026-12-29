@@ -113,8 +113,37 @@ fn returned_text(
     Ok(text)
 }
 
+fn own_library() -> Option<String> {
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+    let here = own_library as *const std::ffi::c_void;
+    // SAFETY: dladdr only writes into the Dl_info it is given.
+    if unsafe { libc::dladdr(here, info.as_mut_ptr()) } == 0 {
+        return None;
+    }
+    // SAFETY: dladdr succeeded, so the struct is filled and dli_fname is either null or a
+    // string owned by the loader that lives as long as the loaded library.
+    let path = unsafe {
+        let file = info.assume_init().dli_fname;
+        if file.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(file)
+    };
+    crate::android_media::native_library_name(path.to_str().ok()?).map(str::to_string)
+}
+
 pub fn use_context_for_players() -> Result<(), String> {
+    let library = own_library();
     with_bridge(|env, class, context| {
+        if let Some(library) = &library {
+            let name = env.new_string(library)?;
+            env.call_static_method(
+                class,
+                "setNativeLibrary",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&name)],
+            )?;
+        }
         env.call_static_method(
             class,
             "useContext",
@@ -313,6 +342,9 @@ impl AndroidVideoDecoder {
         url: &str,
         preference: OutputPreference,
     ) -> Result<Self, VideoError> {
+        if let Err(why) = use_context_for_players() {
+            tracing::warn!("the Android player bridge was not given the app context: {why}");
+        }
         let audio_orders = read_device_audio()
             .map(|audio| audio.orders(preference))
             .unwrap_or_else(|why| {
@@ -703,6 +735,29 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
         reset_player_frame_order(self.player_id);
 
         Ok(())
+    }
+
+    fn current_time(&self) -> Option<Duration> {
+        if !self.started {
+            return None;
+        }
+        let vm = get_jvm().ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
+        let audio_only = env
+            .call_method(&self.bridge, "isAudioOnly", "()Z", &[])
+            .and_then(|v| v.z())
+            .ok()?;
+        if !audio_only {
+            return None;
+        }
+        let position_ms = env
+            .call_method(&self.bridge, "getCurrentPosition", "()J", &[])
+            .and_then(|v| v.j())
+            .ok()?;
+        u64::try_from(position_ms)
+            .ok()
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
     }
 
     fn metadata(&self) -> &VideoMetadata {

@@ -256,9 +256,30 @@ pub fn check_subtitle_index(media: &MediaInfoHandle, index: u32) -> Result<(), V
     Ok(())
 }
 
+pub(crate) fn native_library_name(path: &str) -> Option<&str> {
+    path.rsplit('/')
+        .next()?
+        .strip_prefix("lib")?
+        .strip_suffix(".so")
+        .filter(|name| !name.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bridge_loads_the_library_this_code_was_built_into() {
+        for (path, name) in [
+            ("/data/app/x/lib/arm64/libagentbench.so", Some("agentbench")),
+            ("/data/app/x/base.apk!/lib/x86_64/libmy_app.so", Some("my_app")),
+            ("libapp.so", Some("app")),
+            ("/system/bin/app_process64", None),
+            ("/data/lib.so", None),
+        ] {
+            assert_eq!(native_library_name(path), name, "{path}");
+        }
+    }
 
     const PAYLOAD: &str = "A\t0\t1:0\teng\tEnglish Stereo\tmp4a.40.2\t2\t48000\t128000\t1\t1\n\
 A\t1\t1:1\tfra\tFrancais\tmp4a.40.2\t2\t48000\t\t0\t0\n\

@@ -215,6 +215,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     // Cached position/duration — updated on player thread, read from any thread.
     // ExoPlayer with setLooper() enforces thread access, so we can't call getters directly
     // from Rust's decode thread. These volatile fields provide stale-but-safe reads.
+    @Volatile private var audioOnly = false
+    private val pendingSeekMs = java.util.concurrent.atomic.AtomicLong(-1L)
     @Volatile private var cachedPositionMs: Long = 0L
     @Volatile private var cachedDurationMs: Long = -1L
 
@@ -343,6 +345,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
             }
 
             override fun onTracksChanged(tracks: Tracks) {
+                audioOnly = tracks.groups.isNotEmpty() &&
+                    tracks.groups.none { it.type == C.TRACK_TYPE_VIDEO }
                 publishMediaInfo(tracks)
             }
 
@@ -435,7 +439,12 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
      * @param positionMs Position in milliseconds
      */
     fun seek(positionMs: Long) {
-        handler?.post { player?.seekTo(positionMs) }
+        pendingSeekMs.set(positionMs)
+        handler?.post {
+            player?.seekTo(positionMs)
+            updateCachedValues()
+            pendingSeekMs.compareAndSet(positionMs, -1L)
+        }
     }
 
     /**
@@ -663,8 +672,11 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
      *
      * @return Current position in ms, or 0 if not playing
      */
+    fun isAudioOnly(): Boolean = audioOnly
+
     fun getCurrentPosition(): Long {
-        return cachedPositionMs
+        val seeking = pendingSeekMs.get()
+        return if (seeking >= 0) seeking else cachedPositionMs
     }
 
     /**

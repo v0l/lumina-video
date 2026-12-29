@@ -255,7 +255,7 @@ jobs:
       - name: Check Android build with the moq feature
         env:
           CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-        run: cargo ndk -t arm64-v8a check --package lumina-video --features moq
+        run: cargo ndk -t arm64-v8a check --package lumina-video --package lumina-video-android --features lumina-video/moq
 
   moq-linux:
     name: MoQ and core (Linux)

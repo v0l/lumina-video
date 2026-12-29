@@ -84,11 +84,26 @@ fn plays_pauses_seeks_and_ends(path: &Path) {
 
     until(&mut player, "end", |p| p.is_eos());
     assert!(player.position() > Duration::from_millis(7500));
+    player.set_state(VideoState::Ended);
 
     player.seek(Duration::from_secs(1));
     assert!(!player.is_eos());
+    assert!(matches!(player.state(), VideoState::Paused { .. }));
+    std::thread::sleep(Duration::from_millis(300));
+    player.poll_frame();
+    assert_eq!(player.position(), Duration::from_secs(1));
+    player.play();
     until(&mut player, "seek back after the end", |p| {
         (Duration::from_millis(1300)..Duration::from_secs(3)).contains(&p.position())
+    });
+
+    player.seek(Duration::from_secs(7));
+    player.play();
+    until(&mut player, "end again", |p| p.is_eos());
+    player.set_state(VideoState::Ended);
+    player.play();
+    until(&mut player, "play after the end starts over", |p| {
+        (Duration::from_millis(300)..Duration::from_secs(3)).contains(&p.position())
     });
 }
 

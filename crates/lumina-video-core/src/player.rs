@@ -176,6 +176,7 @@ pub struct CorePlayer {
     init_promise: Option<Promise<Result<Box<dyn VideoDecoderBackend + Send>, VideoError>>>,
     decode_pin: crate::decode_open::Pin,
     audio_attached_by_caller: bool,
+    pictureless: bool,
     deliver_frames: bool,
     stream_colour: Option<crate::colour::ColourInfo>,
     decode_attempts: Arc<Mutex<Option<Arc<crate::decode_open::Attempts>>>>,
@@ -229,6 +230,7 @@ impl CorePlayer {
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
             audio_attached_by_caller: false,
+            pictureless: false,
             deliver_frames: false,
             stream_colour: None,
             decode_attempts: Arc::default(),
@@ -292,6 +294,7 @@ impl CorePlayer {
             init_promise: None,
             decode_pin: crate::decode_open::Pin::Any,
             audio_attached_by_caller: false,
+            pictureless: false,
             deliver_frames: false,
             stream_colour: None,
             decode_attempts: Arc::default(),
@@ -596,7 +599,8 @@ impl CorePlayer {
                 self.decode_path_handle = decoder.decode_path_handle();
                 self.stream_colour = decoder.stream_colour();
                 self.metadata = Some(metadata.clone());
-                self.scheduler.set_pictureless(self.is_pictureless());
+                self.pictureless = decoder.is_pictureless();
+                self.scheduler.set_pictureless(self.pictureless);
 
                 let uses_native_audio = decoder.handles_audio_internally();
 
@@ -618,7 +622,12 @@ impl CorePlayer {
 
                 let frame_queue = Arc::clone(&self.frame_queue);
 
-                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+                #[cfg(any(
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "linux"
+                ))]
                 let decode_thread = if uses_native_audio {
                     DecodeThread::with_audio_handle(
                         decoder,
@@ -629,7 +638,12 @@ impl CorePlayer {
                     DecodeThread::new(decoder, frame_queue)
                 };
 
-                #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+                #[cfg(not(any(
+                    target_os = "android",
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "linux"
+                )))]
                 let decode_thread = DecodeThread::new(decoder, frame_queue);
 
                 self.decode_thread = Some(decode_thread);
@@ -681,11 +695,7 @@ impl CorePlayer {
     }
 
     pub fn is_pictureless(&self) -> bool {
-        !cfg!(target_os = "android")
-            && self
-                .metadata
-                .as_ref()
-                .is_some_and(|m| m.width == 0 && m.height == 0 && m.frame_rate == 0.0)
+        self.pictureless
     }
 
     /// Returns whether the player has completed initialization.
@@ -707,6 +717,9 @@ impl CorePlayer {
     /// Preserves the current mute state. Use [`play_with_muted`] to set an
     /// explicit mute state at the same time.
     pub fn play(&mut self) {
+        if matches!(self.state, VideoState::Ended) {
+            self.seek(Duration::ZERO);
+        }
         if let Some(ref thread) = self.decode_thread {
             #[cfg(any(
                 target_os = "android",
@@ -737,6 +750,9 @@ impl CorePlayer {
 
     /// Starts playback with a specific mute state.
     pub fn play_with_muted(&mut self, muted: bool) {
+        if matches!(self.state, VideoState::Ended) {
+            self.seek(Duration::ZERO);
+        }
         self.audio_handle.set_muted(muted);
         if let Some(ref thread) = self.decode_thread {
             #[cfg(any(
@@ -798,6 +814,10 @@ impl CorePlayer {
             tracing::debug!("Seek to ZERO requested from state={:?}", self.state,);
         }
 
+        if matches!(self.state, VideoState::Ended) {
+            self.pause();
+        }
+
         if let Some(ref thread) = self.decode_thread {
             thread.seek(position);
             self.scheduler.seek(position);
@@ -853,6 +873,9 @@ impl CorePlayer {
 
     /// Sets the state (used by the egui layer for EOS/loop handling).
     pub fn set_state(&mut self, state: VideoState) {
+        if self.pictureless && matches!(state, VideoState::Ended) {
+            self.pause();
+        }
         self.state = state;
     }
 

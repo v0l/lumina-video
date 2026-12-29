@@ -1307,6 +1307,10 @@ pub trait VideoDecoderBackend: Send {
         None
     }
 
+    fn is_pictureless(&self) -> bool {
+        false
+    }
+
     fn decode_path(&self) -> crate::decode_path::DecodePathInfo {
         match self.hw_accel_type() {
             HwAccelType::None => crate::decode_path::DecodePathInfo::software(
@@ -1428,6 +1432,10 @@ impl VideoDecoderBackend for Box<dyn VideoDecoderBackend + Send> {
 
     fn android_player_id(&self) -> u64 {
         (**self).android_player_id()
+    }
+
+    fn is_pictureless(&self) -> bool {
+        (**self).is_pictureless()
     }
 
     fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {

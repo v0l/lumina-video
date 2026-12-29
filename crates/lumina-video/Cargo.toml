@@ -53,7 +53,6 @@ pollster = "0.4"
 # Android native decoder + zero-copy (always enabled on Android)
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
-android-activity = { version = "0.6", features = ["game-activity"] }
 ndk-context = "0.1"
 pollster = "0.4"
 ndk-sys = { version = "0.6" }
