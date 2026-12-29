@@ -10,7 +10,7 @@ use lumina_video_core::probe::{
     read_rate, CheckOptions, ProbeOptions, Report,
 };
 
-const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|read SOURCE|measure-audio|dmabuf-probe|hdr-colours [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--rewind-after SECONDS] [--rewind-to SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--hardware] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough] [--audio-host pipewire|pulseaudio|alsa]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it. hdr-colours draws red, green, blue and white as NV12 and P010 through the renderer into an Rgb10a2Unorm Bt2100Pq target and prints the 10 bit codes against the CPU reference, exiting 1 when one differs by more than 2 codes.";
+const USAGE: &str = "usage: lumina-probe caps|passthrough|plan SOURCE|check SOURCE|start SOURCE|read SOURCE|measure-audio|dmabuf-probe|hdr-colours [--url-env NAME] [--seconds N] [--start SECONDS] [--pause-for SECONDS] [--rewind-after SECONDS] [--rewind-to SECONDS] [--null-audio] [--null-audio-frames N] [--software] [--hardware] [--prepared] [--variant-height PX] [--output WxH] [--field-route direct|picture] [--json] [--mask-16bit] [--gpu-bus PCI] [--history FILE] [--drm-dir DIR] [--asound-dir DIR] [--audio-preference auto|pcm|passthrough] [--audio-host pipewire|pulseaudio|alsa]\npassthrough lists every audio route (HDMI sink, S/PDIF, platform pipeline) and whether it takes Dolby Digital, DD+, DTS, DTS-HD, TrueHD, Atmos and DTS:X, with the reason when not; --drm-dir and --asound-dir read another tree than /sys/class/drm and /proc/asound.\nSOURCE is a file or an http URL; --url-env NAME reads it from the environment variable NAME. Credentials in URLs are printed as REDACTED. --output sets the size check draws into, --field-route forces how deinterlaced fields reach it. hdr-colours draws red, green, blue and white as NV12 and P010 through the renderer into an Rgb10a2Unorm Bt2100Pq target and prints the 10 bit codes against the CPU reference, exiting 1 when one differs by more than 2 codes.";
 
 struct Parsed {
     command: String,
@@ -45,6 +45,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             | "passthrough"
             | "plan"
             | "check"
+            | "start"
             | "read"
             | "measure-audio"
             | "dmabuf-probe"
@@ -311,6 +312,16 @@ fn run(p: Parsed) -> ExitCode {
         "measure-audio" => measure_audio(p.seconds as u64, history.as_deref()),
         "plan" => plan(&source, &probe),
         "read" => read_rate(&source, p.start_secs as u64, p.seconds),
+        "start" => {
+            lumina_video_core::audio_output::set_null_output(p.null_audio);
+            lumina_video_core::frame_play::check(
+                &source,
+                p.preference,
+                None,
+                std::time::Duration::from_secs_f64(p.seconds),
+                p.variant_height,
+            )
+        }
         "dmabuf-probe" => dmabuf_probe(&probe),
         "hdr-colours" => lumina_video_core::hdr_colours::probe(&probe),
         _ => check(

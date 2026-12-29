@@ -218,7 +218,7 @@ pub mod linux_video;
 
 #[cfg(target_os = "android")]
 pub mod android_play;
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(not(target_arch = "wasm32"))]
 pub mod frame_play;
 
 #[cfg(any(target_os = "android", target_os = "ios"))]

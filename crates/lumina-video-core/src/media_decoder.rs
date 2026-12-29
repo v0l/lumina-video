@@ -393,6 +393,12 @@ fn subtitle_streams(info: &ContainerInfo) -> Vec<usize> {
         .collect()
 }
 
+pub struct Demuxed {
+    pub media: MediaInfoHandle,
+    pub origin: Duration,
+    pub joined: Option<u64>,
+}
+
 pub struct MediaVideoDecoder {
     cancel: Arc<AtomicBool>,
     providers: Arc<MediaProviders>,
@@ -459,10 +465,25 @@ impl MediaVideoDecoder {
         hardware_disabled: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, VideoError> {
+        Self::open_announcing(url, providers, hardware_disabled, cancel, |_| {})
+    }
+
+    pub fn open_announcing(
+        url: &str,
+        providers: Arc<MediaProviders>,
+        hardware_disabled: bool,
+        cancel: Arc<AtomicBool>,
+        demuxed: impl FnOnce(&Demuxed),
+    ) -> Result<Self, VideoError> {
+        let began = std::time::Instant::now();
         let mut demuxer = providers
             .demuxer
             .open_adaptive(url, Arc::clone(&cancel))
             .map_err(video_error)?;
+        tracing::info!(
+            "start stage video demux open and stream info: {} ms",
+            began.elapsed().as_millis()
+        );
         let info = demuxer.info().clone();
         let adaptive = demuxer.variants().and_then(|control| {
             let variants = control.variants();
@@ -486,9 +507,19 @@ impl MediaVideoDecoder {
             .best(StreamKind::Video)
             .cloned()
             .ok_or_else(|| VideoError::OpenFailed("No video stream found".to_string()))?;
-        let (decoder, path) = Self::pick_decoder(&providers, &video, url, hardware_disabled)?;
         let media = MediaInfoHandle::new();
         tracks_from_info(&info, &media, providers.audio.as_ref());
+        demuxed(&Demuxed {
+            media: media.clone(),
+            origin: info.origin(),
+            joined: demuxer.hls().and_then(|c| c.report().joined),
+        });
+        let picking = std::time::Instant::now();
+        let (decoder, path) = Self::pick_decoder(&providers, &video, url, hardware_disabled)?;
+        tracing::info!(
+            "start stage video decoder open: {} ms",
+            picking.elapsed().as_millis()
+        );
         let mut variants = adaptive
             .as_ref()
             .map(|a| a.variants.clone())
@@ -1436,7 +1467,12 @@ impl MediaAudioDecoder {
         relative: bool,
         cancel: Arc<AtomicBool>,
     ) -> Result<Self, MediaError> {
+        let began = std::time::Instant::now();
         let mut demuxer = providers.demuxer.open_adaptive(url, cancel)?;
+        tracing::info!(
+            "start stage audio demux open and stream info: {} ms",
+            began.elapsed().as_millis()
+        );
         let info = demuxer.info().clone();
         let tracks = audio_track_indices(&info);
         let stream = preferred_audio_stream(&info, providers.audio.as_ref())
@@ -1451,7 +1487,7 @@ impl MediaAudioDecoder {
         demuxer.set_active_streams(&[stream.index])?;
         Ok(Self {
             providers,
-            url: url.to_string(),
+            url: crate::hls_open::split_join(url).0.to_string(),
             last_pts: None,
             reopened_at: None,
             heard_until: None,
