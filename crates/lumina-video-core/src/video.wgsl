@@ -14,7 +14,7 @@ struct ColorParams {
     full_range: f32,
     bt601: f32,
     bt2020: f32,
-    pad1: f32,
+    turn: f32,
     uv: vec4<f32>,
     tone: ToneBlock,
 };
@@ -48,7 +48,15 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
     var output: VertexOutput;
     let pos = QUAD_POSITIONS[vertex_index];
     output.position = vec4<f32>(pos.x, pos.y, 0.0, 1.0);
-    output.tex_coord = QUAD_TEX_COORDS[vertex_index] * params.uv.xy + params.uv.zw;
+    var shown = QUAD_TEX_COORDS[vertex_index] * params.uv.xy + params.uv.zw;
+    if (params.turn > 2.5) {
+        shown = vec2<f32>(1.0 - shown.y, shown.x);
+    } else if (params.turn > 1.5) {
+        shown = vec2<f32>(1.0) - shown;
+    } else if (params.turn > 0.5) {
+        shown = vec2<f32>(shown.y, 1.0 - shown.x);
+    }
+    output.tex_coord = shown;
     return output;
 }
 
