@@ -753,10 +753,14 @@ impl CorePlayer {
     ///
     /// Preserves the current mute state. Use [`play_with_muted`] to set an
     /// explicit mute state at the same time.
-    pub fn play(&mut self) {
+    fn restart_if_ended(&mut self) {
         if matches!(self.state, VideoState::Ended) {
             self.seek(Duration::ZERO);
         }
+    }
+
+    pub fn play(&mut self) {
+        self.restart_if_ended();
         if let Some(ref thread) = self.decode_thread {
             #[cfg(any(
                 target_os = "android",
@@ -787,9 +791,7 @@ impl CorePlayer {
 
     /// Starts playback with a specific mute state.
     pub fn play_with_muted(&mut self, muted: bool) {
-        if matches!(self.state, VideoState::Ended) {
-            self.seek(Duration::ZERO);
-        }
+        self.restart_if_ended();
         self.audio_handle.set_muted(muted);
         if let Some(ref thread) = self.decode_thread {
             #[cfg(any(
@@ -1466,6 +1468,26 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn playing_again_after_a_live_stream_ended_does_not_seek_it() {
+        for (seek_refused, expected) in [(true, 9), (false, 0)] {
+            let info = MediaInfoHandle::new();
+            let mut player = CorePlayer::with_decoder(
+                "fake://",
+                Box::new(FakeDecoder::new(Some(info.clone()), None)),
+            );
+            player.seek(Duration::from_secs(9));
+            info.update(|m| m.seek_refused = seek_refused);
+            player.set_state(VideoState::Ended);
+            player.restart_if_ended();
+            assert_eq!(
+                player.position(),
+                Duration::from_secs(expected),
+                "seek refused: {seek_refused}"
+            );
+        }
     }
 
     #[test]

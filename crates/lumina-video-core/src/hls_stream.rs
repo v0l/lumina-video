@@ -15,12 +15,12 @@ use crate::hls_playlist::{
     parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, SegmentKey,
     VariantEntry,
 };
+use crate::media_info::variant_of_height;
 use crate::media_info::{
     finish_variants, is_adaptive_url, redact_credentials, HlsCounters, SegmentSample, Variant,
     VariantControl,
 };
 use crate::network::{https_client, HttpClient, MAX_BODY_BYTES};
-use crate::media_info::variant_of_height;
 use crate::packet_player::{stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS};
 use crate::ranged_http::{
     data_within, request_within, CANCEL_POLL, MAX_CONSECUTIVE_READ_FAILURES, RETRY_PAUSE,

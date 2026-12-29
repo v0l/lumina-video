@@ -64,7 +64,9 @@ pub enum PacketEvent {
     Ended,
 }
 
-pub use crate::hls_open::{stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS, PLAYLIST_RELOAD_WAIT_TARGETS};
+pub use crate::hls_open::{
+    stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS, PLAYLIST_RELOAD_WAIT_TARGETS,
+};
 
 #[derive(Debug, PartialEq)]
 pub enum StallVerdict {

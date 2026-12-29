@@ -2338,8 +2338,11 @@ mod tests {
         "packet_player::seek",
         "packet_player::switch_audio",
     ];
-    const COVERED_BY_TESTS_IN_THEIR_OWN_FILE: [&str; 2] =
-        ["decode_path::hand_over", "player::seek"];
+    const COVERED_BY_TESTS_IN_THEIR_OWN_FILE: [&str; 3] = [
+        "decode_path::hand_over",
+        "player::seek",
+        "player::restart_if_ended",
+    ];
     const FORWARDS_TO_A_SEEK_LISTED_HERE: [&str; 8] = [
         "merged_demuxer::seek",
         "player_builder::seek",
