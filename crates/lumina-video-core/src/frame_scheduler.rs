@@ -306,7 +306,7 @@ impl FrameScheduler {
         let paced = self.player_paced;
         paced
             && self.period.is_some_and(|p| {
-                wall.saturating_sub(self.shown_at) < p * RECOVERY_FRAME_THRESHOLD as u32
+                wall.saturating_sub(self.shown_at) < p * RECOVERY_FRAME_THRESHOLD
             })
     }
 
