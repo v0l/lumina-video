@@ -65,8 +65,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_av_foundation::{
-    AVAudioTimePitchAlgorithmSpectral, AVMediaTypeVideo, AVPlayer, AVPlayerItem, AVPlayerItemOutput, AVPlayerItemOutputPullDelegate,
-    AVPlayerItemStatus, AVPlayerItemVideoOutput,
+    AVAudioTimePitchAlgorithmSpectral, AVMediaTypeVideo, AVPlayer, AVPlayerItem,
+    AVPlayerItemOutput, AVPlayerItemOutputPullDelegate, AVPlayerItemStatus,
+    AVPlayerItemVideoOutput,
 };
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{

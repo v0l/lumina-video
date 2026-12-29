@@ -65,7 +65,7 @@ impl AudioDecode for Sine {
         }))
     }
     fn flush(&mut self) {}
-    fn set_output_rate(&mut self, _sample_rate: u32) {}
+    fn set_tempo(&mut self, _speed: f32) {}
     fn set_output_channels(&mut self, _channels: u16) {}
 }
 

@@ -9,7 +9,6 @@ use ffmpeg_next::ffi;
 use ffmpeg_next::Rescale;
 
 use crate::audio::{AudioSamples, SampleRun};
-use crate::time_stretch::TimeStretch;
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ChapterInfo, ContainerInfo,
     DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
@@ -17,6 +16,7 @@ use crate::media_backend::{
     RawVideoSpec, Receive, StreamInfo, StreamKind, SubtitleCue, SubtitleDecode,
     SubtitleDecoderProvider, VideoDecode, VideoDecoderProvider, REQUEST_DEADLINE,
 };
+use crate::time_stretch::TimeStretch;
 use crate::video::{CpuFrame, DecodedFrame, PixelFormat, Plane};
 
 mod hls;
@@ -1787,10 +1787,7 @@ impl AudioDecode for FfmpegAudioDecode {
                 Receive::NeedInput => return Ok(Receive::NeedInput),
                 Receive::Finished => {
                     self.stretch.finish();
-                    return Ok(self
-                        .stretch
-                        .pop()
-                        .map_or(Receive::Finished, Receive::Item));
+                    return Ok(self.stretch.pop().map_or(Receive::Finished, Receive::Item));
                 }
             }
         }
@@ -1816,65 +1813,65 @@ impl AudioDecode for FfmpegAudioDecode {
 
 impl FfmpegAudioDecode {
     fn resample(&mut self, mut frame: ffmpeg::frame::Audio) -> Result<AudioSamples, MediaError> {
-                self.ensure_resampler(&frame)?;
-                let layout = self.output_layout();
-                let input = frame_layout_for(&frame);
-                if frame.channel_layout() != input {
-                    // SAFETY: the frame was just received and owns its layout; the replacement is derived from its own channel count.
-                    unsafe {
-                        let frame_ptr = frame.as_mut_ptr();
-                        let layout_ptr = &mut (*frame_ptr).ch_layout;
-                        ffi::av_channel_layout_uninit(layout_ptr);
-                        ffi::av_channel_layout_default(layout_ptr, input.channels());
-                    }
-                }
-                let Some(resampler) = self.resampler.as_mut() else {
-                    return Err(MediaError::Decode("resampler missing".into()));
-                };
-                let capacity = (frame.samples() as u64 * self.output.sample_rate as u64
-                    / frame.rate().max(1) as u64) as usize
-                    + resampler.delay().map_or(0, |d| d.output.max(0) as usize)
-                    + 64;
-                let mut out = ffmpeg::frame::Audio::new(
-                    ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
-                    capacity,
-                    layout,
-                );
-                let frame_layout = frame.channel_layout();
-                resampler.run(&frame, &mut out).map_err(|e| {
-                    MediaError::Decode(format!(
-                        "resample: {e} (frame {} Hz {frame_layout:?} ch, out {} Hz {} ch)",
-                        frame.rate(),
-                        self.output.sample_rate,
-                        self.output.channels
-                    ))
-                })?;
-                let channels = self.output.channels.max(1) as usize;
-                let wanted = out.samples() * channels;
-                let data: Vec<f32> = out
-                    .data(0)
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .take(wanted)
-                    .map(|b| f32::from_ne_bytes(*b))
-                    .collect();
-                let ts = frame.pts().unwrap_or(0);
-                self.next_pts = Some(ts + frame.samples() as i64);
-                let stamped = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
-                let pts = SampleRun::stamp(
-                    &mut self.run,
-                    stamped,
-                    tick_of(self.time_base),
-                    (data.len() / channels) as u64,
-                    self.output.sample_rate,
-                );
-                Ok(AudioSamples {
-                    data,
-                    sample_rate: self.output.sample_rate,
-                    channels: self.output.channels,
-                    pts,
-                })
+        self.ensure_resampler(&frame)?;
+        let layout = self.output_layout();
+        let input = frame_layout_for(&frame);
+        if frame.channel_layout() != input {
+            // SAFETY: the frame was just received and owns its layout; the replacement is derived from its own channel count.
+            unsafe {
+                let frame_ptr = frame.as_mut_ptr();
+                let layout_ptr = &mut (*frame_ptr).ch_layout;
+                ffi::av_channel_layout_uninit(layout_ptr);
+                ffi::av_channel_layout_default(layout_ptr, input.channels());
+            }
+        }
+        let Some(resampler) = self.resampler.as_mut() else {
+            return Err(MediaError::Decode("resampler missing".into()));
+        };
+        let capacity = (frame.samples() as u64 * self.output.sample_rate as u64
+            / frame.rate().max(1) as u64) as usize
+            + resampler.delay().map_or(0, |d| d.output.max(0) as usize)
+            + 64;
+        let mut out = ffmpeg::frame::Audio::new(
+            ffmpeg::format::Sample::F32(ffmpeg::format::sample::Type::Packed),
+            capacity,
+            layout,
+        );
+        let frame_layout = frame.channel_layout();
+        resampler.run(&frame, &mut out).map_err(|e| {
+            MediaError::Decode(format!(
+                "resample: {e} (frame {} Hz {frame_layout:?} ch, out {} Hz {} ch)",
+                frame.rate(),
+                self.output.sample_rate,
+                self.output.channels
+            ))
+        })?;
+        let channels = self.output.channels.max(1) as usize;
+        let wanted = out.samples() * channels;
+        let data: Vec<f32> = out
+            .data(0)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(wanted)
+            .map(|b| f32::from_ne_bytes(*b))
+            .collect();
+        let ts = frame.pts().unwrap_or(0);
+        self.next_pts = Some(ts + frame.samples() as i64);
+        let stamped = ticks_to_duration(ts, self.time_base).unwrap_or(Duration::ZERO);
+        let pts = SampleRun::stamp(
+            &mut self.run,
+            stamped,
+            tick_of(self.time_base),
+            (data.len() / channels) as u64,
+            self.output.sample_rate,
+        );
+        Ok(AudioSamples {
+            data,
+            sample_rate: self.output.sample_rate,
+            channels: self.output.channels,
+            pts,
+        })
     }
 }
 

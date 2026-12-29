@@ -68,11 +68,6 @@ pub mod dolby_vision_route;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
-#[cfg(all(
-    ffmpeg_backend,
-    any(target_os = "linux", target_os = "macos", target_os = "windows")
-))]
-mod time_stretch;
 #[cfg(target_os = "linux")]
 pub mod gpu_memory;
 #[cfg(not(target_arch = "wasm32"))]
@@ -152,6 +147,11 @@ pub mod ring_feed;
 pub mod stream_probe;
 pub mod stream_scan;
 pub mod subtitles;
+#[cfg(all(
+    ffmpeg_backend,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod time_stretch;
 pub mod tonemap;
 pub mod video;
 

@@ -573,7 +573,15 @@ fn a_tone_played_at_another_speed_keeps_its_frequency() {
     std::fs::create_dir_all(&dir).expect("dir");
     let src = dir.join("tone.flac");
     let status = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
         .arg("sine=frequency=440:sample_rate=48000:duration=4")
         .args(["-c:a", "flac"])
         .arg(&src)
@@ -586,7 +594,10 @@ fn a_tone_played_at_another_speed_keeps_its_frequency() {
     while let Some(s) = a.decode_next().unwrap() {
         left.extend(s.data.iter().step_by(2).copied());
     }
-    let rising = left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+    let rising = left
+        .windows(2)
+        .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+        .count();
     let played_seconds = left.len() as f64 / 48_000.0;
     let hz = rising as f64 / played_seconds;
     assert!((hz - 440.0).abs() < 5.0, "2x plays at {hz} Hz");

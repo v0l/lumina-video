@@ -1412,6 +1412,17 @@ impl CorePlayer {
         let accepted = thread.accepted_speed();
         if accepted != self.speed && self.scheduler.set_rate(accepted) {
             self.speed = accepted;
+            #[cfg(all(
+                ffmpeg_backend,
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            ))]
+            if let Some(ref audio_thread) = self.audio_thread {
+                audio_thread.set_speed(accepted);
+            }
         }
     }
 

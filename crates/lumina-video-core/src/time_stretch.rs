@@ -7,12 +7,10 @@ use ffmpeg_next::ffi;
 use crate::audio::AudioSamples;
 use crate::media_backend::MediaError;
 
-const ATEMPO_MIN: f64 = 0.5;
-const ATEMPO_MAX: f64 = 2.0;
+const ATEMPO_STAGES: usize = 2;
 
 struct Stretch {
     graph: ffmpeg::filter::Graph,
-    stages: usize,
     rate: u32,
     channels: u16,
     origin: Duration,
@@ -31,20 +29,8 @@ fn failed(what: &str, e: impl std::fmt::Display) -> MediaError {
     MediaError::Decode(format!("time stretch {what}: {e}"))
 }
 
-fn stages_for(tempo: f64) -> usize {
-    if (ATEMPO_MIN..=ATEMPO_MAX).contains(&tempo) {
-        1
-    } else {
-        2
-    }
-}
-
-fn stage_tempo(tempo: f64, stages: usize) -> f64 {
-    if stages == 1 {
-        tempo
-    } else {
-        tempo.sqrt()
-    }
+fn stage_tempo(tempo: f64) -> f64 {
+    tempo.sqrt()
 }
 
 fn layout_of(channels: u16) -> ffmpeg::ChannelLayout {
@@ -59,7 +45,6 @@ impl Stretch {
     fn open(tempo: f64, first: &AudioSamples) -> Result<Self, MediaError> {
         let rate = first.sample_rate.max(1);
         let channels = first.channels.max(1);
-        let stages = stages_for(tempo);
         let find = |name: &str| {
             ffmpeg::filter::find(name)
                 .ok_or_else(|| failed("open", format!("this FFmpeg has no {name} filter")))
@@ -76,8 +61,8 @@ impl Stretch {
         graph
             .add(&find("abuffersink")?, "out", "")
             .map_err(|e| failed("sink", e))?;
-        let one = format!("atempo={:.6}", stage_tempo(tempo, stages));
-        let chain = vec![one; stages].join(",");
+        let one = format!("atempo={:.6}", stage_tempo(tempo));
+        let chain = vec![one; ATEMPO_STAGES].join(",");
         graph
             .output("in", 0)
             .and_then(|p| p.input("out", 0))
@@ -86,7 +71,6 @@ impl Stretch {
         graph.validate().map_err(|e| failed("configure", e))?;
         Ok(Self {
             graph,
-            stages,
             rate,
             channels,
             origin: first.pts,
@@ -97,7 +81,7 @@ impl Stretch {
     }
 
     fn set_tempo(&mut self, tempo: f64) -> Result<(), MediaError> {
-        let value = std::ffi::CString::new(format!("{:.6}", stage_tempo(tempo, self.stages)))
+        let value = std::ffi::CString::new(format!("{:.6}", stage_tempo(tempo)))
             .map_err(|e| failed("tempo", e))?;
         // SAFETY: the graph is configured and owned by self, the strings are NUL terminated, and no response buffer is asked for.
         let code = unsafe {
@@ -218,15 +202,11 @@ impl TimeStretch {
         if tempo == self.tempo {
             return;
         }
-        let rebuild = self.active.as_mut().is_some_and(|active| {
-            active.stages != stages_for(tempo)
-                || active
-                    .set_tempo(tempo)
-                    .inspect_err(|e| tracing::warn!("{e}"))
-                    .is_err()
-        });
-        if rebuild {
-            self.finish();
+        if let Some(active) = self.active.as_mut() {
+            if let Err(e) = active.set_tempo(tempo) {
+                tracing::warn!("{e}");
+                self.finish();
+            }
         }
         self.tempo = tempo;
     }
@@ -334,8 +314,7 @@ mod tests {
                     out.pts
                 );
                 *next = Duration::from_micros(out.media_end_us());
-                played.media_seconds +=
-                    (out.media_end_us() - out.media_us()) as f64 / 1_000_000.0;
+                played.media_seconds += (out.media_end_us() - out.media_us()) as f64 / 1_000_000.0;
                 played
                     .left
                     .extend(out.data.iter().step_by(usize::from(channels)));
@@ -357,11 +336,17 @@ mod tests {
         let body = left
             .get(RATE as usize / 10..left.len().saturating_sub(RATE as usize / 10))
             .unwrap_or_default();
-        let rising = body.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
+        let rising = body
+            .windows(2)
+            .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+            .count();
         let hz = rising as f64 * f64::from(RATE) / body.len() as f64;
         assert!((hz - HZ).abs() < 5.0, "{what}: {hz} Hz");
+        const WINDOW: usize = RATE as usize / 200;
         let quietest = body
-            .chunks_exact(RATE as usize / 200)
+            .as_chunks::<WINDOW>()
+            .0
+            .iter()
             .map(|w| w.iter().fold(0.0f32, |peak, v| peak.max(v.abs())))
             .fold(f32::MAX, f32::min);
         assert!(quietest > 0.2, "{what}: a 5 ms stretch peaks at {quietest}");
