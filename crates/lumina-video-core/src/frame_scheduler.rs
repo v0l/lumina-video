@@ -328,9 +328,9 @@ impl FrameScheduler {
     fn between_player_paced_frames(&self, wall: Duration) -> bool {
         let paced = self.player_paced;
         paced
-            && self.period.is_some_and(|p| {
-                wall.saturating_sub(self.shown_at) < p * RECOVERY_FRAME_THRESHOLD
-            })
+            && self
+                .period
+                .is_some_and(|p| wall.saturating_sub(self.shown_at) < p * RECOVERY_FRAME_THRESHOLD)
     }
 
     fn enter_stall(&mut self) {
