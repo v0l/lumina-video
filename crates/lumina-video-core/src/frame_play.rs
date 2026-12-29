@@ -10,6 +10,17 @@ use crate::report::Report;
 const POLL: Duration = Duration::from_millis(5);
 
 #[cfg(target_os = "android")]
+fn wait() {
+    std::thread::sleep(POLL);
+}
+
+#[cfg(target_os = "ios")]
+fn wait() {
+    let until = objc2_foundation::NSDate::dateWithTimeIntervalSinceNow(POLL.as_secs_f64());
+    objc2_foundation::NSRunLoop::currentRunLoop().runUntilDate(&until);
+}
+
+#[cfg(target_os = "android")]
 fn prepare() -> Result<(), String> {
     crate::android_video::use_context_for_players()
 }
@@ -74,7 +85,7 @@ pub fn check(
                 player.set_audio_preference(next);
             }
         }
-        std::thread::sleep(POLL);
+        wait();
     }
     let error = match player.state() {
         crate::video::VideoState::Error(e) => Some(e.to_string()),
