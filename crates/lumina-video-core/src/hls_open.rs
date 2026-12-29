@@ -1,5 +1,18 @@
 const WANTED_HEIGHT: &str = "#height=";
 
+pub const PLAYLIST_PUBLISH_LATEST_TARGETS: f64 = 1.5;
+pub const PLAYLIST_RELOAD_WAIT_TARGETS: f64 = 1.0;
+
+pub fn stall_bound(target_duration_secs: Option<f64>) -> Option<std::time::Duration> {
+    target_duration_secs
+        .filter(|t| t.is_finite() && *t > 0.0)
+        .map(|t| {
+            std::time::Duration::from_secs_f64(
+                t * (PLAYLIST_PUBLISH_LATEST_TARGETS + PLAYLIST_RELOAD_WAIT_TARGETS),
+            )
+        })
+}
+
 pub fn with_wanted_height(url: &str, height: Option<u32>) -> String {
     let path = url.split(['?', '#']).next().unwrap_or("");
     let playlist = url.starts_with("http") && path.to_ascii_lowercase().ends_with(".m3u8");

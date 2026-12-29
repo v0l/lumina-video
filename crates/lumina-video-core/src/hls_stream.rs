@@ -20,6 +20,7 @@ use crate::media_info::{
     VariantControl,
 };
 use crate::network::{https_client, HttpClient, MAX_BODY_BYTES};
+use crate::media_info::variant_of_height;
 use crate::packet_player::{stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS};
 use crate::ranged_http::{
     data_within, request_within, CANCEL_POLL, MAX_CONSECUTIVE_READ_FAILURES, RETRY_PAUSE,
@@ -436,16 +437,6 @@ fn opening_variant(variants: &[Variant], opening: Opening) -> usize {
         Opening::Cheapest => by_rate.min_by_key(|(rate, _)| *rate),
     }
     .map_or(0, |(_, i)| i)
-}
-
-fn variant_of_height(variants: &[Variant], wanted: u32) -> Option<usize> {
-    let heights = variants
-        .iter()
-        .enumerate()
-        .map(|(i, v)| Some((v.height?, i)))
-        .collect::<Option<Vec<_>>>()?;
-    let at_least = heights.iter().filter(|(h, _)| *h >= wanted).min();
-    at_least.or_else(|| heights.iter().max()).map(|&(_, i)| i)
 }
 
 fn join_sequence(playlist: &MediaPlaylist) -> u64 {

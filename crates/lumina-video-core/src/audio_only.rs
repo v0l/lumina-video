@@ -14,6 +14,23 @@ pub const NO_AUDIO_DECODER: &str = "this build has no audio decoder for streams"
 ))]
 type Pipe = crate::frame_queue::AudioThread;
 
+pub fn set_null_audio(on: bool) {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    ))]
+    crate::audio_output::set_null_output(on);
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "android",
+        target_os = "windows",
+        all(target_os = "linux", feature = "device-audio")
+    )))]
+    let _ = on;
+}
+
 pub struct AudioOnly {
     #[cfg(all(
         ffmpeg_backend,

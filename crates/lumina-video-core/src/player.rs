@@ -495,6 +495,9 @@ impl CorePlayer {
             #[cfg(target_os = "android")]
             let result: Result<Box<dyn VideoDecoderBackend + Send>, VideoError> = {
                 use crate::android_video::AndroidVideoDecoder;
+                if let Err(e) = crate::android_video::use_context_for_players() {
+                    tracing::warn!("the player bridge has no context: {e}");
+                }
                 tracing::info!(
                     "Using Android ExoPlayer decoder for {}",
                     crate::media_info::redact_credentials(&url)
@@ -960,6 +963,19 @@ impl CorePlayer {
         self.variant_height = height;
     }
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    fn apply_wanted_height(&mut self) {
+        let Some(wanted) = self.variant_height else {
+            return;
+        };
+        let variants = self.media_info().variants;
+        let Some(i) = crate::media_info::variant_of_height(&variants, wanted) else {
+            return;
+        };
+        self.variant_height = None;
+        self.select_variant(Some(variants[i].index));
+    }
+
     #[cfg(all(
         ffmpeg_backend,
         any(
@@ -1037,6 +1053,8 @@ impl CorePlayer {
     /// Syncs metadata from the decode thread (dynamic values like lazy macOS AVPlayer metadata).
     pub fn sync_metadata_from_decode_thread(&mut self) {
         self.sync_speed();
+        #[cfg(any(target_os = "android", target_os = "ios"))]
+        self.apply_wanted_height();
         let Some(ref thread) = self.decode_thread else {
             return;
         };

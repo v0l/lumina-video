@@ -133,14 +133,14 @@ pub fn check(
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 pub fn check(
     source: &str,
     options: &CheckOptions,
     then: Option<OutputPreference>,
     _layer: Option<PresentedLayer>,
 ) -> Result<Report, String> {
-    crate::android_play::check(
+    crate::frame_play::check(
         source,
         options.probe.preference,
         then,
@@ -148,7 +148,7 @@ pub fn check(
     )
 }
 
-#[cfg(not(any(probe_backend, target_os = "android")))]
+#[cfg(not(any(probe_backend, target_os = "android", target_os = "ios")))]
 pub fn check(
     _source: &str,
     _options: &CheckOptions,

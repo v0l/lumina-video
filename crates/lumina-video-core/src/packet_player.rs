@@ -64,18 +64,7 @@ pub enum PacketEvent {
     Ended,
 }
 
-pub const PLAYLIST_PUBLISH_LATEST_TARGETS: f64 = 1.5;
-pub const PLAYLIST_RELOAD_WAIT_TARGETS: f64 = 1.0;
-
-pub fn stall_bound(target_duration_secs: Option<f64>) -> Option<Duration> {
-    target_duration_secs
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .map(|t| {
-            Duration::from_secs_f64(
-                t * (PLAYLIST_PUBLISH_LATEST_TARGETS + PLAYLIST_RELOAD_WAIT_TARGETS),
-            )
-        })
-}
+pub use crate::hls_open::{stall_bound, PLAYLIST_PUBLISH_LATEST_TARGETS, PLAYLIST_RELOAD_WAIT_TARGETS};
 
 #[derive(Debug, PartialEq)]
 pub enum StallVerdict {
