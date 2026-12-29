@@ -1046,6 +1046,10 @@ impl VideoFrame {
         Self { pts, frame }
     }
 
+    pub fn is_placeholder(&self) -> bool {
+        self.dimensions() == (1, 1)
+    }
+
     /// Returns the frame dimensions.
     pub fn dimensions(&self) -> (u32, u32) {
         self.frame.dimensions()

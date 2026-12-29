@@ -987,7 +987,7 @@ impl CorePlayer {
         self.scheduler.set_frame_period(self.frame_rate());
         let frame = self.scheduler.get_next_frame(&self.frame_queue);
         self.track_position(frame.as_deref());
-        frame
+        frame.filter(|f| !f.is_placeholder())
     }
 
     pub fn poll_new_frame(&mut self) -> Option<Arc<VideoFrame>> {
@@ -995,7 +995,7 @@ impl CorePlayer {
         self.scheduler.set_frame_period(self.frame_rate());
         let frame = self.scheduler.next_new_frame(&self.frame_queue);
         self.track_position(frame.as_deref());
-        frame
+        frame.filter(|f| !f.is_placeholder())
     }
 
     fn track_position(&mut self, frame: Option<&VideoFrame>) {
