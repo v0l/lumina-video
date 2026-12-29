@@ -517,6 +517,7 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         handler?.post {
             val p = player ?: return@post
             val builder = p.trackSelectionParameters.buildUpon()
+                .setForceHighestSupportedBitrate(bitrate > 0)
             if (bitrate <= 0) {
                 builder.setMaxVideoBitrate(Int.MAX_VALUE)
                     .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
