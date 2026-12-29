@@ -24,6 +24,8 @@ pub struct FrameScheduler {
     frames_since_recovery: u32,
     rate: f32,
     period: Option<Duration>,
+    shown_at: Duration,
+    player_paced: bool,
     awaiting_audio: Option<Duration>,
     pictureless: bool,
 }
@@ -44,6 +46,8 @@ impl FrameScheduler {
             frames_since_recovery: 0,
             rate: 1.0,
             period: None,
+            shown_at: Duration::ZERO,
+            player_paced: false,
             awaiting_audio: None,
             pictureless: false,
         }
@@ -51,6 +55,10 @@ impl FrameScheduler {
 
     pub fn set_pictureless(&mut self, pictureless: bool) {
         self.pictureless = pictureless;
+    }
+
+    pub fn set_player_paced(&mut self, on: bool) {
+        self.player_paced = on;
     }
 
     pub fn set_frame_period(&mut self, fps: Option<f32>) {
@@ -266,7 +274,9 @@ impl FrameScheduler {
             }
         }
         if queue.is_empty() {
-            self.enter_stall();
+            if !self.between_player_paced_frames(wall) {
+                self.enter_stall();
+            }
             return self.current_frame.clone();
         }
         self.stalled = false;
@@ -302,6 +312,7 @@ impl FrameScheduler {
         self.current_frame = Some(frame.clone());
         self.frame_serial += 1;
         self.stalled = false;
+        self.shown_at = wall;
         if let Some(device) = self.device() {
             self.sync_metrics.set_sync_externally_managed(
                 self.audio_handle
@@ -311,8 +322,15 @@ impl FrameScheduler {
             self.sync_metrics.record_frame(frame.pts, device.position);
         }
         self.track_recovery_frame();
-        let _ = wall;
         frame
+    }
+
+    fn between_player_paced_frames(&self, wall: Duration) -> bool {
+        let paced = self.player_paced;
+        paced
+            && self.period.is_some_and(|p| {
+                wall.saturating_sub(self.shown_at) < p * RECOVERY_FRAME_THRESHOLD
+            })
     }
 
     fn enter_stall(&mut self) {
@@ -430,6 +448,23 @@ mod tests {
             worst = worst.max(rig.clock().abs_diff(shown));
         }
         worst
+    }
+
+    #[test]
+    fn an_empty_queue_between_frames_a_platform_player_paces_is_not_an_underrun() {
+        let mut scheduler = FrameScheduler::new();
+        scheduler.set_player_paced(true);
+        scheduler.set_frame_period(Some(30.0));
+        scheduler.start_at(ms(0));
+        let queue = FrameQueue::with_default_capacity();
+        queue.push(frame(ms(0)));
+        scheduler.get_next_frame_at(&queue, ms(0));
+
+        scheduler.get_next_frame_at(&queue, ms(16));
+        assert_eq!(scheduler.sync_metrics().snapshot().underrun_count, 0);
+
+        scheduler.get_next_frame_at(&queue, ms(2_000));
+        assert_eq!(scheduler.sync_metrics().snapshot().underrun_count, 1);
     }
 
     #[test]

@@ -154,6 +154,13 @@ pub fn use_context_for_players() -> Result<(), String> {
     })
 }
 
+pub fn read_video_decoders() -> Result<String, String> {
+    with_bridge(|env, class, _| {
+        let out = env.call_static_method(class, "readVideoDecoders", "()Ljava/lang/String;", &[])?;
+        returned_text(env, out)
+    })
+}
+
 pub fn read_device_audio() -> Result<DeviceAudio, String> {
     let began = std::time::Instant::now();
     let payload = with_bridge(|env, class, context| {

@@ -525,16 +525,26 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     fun selectVariant(bitrate: Int, width: Int, height: Int) {
         handler?.post {
             val p = player ?: return@post
+            Log.i(TAG, "variant chosen: ${width}x$height at $bitrate bps")
             val builder = p.trackSelectionParameters.buildUpon()
-            if (bitrate <= 0) {
-                builder.setMaxVideoBitrate(Int.MAX_VALUE)
-                    .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
-            } else {
-                builder.setMaxVideoBitrate(bitrate)
-                    .setMaxVideoSize(
-                        if (width > 0) width else Int.MAX_VALUE,
-                        if (height > 0) height else Int.MAX_VALUE
-                    )
+                .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            if (bitrate > 0) {
+                val chosen = p.currentTracks.groups
+                    .filter { it.type == C.TRACK_TYPE_VIDEO }
+                    .flatMap { group -> (0 until group.length).map { group to it } }
+                    .filter { (group, i) -> group.isTrackSupported(i) }
+                    .minByOrNull { (group, i) ->
+                        val format = group.getTrackFormat(i)
+                        kotlin.math.abs(format.height - height) * 1_000_000_000L +
+                            kotlin.math.abs(format.bitrate - bitrate)
+                    }
+                if (chosen == null) {
+                    Log.w(TAG, "variant ${width}x$height: no such video track")
+                    return@post
+                }
+                builder.setOverrideForType(
+                    TrackSelectionOverride(chosen.first.mediaTrackGroup, listOf(chosen.second))
+                )
             }
             p.trackSelectionParameters = builder.build()
         }

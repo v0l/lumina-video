@@ -54,7 +54,7 @@ where
 
     let mut current_uri: Uri = url.parse().map_err(|_| HyperHttpError::Uri)?;
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let https = {
         HttpsConnectorBuilder::new()
             .with_webpki_roots()
@@ -63,7 +63,7 @@ where
             .build()
     };
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let https = {
         let builder = HttpsConnectorBuilder::new()
             .with_native_roots()
@@ -187,14 +187,14 @@ pub(crate) type HttpClient = Client<
 pub(crate) fn https_client() -> Result<HttpClient, HyperHttpError> {
     ensure_crypto_provider();
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let https = HttpsConnectorBuilder::new()
         .with_webpki_roots()
         .https_or_http()
         .enable_http1()
         .build();
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let https = HttpsConnectorBuilder::new()
         .with_native_roots()
         .map_err(|err| {

@@ -58,6 +58,30 @@ impl std::fmt::Display for GpuVideoError {
 
 impl std::error::Error for GpuVideoError {}
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Turn {
+    #[default]
+    None,
+    Clockwise,
+    Half,
+    CounterClockwise,
+}
+
+impl Turn {
+    pub fn from_clockwise_degrees(degrees: i32) -> Self {
+        match (degrees.rem_euclid(360) + 45) / 90 % 4 {
+            1 => Self::Clockwise,
+            2 => Self::Half,
+            3 => Self::CounterClockwise,
+            _ => Self::None,
+        }
+    }
+
+    pub fn swaps_sides(self) -> bool {
+        matches!(self, Self::Clockwise | Self::CounterClockwise)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorParams {
     pub full_range: bool,
@@ -65,6 +89,7 @@ pub struct ColorParams {
     pub bt2020: bool,
     pub tone: Option<crate::tonemap::ToneParams>,
     pub crop: [f32; 4],
+    pub turn: Turn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +108,7 @@ impl Default for ColorParams {
             bt2020: false,
             tone: None,
             crop: [1.0, 1.0, 0.0, 0.0],
+            turn: Turn::None,
         }
     }
 }
@@ -137,7 +163,7 @@ impl ColorParams {
             if self.full_range { 1.0f32 } else { 0.0 },
             if self.bt601 { 1.0f32 } else { 0.0 },
             if self.bt2020 { 1.0f32 } else { 0.0 },
-            0.0,
+            self.turn as u8 as f32,
             self.crop[0],
             self.crop[1],
             self.crop[2],
@@ -1545,10 +1571,16 @@ impl VideoRenderer {
             target_width,
             target_height,
         } = placement;
+        let turned = color.turn.swaps_sides();
+        let (width, height, aspect) = if turned {
+            (texture.height, texture.width, pixel_aspect.recip())
+        } else {
+            (texture.width, texture.height, pixel_aspect)
+        };
         let (rect, crop) = crate::media_info::place_video(
-            texture.width,
-            texture.height,
-            pixel_aspect,
+            width,
+            height,
+            aspect,
             target_width,
             target_height,
             mode,

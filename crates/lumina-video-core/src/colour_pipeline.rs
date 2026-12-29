@@ -215,6 +215,11 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::output_pipelines;
 
+#[cfg(not(target_os = "linux"))]
+pub fn output_pipelines(_dri_dir: &std::path::Path) -> Result<Vec<OutputPipeline>, String> {
+    Err("not read on this platform".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -291,6 +296,12 @@ mod tests {
         ] {
             assert!(pipeline.alters_signal(), "{stage}");
         }
+    }
+
+    #[test]
+    fn every_platform_answers_with_a_reason_when_there_is_nothing_to_read() {
+        let why = output_pipelines(std::path::Path::new("/nonexistent-dri")).err();
+        assert!(why.is_some_and(|w| !w.is_empty()));
     }
 
     #[test]

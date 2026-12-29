@@ -1,6 +1,16 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+pub fn variant_of_height(variants: &[Variant], wanted: u32) -> Option<usize> {
+    let heights = variants
+        .iter()
+        .enumerate()
+        .map(|(i, v)| Some((v.height?, i)))
+        .collect::<Option<Vec<_>>>()?;
+    let at_least = heights.iter().filter(|(h, _)| *h >= wanted).min();
+    at_least.or_else(|| heights.iter().max()).map(|&(_, i)| i)
+}
+
 const MAX_STORED_CUES: usize = 512;
 const MAX_STORED_SWITCHES: usize = MAX_STORED_CUES;
 

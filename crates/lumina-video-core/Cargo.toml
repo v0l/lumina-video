@@ -91,6 +91,7 @@ objc2-video-toolbox = { workspace = true }
 pollster = "0.4"
 profiling = { version = "1.0" }
 serde_json = "1"
+webpki-roots = { workspace = true }
 wgpu = { version = "30" }
 
 # Windows native Media Foundation decoder

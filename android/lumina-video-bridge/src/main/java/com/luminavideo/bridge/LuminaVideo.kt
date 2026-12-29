@@ -32,6 +32,7 @@ package com.luminavideo.bridge
 
 import android.app.Activity
 import android.content.Context
+import android.media.MediaCodecList
 import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -114,6 +115,15 @@ object LuminaVideo {
 
     @JvmStatic
     fun readAudio(context: Context): String = DeviceAudio.read(context)
+
+    @JvmStatic
+    fun readVideoDecoders(): String =
+        MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { !it.isEncoder }
+            .flatMap { it.supportedTypes.asList() }
+            .filter { it.startsWith("video/") }
+            .distinct()
+            .joinToString("\n")
 
     @JvmStatic
     fun readTracks(context: Context, url: String, timeoutMs: Long): String =

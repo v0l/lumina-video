@@ -856,6 +856,20 @@ fn decode_loop<D: VideoDecoderBackend>(
 // Audio decoding thread
 // ============================================================================
 
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+enum Spawn {
+    Device,
+    Prepared(Option<u32>),
+    Pulled(crate::pcm_pull::PcmPull),
+}
+
 /// An audio decode thread that decodes audio and sends samples to a channel.
 /// The actual audio playback happens on this thread to avoid Send/Sync issues.
 #[cfg(all(
@@ -955,7 +969,33 @@ impl AudioThread {
         passthrough: Option<crate::audio_passthrough::Bitstreaming>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     ) -> Option<Self> {
-        Self::spawn(url, video, media, caps, passthrough, buffer_policy, None)
+        Self::spawn(
+            url,
+            video,
+            media,
+            caps,
+            passthrough,
+            buffer_policy,
+            Spawn::Device,
+        )
+    }
+
+    pub fn pulled(
+        url: &str,
+        video: VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+        buffer_policy: crate::audio_buffer::AudioBufferPolicy,
+        pull: crate::pcm_pull::PcmPull,
+    ) -> Option<Self> {
+        Self::spawn(
+            url,
+            video,
+            media,
+            crate::audio_passthrough::AudioOutputCaps::default(),
+            None,
+            buffer_policy,
+            Spawn::Pulled(pull),
+        )
     }
 
     pub fn prepare(
@@ -973,7 +1013,7 @@ impl AudioThread {
             caps,
             None,
             buffer_policy,
-            Some((Arc::new(AtomicBool::new(false)), variant_height)),
+            Spawn::Prepared(variant_height),
         )
     }
 
@@ -1019,7 +1059,7 @@ impl AudioThread {
         caps: crate::audio_passthrough::AudioOutputCaps,
         passthrough: Option<crate::audio_passthrough::Bitstreaming>,
         buffer_policy: crate::audio_buffer::AudioBufferPolicy,
-        prepared: Option<(Arc<AtomicBool>, Option<u32>)>,
+        mode: Spawn,
     ) -> Option<Self> {
         let (command_tx, command_rx) = crossbeam_channel::unbounded();
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -1033,9 +1073,10 @@ impl AudioThread {
         let stop = Arc::clone(&stop_flag);
         let handle_clone = audio_handle.clone();
         let url_owned = url.to_string();
-        let (prepared, variant_height) = match prepared {
-            Some((ready, height)) => (Some(ready), Some(height)),
-            None => (None, None),
+        let (prepared, variant_height, pull) = match mode {
+            Spawn::Device => (None, None, None),
+            Spawn::Prepared(height) => (Some(Arc::new(AtomicBool::new(false))), Some(height), None),
+            Spawn::Pulled(pull) => (None, None, Some(pull)),
         };
         let thread_prepared = prepared.clone();
 
@@ -1081,6 +1122,7 @@ impl AudioThread {
                         caps: caps.clone(),
                         buffer_policy: buffer_policy.clone(),
                         prepared: thread_prepared.clone(),
+                        pull: pull.clone(),
                     },
                     PcmSpell {
                         resume,
@@ -1275,6 +1317,24 @@ impl AudioTransport for Box<dyn AudioTransport> {
 
     fn pause(&mut self) {
         (**self).pause()
+    }
+}
+
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl AudioTransport for crate::pcm_pull::PullOutput {
+    fn play(&mut self) {
+        self.set_playing(true)
+    }
+
+    fn pause(&mut self) {
+        self.set_playing(false)
     }
 }
 
@@ -1625,6 +1685,7 @@ struct PcmOutput {
     caps: crate::audio_passthrough::AudioOutputCaps,
     buffer_policy: crate::audio_buffer::AudioBufferPolicy,
     prepared: Option<Arc<AtomicBool>>,
+    pull: Option<crate::pcm_pull::PcmPull>,
 }
 
 #[cfg(all(
@@ -1686,13 +1747,16 @@ fn audio_thread_main(
         caps,
         buffer_policy,
         prepared,
+        pull,
     } = output;
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
 
     // Query device sample rate first so ring buffer capacity matches actual output rate
     let null_output = crate::audio_output::null_output();
-    let device_sample_rate = if null_output {
+    let device_sample_rate = if let Some(pull) = &pull {
+        pull.rate()
+    } else if null_output {
         crate::packet_audio::OUTPUT_RATE
     } else {
         match AudioPlayer::query_device_sample_rate() {
@@ -1728,7 +1792,9 @@ fn audio_thread_main(
         }
     };
 
-    let device_channels = if null_output {
+    let device_channels = if pull.is_some() {
+        crate::pcm_pull::CHANNELS
+    } else if null_output {
         crate::packet_audio::OUTPUT_CHANNELS
     } else {
         AudioPlayer::device_max_channels().unwrap_or(2)
@@ -1742,40 +1808,51 @@ fn audio_thread_main(
     let prefill = ring_config
         .prefill_samples
         .min(ring_config.capacity_samples / 2);
-    let channels = if null_output { 2 } else { channels };
-    let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) = if null_output
-    {
-        let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
-        handle.set_available(true);
-        handle.set_output_name(Some("null".to_string()));
-        let period = match buffer_policy.forced {
-            Some(crate::audio_buffer::BufferChoice::Fixed(frames)) => {
-                Duration::from_secs_f64(f64::from(frames) / f64::from(device_sample_rate))
-            }
-            _ => crate::packet_audio::NULL_OUTPUT_PERIOD,
-        };
-        let output = crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0, period);
-        (Box::new(output), producer, 2)
+    let channels = if pull.is_some() || null_output {
+        2
     } else {
-        match AudioPlayer::new_ring_buffer_with_channels(
-            ring_config,
-            Some(handle.clone()),
-            None,
-            channels,
-            &buffer_policy,
-        ) {
-            Ok((player, producer)) => {
-                let player_channels = player.channels();
-                (Box::new(player), producer, player_channels)
-            }
-            Err(e) => {
-                tracing::error!("Failed to create audio player: {}", e);
-                handle.update_status(|s| s.error = Some(e.clone()));
-                handle.set_available(false);
-                return;
-            }
-        }
+        channels
     };
+    let (mut player, producer, player_channels): (Box<dyn AudioTransport>, _, u16) =
+        if let Some(pull) = &pull {
+            let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
+            handle.set_available(true);
+            handle.set_output_name(Some("pull".to_string()));
+            let output = pull.connect(consumer, handle.clone());
+            (Box::new(output), producer, crate::pcm_pull::CHANNELS)
+        } else if null_output {
+            let (producer, consumer) = crate::audio_ring_buffer::audio_ring_buffer(ring_config);
+            handle.set_available(true);
+            handle.set_output_name(Some("null".to_string()));
+            let period = match buffer_policy.forced {
+                Some(crate::audio_buffer::BufferChoice::Fixed(frames)) => {
+                    Duration::from_secs_f64(f64::from(frames) / f64::from(device_sample_rate))
+                }
+                _ => crate::packet_audio::NULL_OUTPUT_PERIOD,
+            };
+            let output =
+                crate::packet_audio::NullOutput::spawn(consumer, handle.clone(), 1.0, period);
+            (Box::new(output), producer, 2)
+        } else {
+            match AudioPlayer::new_ring_buffer_with_channels(
+                ring_config,
+                Some(handle.clone()),
+                None,
+                channels,
+                &buffer_policy,
+            ) {
+                Ok((player, producer)) => {
+                    let player_channels = player.channels();
+                    (Box::new(player), producer, player_channels)
+                }
+                Err(e) => {
+                    tracing::error!("Failed to create audio player: {}", e);
+                    handle.update_status(|s| s.error = Some(e.clone()));
+                    handle.set_available(false);
+                    return;
+                }
+            }
+        };
     if player_channels != channels {
         AudioDecoder::set_output_channels(&mut decoder, player_channels);
     }
