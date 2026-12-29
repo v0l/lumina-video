@@ -114,7 +114,6 @@ fn compositor_outputs_json(unread: &mut Vec<String>) -> Value {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn colour_pipelines_json(unread: &mut Vec<String>) -> Value {
     match crate::colour_pipeline::output_pipelines(Path::new("/dev/dri")) {
         Ok(outputs) => outputs
@@ -136,12 +135,6 @@ fn colour_pipelines_json(unread: &mut Vec<String>) -> Value {
             Value::Null
         }
     }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn colour_pipelines_json(unread: &mut Vec<String>) -> Value {
-    unread.push("output colour pipelines: not read on this platform".into());
-    Value::Null
 }
 
 fn display_json(d: &ConnectedDisplay) -> Value {
