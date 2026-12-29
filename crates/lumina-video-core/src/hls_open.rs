@@ -24,6 +24,25 @@ pub fn with_wanted_height(url: &str, height: Option<u32>) -> String {
     }
 }
 
+const JOIN_AT: &str = "#from=";
+
+pub fn with_join(url: &str, sequence: Option<u64>) -> String {
+    match sequence {
+        Some(sequence) => format!("{url}{JOIN_AT}{sequence}"),
+        None => url.to_string(),
+    }
+}
+
+pub fn split_join(url: &str) -> (&str, Option<u64>) {
+    match url.rsplit_once(JOIN_AT) {
+        Some((url, sequence)) => match sequence.parse() {
+            Ok(sequence) => (url, Some(sequence)),
+            Err(_) => (url, None),
+        },
+        None => (url, None),
+    }
+}
+
 pub fn split_wanted_height(url: &str) -> (&str, Option<u32>) {
     match url.rsplit_once(WANTED_HEIGHT) {
         Some((url, height)) => match height.parse() {

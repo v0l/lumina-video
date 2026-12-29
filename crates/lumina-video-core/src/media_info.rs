@@ -202,6 +202,7 @@ pub struct HlsReport {
     pub stalls: u64,
     pub skipped: u64,
     pub discontinuities: u64,
+    pub joined: Option<u64>,
 }
 
 impl HlsReport {
@@ -214,6 +215,7 @@ impl HlsReport {
         self.stalls += other.stalls;
         self.skipped += other.skipped;
         self.discontinuities += other.discontinuities;
+        self.joined = self.joined.or(other.joined);
     }
 }
 

@@ -640,6 +640,15 @@ pub fn open_session(
     pin: &Pin,
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<Opened, String> {
+    open_session_announcing(url, pin, cancel, |_| {})
+}
+
+pub fn open_session_announcing(
+    url: &str,
+    pin: &Pin,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    demuxed: impl FnOnce(&crate::media_decoder::Demuxed),
+) -> Result<Opened, String> {
     let request = session_override(pin);
     let hardware_kept = request.is_none_or(|r| r.keeps(true));
     match pin {
@@ -648,10 +657,10 @@ pub fn open_session(
                 .into_iter()
                 .filter(|c| c.device.key() == *key)
                 .collect();
-            open_with(url, chosen, request, false, cancel)
+            open_with(url, chosen, request, false, cancel, demuxed)
         }
-        _ if hardware_kept => open_with(url, hardware_candidates(), request, true, cancel),
-        _ => open_with(url, Vec::new(), request, true, cancel),
+        _ if hardware_kept => open_with(url, hardware_candidates(), request, true, cancel, demuxed),
+        _ => open_with(url, Vec::new(), request, true, cancel, demuxed),
     }
 }
 
@@ -661,6 +670,7 @@ fn open_with(
     request: Option<crate::playback_plan::DecoderOverride>,
     software_fallback: bool,
     cancel: Arc<std::sync::atomic::AtomicBool>,
+    demuxed: impl FnOnce(&crate::media_decoder::Demuxed),
 ) -> Result<Opened, String> {
     let hardware_disabled = request.is_some_and(|r| !r.keeps(true));
     let attempts = Arc::new(Attempts::default());
@@ -669,11 +679,12 @@ fn open_with(
         .ok_or("no media backend is built, enable the ffmpeg feature")?;
     providers_with_override.decoder_override = request;
     let providers = Arc::new(providers_with_override);
-    let mut decoder = crate::media_decoder::MediaVideoDecoder::open_with_cancel(
+    let mut decoder = crate::media_decoder::MediaVideoDecoder::open_announcing(
         url,
         providers,
         hardware_disabled,
         cancel,
+        demuxed,
     )
     .map_err(|e| e.to_string())?;
     let info = crate::video::VideoDecoderBackend::decode_path(&decoder);

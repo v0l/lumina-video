@@ -10,7 +10,7 @@ use base64::Engine;
 use hyper::body::{Bytes, Incoming};
 use hyper::Uri;
 
-use crate::hls_open::split_wanted_height;
+use crate::hls_open::{split_join, split_wanted_height};
 use crate::hls_playlist::{
     parse, Init, MasterPlaylist, MediaPlaylist, Playlist, Rendition, Segment, SegmentKey,
     VariantEntry,
@@ -474,6 +474,7 @@ fn start_session(
     url: String,
     playlist: MediaPlaylist,
     control: Option<VariantControl>,
+    join: Option<u64>,
 ) -> Result<HlsSession, String> {
     readable(&playlist)?;
     let live = !playlist.ended;
@@ -481,11 +482,15 @@ fn start_session(
         return Err("the playlist has no segments".to_string());
     }
     let next = if live {
-        join_sequence(&playlist)
+        join.filter(|at| playlist.segments.iter().any(|s| s.sequence == *at))
+            .unwrap_or_else(|| join_sequence(&playlist))
     } else {
         playlist.segments.first().map_or(0, |s| s.sequence)
     };
-    http.counters.update(|r| r.fetched_by_lumina = true);
+    http.counters.update(|r| {
+        r.fetched_by_lumina = true;
+        r.joined = live.then_some(next);
+    });
     tracing::info!(
         "hls {}: lumina fetches {}, {} segments listed, target {:?}, starting at segment {next}",
         if live { "live" } else { "vod" },
@@ -526,6 +531,7 @@ pub fn route(
 ) -> Result<(HlsSession, Renditions), String> {
     let open_by = (Instant::now() + open_within, open_within);
     let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
+    let (url, join) = split_join(url);
     let (url, wanted_height) = split_wanted_height(url);
     let mut url = url.to_string();
     let mut playlist = fetch_playlist(&http, &url)?;
@@ -561,12 +567,12 @@ pub fn route(
     for rendition in renditions {
         let http = Http::new(deadline, open_by, Arc::clone(&cancel), counters.clone())?;
         let playlist = media_playlist_of(&http, &rendition.uri)?;
-        let session = start_session(http, rendition.uri.clone(), playlist, None)?;
+        let session = start_session(http, rendition.uri.clone(), playlist, None, join)?;
         audio.push((session, rendition));
     }
     let control =
         (variants.len() > 1).then(|| VariantControl::new(variants, variant, playlist.target));
-    let session = start_session(http, url, playlist, control)?;
+    let session = start_session(http, url, playlist, control, join)?;
     Ok((session, audio))
 }
 

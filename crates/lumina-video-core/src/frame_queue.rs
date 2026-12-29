@@ -888,7 +888,7 @@ pub struct AudioThread {
     stop_flag: Arc<AtomicBool>,
     /// Audio handle for volume/mute control (shared with UI)
     audio_handle: crate::audio::AudioHandle,
-    prepared: Option<Arc<AtomicBool>>,
+    ready: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1018,9 +1018,25 @@ impl AudioThread {
     }
 
     pub fn is_prepared(&self) -> bool {
-        self.prepared
-            .as_ref()
-            .is_some_and(|ready| ready.load(Ordering::Acquire))
+        self.ready.load(Ordering::Acquire)
+    }
+
+    pub fn wait_until_audible(&self, cancel: &AtomicBool) {
+        let deadline = std::time::Instant::now() + crate::media_backend::REQUEST_DEADLINE;
+        while !(self.is_prepared()
+            || self.is_finished()
+            || !self.audio_handle.volume_applies()
+            || cancel.load(Ordering::Acquire))
+        {
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    "no sound buffered within {:?}: starting the picture without it",
+                    crate::media_backend::REQUEST_DEADLINE
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1073,15 +1089,16 @@ impl AudioThread {
         let stop = Arc::clone(&stop_flag);
         let handle_clone = audio_handle.clone();
         let url_owned = url.to_string();
-        let (prepared, variant_height, pull) = match mode {
-            Spawn::Device => (None, None, None),
-            Spawn::Prepared(height) => (Some(Arc::new(AtomicBool::new(false))), Some(height), None),
-            Spawn::Pulled(pull) => (None, None, Some(pull)),
+        let (variant_height, pull) = match mode {
+            Spawn::Device => (None, None),
+            Spawn::Prepared(height) => (Some(height), None),
+            Spawn::Pulled(pull) => (None, Some(pull)),
         };
-        let thread_prepared = prepared.clone();
+        let ready = Arc::new(AtomicBool::new(false));
+        let thread_ready = Arc::clone(&ready);
 
         let handle = thread::spawn(move || {
-            let url_owned = match variant_height {
+            let mut url_owned = match variant_height {
                 Some(height) => crate::hls_open::with_wanted_height(&url_owned, height),
                 None => url_owned,
             };
@@ -1121,7 +1138,7 @@ impl AudioThread {
                     PcmOutput {
                         caps: caps.clone(),
                         buffer_policy: buffer_policy.clone(),
-                        prepared: thread_prepared.clone(),
+                        ready: Arc::clone(&thread_ready),
                         pull: pull.clone(),
                     },
                     PcmSpell {
@@ -1134,6 +1151,7 @@ impl AudioThread {
                     return;
                 }
                 from = back;
+                url_owned = crate::hls_open::split_join(&url_owned).0.to_string();
             }
         });
 
@@ -1142,7 +1160,7 @@ impl AudioThread {
             command_tx,
             stop_flag,
             audio_handle,
-            prepared,
+            ready,
         })
     }
 
@@ -1684,7 +1702,7 @@ struct PcmSpell<'a> {
 struct PcmOutput {
     caps: crate::audio_passthrough::AudioOutputCaps,
     buffer_policy: crate::audio_buffer::AudioBufferPolicy,
-    prepared: Option<Arc<AtomicBool>>,
+    ready: Arc<AtomicBool>,
     pull: Option<crate::pcm_pull::PcmPull>,
 }
 
@@ -1746,12 +1764,13 @@ fn audio_thread_main(
     let PcmOutput {
         caps,
         buffer_policy,
-        prepared,
+        ready,
         pull,
     } = output;
     use crate::audio::AudioPlayer;
     use crate::audio_ring_buffer::RingBufferConfig;
 
+    let opening = std::time::Instant::now();
     // Query device sample rate first so ring buffer capacity matches actual output rate
     let null_output = crate::audio_output::null_output();
     let device_sample_rate = if let Some(pull) = &pull {
@@ -1856,6 +1875,10 @@ fn audio_thread_main(
     if player_channels != channels {
         AudioDecoder::set_output_channels(&mut decoder, player_channels);
     }
+    tracing::info!(
+        "start stage audio decoder and device open: {} ms",
+        opening.elapsed().as_millis()
+    );
 
     // Finalize stream PTS offset now that we have audio metadata
     // (video start time was set by video_player before audio thread started)
@@ -1895,10 +1918,15 @@ fn audio_thread_main(
         }
     }
 
-    if let Some(ready) = &prepared {
+    if resume.is_none() {
+        let filling = std::time::Instant::now();
         decode_prefill(&mut decoder, &mut feed, &handle, &stop_flag, prefill);
-        ready.store(true, Ordering::Release);
+        tracing::info!(
+            "start stage audio first buffer: {} ms",
+            filling.elapsed().as_millis()
+        );
     }
+    ready.store(true, Ordering::Release);
 
     let mut track = resume
         .and_then(|r| r.track)

@@ -157,6 +157,10 @@ impl RingFeed {
                 .filter(|lead| !lead.is_zero());
             match lead {
                 Some(lead) => {
+                    tracing::info!(
+                        "audio starts {} ms after the picture: playing silence until then",
+                        lead.as_millis()
+                    );
                     let frames = (lead.as_secs_f64() * f64::from(self.rate)).round() as usize;
                     self.lead_remaining = frames * self.channels;
                     self.handle.set_audio_lead(lead);

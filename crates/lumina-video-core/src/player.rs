@@ -74,6 +74,50 @@ pub(crate) fn audio_selection_route(
         target_os = "windows"
     )
 ))]
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+struct AudioPlan {
+    pull: Option<crate::pcm_pull::PcmPull>,
+    caps: crate::audio_passthrough::AudioOutputCaps,
+    bitstreaming: Option<crate::audio_passthrough::Bitstreaming>,
+    policy: crate::audio_buffer::AudioBufferPolicy,
+}
+
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl AudioPlan {
+    fn spawn(
+        &self,
+        url: &str,
+        timeline: crate::frame_queue::VideoTimeline,
+        media: Option<crate::media_info::MediaInfoHandle>,
+    ) -> Option<AudioThread> {
+        match self.pull.clone() {
+            Some(pull) => AudioThread::pulled(url, timeline, media, self.policy.clone(), pull),
+            None => AudioThread::on_timeline(
+                url,
+                timeline,
+                media,
+                self.caps.clone(),
+                self.bitstreaming.clone(),
+                self.policy.clone(),
+            ),
+        }
+    }
+}
+
 fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
     to.set_volume(from.volume());
     to.set_muted(from.is_muted());
@@ -157,6 +201,17 @@ pub struct CorePlayer {
         )
     ))]
     audio_pull: Option<crate::pcm_pull::PcmPull>,
+    #[cfg(all(
+        ffmpeg_backend,
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    early_audio: Arc<Mutex<Option<AudioThread>>>,
+    #[allow(dead_code)]
+    audio_settings_changed: bool,
     audio_output: crate::audio_passthrough::AudioOutputCaps,
     audio_preference: crate::audio_policy::OutputPreference,
     audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy,
@@ -235,6 +290,16 @@ impl CorePlayer {
                 )
             ))]
             audio_pull: None,
+            #[cfg(all(
+                ffmpeg_backend,
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            ))]
+            early_audio: Arc::default(),
+            audio_settings_changed: false,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
@@ -308,6 +373,16 @@ impl CorePlayer {
                 )
             ))]
             audio_pull: None,
+            #[cfg(all(
+                ffmpeg_backend,
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            ))]
+            early_audio: Arc::default(),
+            audio_settings_changed: false,
             audio_output: crate::audio_passthrough::AudioOutputCaps::default(),
             audio_preference: Default::default(),
             audio_buffer_policy: crate::audio_buffer::AudioBufferPolicy::from_environment(),
@@ -341,18 +416,22 @@ impl CorePlayer {
         )
     ))]
     pub fn set_audio_pull(&mut self, pull: crate::pcm_pull::PcmPull) {
+        self.audio_settings_changed = true;
         self.audio_pull = Some(pull);
     }
 
     pub fn set_audio_output(&mut self, caps: crate::audio_passthrough::AudioOutputCaps) {
+        self.audio_settings_changed = true;
         self.audio_output = caps;
     }
 
     pub fn set_audio_buffer_policy(&mut self, policy: crate::audio_buffer::AudioBufferPolicy) {
+        self.audio_settings_changed = true;
         self.audio_buffer_policy = policy;
     }
 
     pub fn set_bitstream_output(&mut self, output: crate::audio_passthrough::BitstreamOutput) {
+        self.audio_settings_changed = true;
         self.bitstream_output = Some(output);
     }
 
@@ -389,29 +468,19 @@ impl CorePlayer {
         if self.audio_thread.is_some() {
             return true;
         }
-        let start_time = self.metadata.as_ref().and_then(|m| m.start_time);
-        let url = self.audio_url();
-        let timeline = crate::frame_queue::VideoTimeline {
-            start_time,
-            origin: self.timeline_origin,
-        };
-        let audio_thread = match self.audio_pull.clone() {
-            Some(pull) => AudioThread::pulled(
-                &url,
-                timeline,
-                self.media_info.clone(),
-                self.audio_buffer_policy.clone(),
-                pull,
-            ),
-            None => AudioThread::on_timeline(
-                &url,
-                timeline,
-                self.media_info.clone(),
-                self.audio_output.clone(),
-                self.bitstreaming(),
-                self.audio_buffer_policy.clone(),
-            ),
-        };
+        let early = self
+            .early_audio
+            .lock()
+            .take()
+            .filter(|_| !self.audio_settings_changed);
+        let audio_thread = early.or_else(|| {
+            let timeline = crate::frame_queue::VideoTimeline {
+                start_time: self.metadata.as_ref().and_then(|m| m.start_time),
+                origin: self.timeline_origin,
+            };
+            self.audio_plan()
+                .spawn(&self.audio_url(), timeline, self.media_info.clone())
+        });
         let Some(audio_thread) = audio_thread else {
             return false;
         };
@@ -420,6 +489,23 @@ impl CorePlayer {
         self.scheduler.set_audio_handle(self.audio_handle.clone());
         self.audio_thread = Some(audio_thread);
         true
+    }
+
+    #[cfg(all(
+        ffmpeg_backend,
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    fn audio_plan(&self) -> AudioPlan {
+        AudioPlan {
+            pull: self.audio_pull.clone(),
+            caps: self.audio_output.clone(),
+            bitstreaming: self.bitstreaming(),
+            policy: self.audio_buffer_policy.clone(),
+        }
     }
 
     #[cfg(not(all(
@@ -455,6 +541,17 @@ impl CorePlayer {
         let opened_url = Arc::clone(&self.opened_url);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (&variant_height, &opened_url);
+        #[cfg(all(
+            ffmpeg_backend,
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos"
+            )
+        ))]
+        let early_audio = (!self.audio_attached_by_caller).then(|| {
+            self.audio_settings_changed = false;
+            (self.audio_plan(), Arc::clone(&self.early_audio))
+        });
         let init_cancel = Arc::clone(&self.init_cancel);
         let decode_pin = self.decode_pin.clone();
         let decode_attempts = Arc::clone(&self.decode_attempts);
@@ -532,13 +629,64 @@ impl CorePlayer {
                 );
                 let url = crate::hls_open::with_wanted_height(&url, variant_height);
                 *opened_url.lock() = Some(url.clone());
-                match crate::decode_open::open_session(&url, &decode_pin, Arc::clone(&init_cancel))
-                {
+                let demuxed = |_video: &crate::media_decoder::Demuxed| {
+                    #[cfg(all(
+                        ffmpeg_backend,
+                        any(
+                            all(target_os = "linux", feature = "device-audio"),
+                            target_os = "macos"
+                        )
+                    ))]
+                    if let Some((plan, slot)) = early_audio
+                        .as_ref()
+                        .filter(|_| !_video.media.snapshot().audio_tracks.is_empty())
+                    {
+                        let timeline = crate::frame_queue::VideoTimeline {
+                            start_time: None,
+                            origin: Some(_video.origin),
+                        };
+                        *slot.lock() = plan.spawn(
+                            &crate::hls_open::with_join(&url, _video.joined),
+                            timeline,
+                            Some(_video.media.clone()),
+                        );
+                    }
+                };
+                match crate::decode_open::open_session_announcing(
+                    &url,
+                    &decode_pin,
+                    Arc::clone(&init_cancel),
+                    demuxed,
+                ) {
                     Ok(opened) => {
+                        #[cfg(all(
+                            ffmpeg_backend,
+                            any(
+                                all(target_os = "linux", feature = "device-audio"),
+                                target_os = "macos"
+                            )
+                        ))]
+                        if let Some((_, slot)) = &early_audio {
+                            if let Some(audio) = slot.lock().as_ref() {
+                                audio.wait_until_audible(&init_cancel);
+                            }
+                        }
                         *decode_attempts.lock() = Some(opened.attempts);
                         Ok(Box::new(opened.decoder) as Box<dyn VideoDecoderBackend + Send>)
                     }
-                    Err(e) => Err(VideoError::DecoderInit(e)),
+                    Err(e) => {
+                        #[cfg(all(
+                            ffmpeg_backend,
+                            any(
+                                all(target_os = "linux", feature = "device-audio"),
+                                target_os = "macos"
+                            )
+                        ))]
+                        if let Some((_, slot)) = &early_audio {
+                            slot.lock().take();
+                        }
+                        Err(VideoError::DecoderInit(e))
+                    }
                 }
             };
 
@@ -1346,6 +1494,7 @@ impl CorePlayer {
     }
 
     pub fn set_audio_preference(&mut self, preference: crate::audio_policy::OutputPreference) {
+        self.audio_settings_changed = true;
         self.audio_preference = preference;
         if let Some(ref decode_thread) = self.decode_thread {
             decode_thread.set_audio_preference(preference);
