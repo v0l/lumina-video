@@ -516,8 +516,10 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     fun selectVariant(bitrate: Int, width: Int, height: Int) {
         handler?.post {
             val p = player ?: return@post
+            Log.i(TAG, "variant chosen: ${width}x$height at $bitrate bps")
             val builder = p.trackSelectionParameters.buildUpon()
                 .setForceHighestSupportedBitrate(bitrate > 0)
+                .clearViewportSizeConstraints()
             if (bitrate <= 0) {
                 builder.setMaxVideoBitrate(Int.MAX_VALUE)
                     .setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
