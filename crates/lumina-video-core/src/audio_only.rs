@@ -123,6 +123,103 @@ impl AudioOnly {
     }
 }
 
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+pub(crate) struct Pictureless {
+    metadata: crate::video::VideoMetadata,
+    origin: Option<Duration>,
+    media: crate::media_info::MediaInfoHandle,
+}
+
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl Pictureless {
+    pub(crate) fn probe(
+        url: &str,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Option<Pictureless> {
+        use crate::media_backend::{DemuxerProvider, StreamKind};
+        let demuxer = crate::ffmpeg_media::FfmpegDemuxerProvider
+            .open_adaptive(url, cancel)
+            .ok()?;
+        let info = demuxer.info();
+        if info.best(StreamKind::Video).is_some() {
+            return None;
+        }
+        let audio = info.best(StreamKind::Audio)?;
+        let media = crate::media_info::MediaInfoHandle::new();
+        let (live, seek_refused) = (demuxer.is_live(), !demuxer.can_seek());
+        media.update(|m| {
+            m.live = live;
+            m.seek_refused = seek_refused;
+        });
+        Some(Pictureless {
+            metadata: crate::video::VideoMetadata {
+                width: 0,
+                height: 0,
+                duration: info.duration,
+                frame_rate: 0.0,
+                codec: audio.codec.clone(),
+                pixel_aspect_ratio: 1.0,
+                start_time: None,
+            },
+            origin: Some(info.origin()),
+            media,
+        })
+    }
+}
+
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+impl crate::video::VideoDecoderBackend for Pictureless {
+    fn open(url: &str) -> Result<Self, crate::video::VideoError> {
+        Self::probe(url, Default::default()).ok_or_else(|| {
+            crate::video::VideoError::OpenFailed("not an audio only source".to_string())
+        })
+    }
+
+    fn decode_next(
+        &mut self,
+    ) -> Result<Option<crate::video::VideoFrame>, crate::video::VideoError> {
+        std::thread::sleep(Duration::from_millis(10));
+        Ok(None)
+    }
+
+    fn seek(&mut self, _position: Duration) -> Result<(), crate::video::VideoError> {
+        Ok(())
+    }
+
+    fn metadata(&self) -> &crate::video::VideoMetadata {
+        &self.metadata
+    }
+
+    fn media_info(&self) -> Option<crate::media_info::MediaInfoHandle> {
+        Some(self.media.clone())
+    }
+
+    fn timeline_origin(&self) -> Option<Duration> {
+        self.origin
+    }
+}
+
 pub fn codec_id(tag: &str) -> String {
     let t = tag.to_lowercase();
     if t.contains("layer 2") || t.contains("mp2") {

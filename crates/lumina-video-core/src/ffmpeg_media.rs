@@ -95,6 +95,9 @@ fn stream_info(stream: &ffmpeg::Stream<'_>) -> StreamInfo {
     let params = stream.parameters();
     let disposition = stream.disposition();
     let kind = match params.medium() {
+        _ if disposition.contains(ffmpeg::format::stream::Disposition::ATTACHED_PIC) => {
+            StreamKind::Other
+        }
         ffmpeg::media::Type::Video => StreamKind::Video,
         ffmpeg::media::Type::Audio => StreamKind::Audio,
         ffmpeg::media::Type::Subtitle => StreamKind::Subtitle,

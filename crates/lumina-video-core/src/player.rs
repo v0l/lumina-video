@@ -409,6 +409,15 @@ impl CorePlayer {
         let _ = (deliver_frames, audio_preference);
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = (&init_cancel, &decode_pin, &decode_attempts);
+        #[cfg(all(
+            ffmpeg_backend,
+            any(
+                all(target_os = "linux", feature = "device-audio"),
+                target_os = "macos",
+                target_os = "windows"
+            )
+        ))]
+        let pictureless_cancel = Arc::clone(&init_cancel);
         let (sender, promise) = Promise::new();
         self.init_promise = Some(promise);
 
@@ -531,6 +540,20 @@ impl CorePlayer {
                 ))
             };
 
+            #[cfg(all(
+                ffmpeg_backend,
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            ))]
+            let result = result.or_else(|e| {
+                crate::audio_only::Pictureless::probe(&url, pictureless_cancel)
+                    .map(|d| Box::new(d) as Box<dyn VideoDecoderBackend + Send>)
+                    .ok_or(e)
+            });
+
             sender.send(result);
         });
 
@@ -573,6 +596,7 @@ impl CorePlayer {
                 self.decode_path_handle = decoder.decode_path_handle();
                 self.stream_colour = decoder.stream_colour();
                 self.metadata = Some(metadata.clone());
+                self.scheduler.set_pictureless(self.is_pictureless());
 
                 let uses_native_audio = decoder.handles_audio_internally();
 
@@ -654,6 +678,14 @@ impl CorePlayer {
                 true
             }
         }
+    }
+
+    pub fn is_pictureless(&self) -> bool {
+        !cfg!(target_os = "android")
+            && self
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m.width == 0 && m.height == 0 && m.frame_rate == 0.0)
     }
 
     /// Returns whether the player has completed initialization.
@@ -769,6 +801,10 @@ impl CorePlayer {
         if let Some(ref thread) = self.decode_thread {
             thread.seek(position);
             self.scheduler.seek(position);
+            if self.is_pictureless() {
+                self.audio_handle.update_status(|s| s.ended = false);
+                self.audio_handle.set_audio_stalled(false);
+            }
 
             #[cfg(all(
                 ffmpeg_backend,
@@ -987,6 +1023,9 @@ impl CorePlayer {
 
     /// Returns true if the frame queue has reached end-of-stream.
     pub fn is_eos(&self) -> bool {
+        if self.is_pictureless() {
+            return self.audio_handle.status().ended && self.audio_handle.is_audio_stalled();
+        }
         self.frame_queue.is_eos()
     }
 
@@ -1047,6 +1086,9 @@ impl CorePlayer {
 
     /// Returns the current buffering percentage (0-100).
     pub fn buffering_percent(&self) -> i32 {
+        if self.is_pictureless() {
+            return 100;
+        }
         if let Some(ref thread) = self.decode_thread {
             thread.buffering_percent()
         } else {

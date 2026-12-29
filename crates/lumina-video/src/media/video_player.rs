@@ -746,6 +746,10 @@ impl VideoPlayer {
             self.try_get_preview_frame();
         }
 
+        if self.core.is_pictureless() && !self.core.is_eos() && !self.position().is_zero() {
+            self.loop_seek_pending = false;
+        }
+
         // Check for end of stream
         if self.core.is_eos() && self.core.is_queue_empty() {
             if self.loop_playback && !self.loop_seek_pending {
@@ -774,7 +778,12 @@ impl VideoPlayer {
                 self.render_loading(ui, rect);
             }
             _ => {
-                self.render(ui, rect);
+                if self.core.is_pictureless() {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(30, 30, 30));
+                } else {
+                    self.render(ui, rect);
+                }
 
                 // Show buffering overlay only when playing AND buffering < 100%
                 // Don't show when paused/ready - let user see the preview frame

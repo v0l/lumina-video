@@ -25,6 +25,7 @@ pub struct FrameScheduler {
     rate: f32,
     period: Option<Duration>,
     awaiting_audio: Option<Duration>,
+    pictureless: bool,
 }
 
 impl FrameScheduler {
@@ -44,7 +45,12 @@ impl FrameScheduler {
             rate: 1.0,
             period: None,
             awaiting_audio: None,
+            pictureless: false,
         }
+    }
+
+    pub fn set_pictureless(&mut self, pictureless: bool) {
+        self.pictureless = pictureless;
     }
 
     pub fn set_frame_period(&mut self, fps: Option<f32>) {
@@ -107,6 +113,9 @@ impl FrameScheduler {
             self.clock.anchor_at_first_frame(wall, frame.pts);
             self.open_audio();
         }
+        if self.pictureless {
+            self.open_audio();
+        }
     }
 
     fn open_audio(&self) {
@@ -149,6 +158,9 @@ impl FrameScheduler {
             audio.reset_samples_played();
             audio.clear_audio_base_pts();
             audio.set_picture_position(Duration::ZERO);
+            if self.playback_requested && audio.is_available() && self.pictureless {
+                audio.start_playback_epoch();
+            }
             if self.playback_requested && audio.is_available() && self.current_frame.is_some() {
                 audio.start_playback_epoch();
             }
@@ -213,6 +225,17 @@ impl FrameScheduler {
         queue: &FrameQueue,
         wall: Duration,
     ) -> Option<Arc<VideoFrame>> {
+        if self.pictureless {
+            if self.playback_requested {
+                self.open_audio();
+                let device = self.device();
+                if device.is_some() {
+                    self.awaiting_audio = None;
+                }
+                self.clock.observe(wall, device);
+            }
+            return None;
+        }
         if self.current_frame.is_none() {
             let frame = queue.pop()?;
             if self.playback_requested {
