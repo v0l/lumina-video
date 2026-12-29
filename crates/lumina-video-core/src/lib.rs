@@ -68,6 +68,11 @@ pub mod dolby_vision_route;
     any(target_os = "linux", target_os = "macos", target_os = "windows")
 ))]
 pub mod ffmpeg_media;
+#[cfg(all(
+    ffmpeg_backend,
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod time_stretch;
 #[cfg(target_os = "linux")]
 pub mod gpu_memory;
 #[cfg(not(target_arch = "wasm32"))]

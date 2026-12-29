@@ -261,12 +261,10 @@ impl RingFeed {
         self.producer.end_stream();
     }
 
-    pub fn set_speed(&self, speed: f32) -> u32 {
-        let rate = (self.rate as f32 / speed).round().max(1.0) as u32;
+    pub fn set_speed(&self, speed: f32) {
         if !self.producer.queue_rate(speed) {
             self.handle.set_speed(speed);
         }
-        rate
     }
 
     pub fn pending_samples(&self) -> usize {
@@ -412,10 +410,10 @@ mod tests {
     }
 
     #[test]
-    fn a_speed_change_returns_the_decoder_rate_and_moves_the_clock_at_the_boundary() {
+    fn a_speed_change_moves_the_clock_at_the_boundary() {
         let f = feed();
-        assert_eq!(f.set_speed(2.0), 24_000);
-        assert_eq!(f.set_speed(0.5), 96_000);
+        f.set_speed(2.0);
+        f.set_speed(0.5);
     }
 
     #[test]

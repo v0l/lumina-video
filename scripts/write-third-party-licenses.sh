@@ -44,7 +44,7 @@ Third party licences shipped with lumina-video binaries
 
 FFmpeg $version
 ---------------
-The FFmpeg libraries in this archive (libavcodec, libavformat, libavutil,
+The FFmpeg libraries in this archive (libavcodec, libavformat, libavutil,libavfilter,
 libswresample, libswscale) are licensed under the GNU Lesser General Public
 License, version 2.1 or later. The full text is in COPYING.LGPLv2.1 next to
 this file. They were built without --enable-gpl, --enable-nonfree and

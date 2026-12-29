@@ -1150,7 +1150,7 @@ mod tests {
             Ok(Receive::NeedInput)
         }
         fn flush(&mut self) {}
-        fn set_output_rate(&mut self, _r: u32) {}
+        fn set_tempo(&mut self, _speed: f32) {}
         fn set_output_channels(&mut self, _c: u16) {}
     }
 
@@ -1219,7 +1219,7 @@ mod tests {
                 }))
             }
             fn flush(&mut self) {}
-            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_tempo(&mut self, _speed: f32) {}
             fn set_output_channels(&mut self, _c: u16) {}
         }
         struct Null;
@@ -1520,7 +1520,7 @@ mod tests {
                 })
             }
             fn flush(&mut self) {}
-            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_tempo(&mut self, _speed: f32) {}
             fn set_output_channels(&mut self, _c: u16) {}
         }
         let blocks = Arc::new(Mutex::new(VecDeque::from([0])));
@@ -1586,7 +1586,7 @@ mod tests {
                 })
             }
             fn flush(&mut self) {}
-            fn set_output_rate(&mut self, _r: u32) {}
+            fn set_tempo(&mut self, _speed: f32) {}
             fn set_output_channels(&mut self, _c: u16) {}
         }
         let handle = AudioHandle::new();

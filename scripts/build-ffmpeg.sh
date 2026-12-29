@@ -75,9 +75,10 @@ configure_args=(
     --disable-programs
     --disable-doc
     --disable-avdevice
-    --disable-avfilter
+    --enable-avfilter
     --disable-postproc
     --disable-everything
+    --enable-filter=atempo,abuffer,abuffersink
     --enable-swresample
     --enable-swscale
     --enable-pic

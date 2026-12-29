@@ -95,7 +95,7 @@ impl Shared {
 enum Job {
     Packet { packet: Packet, epoch: u64 },
     Flush,
-    Rate(u32),
+    Tempo(f32),
     Finish { epoch: u64 },
 }
 
@@ -118,7 +118,7 @@ fn decode_loop(
                 shared.packets_in_flight.fetch_sub(1, Ordering::AcqRel);
             }
             Job::Flush => decoder.flush(),
-            Job::Rate(rate) => decoder.set_output_rate(rate),
+            Job::Tempo(speed) => decoder.set_tempo(speed),
             Job::Finish { epoch } => {
                 if epoch == shared.epoch() {
                     decoder.drain();
@@ -378,8 +378,8 @@ impl PacketAudio {
     }
 
     pub fn set_speed(&mut self, speed: f32) {
-        let rate = self.shared.decoded().feed.set_speed(speed);
-        self.send(Job::Rate(rate));
+        self.shared.decoded().feed.set_speed(speed);
+        self.send(Job::Tempo(speed));
     }
 
     pub fn position(&self) -> Duration {
@@ -609,7 +609,7 @@ mod tests {
         fn flush(&mut self) {
             *self.flushes.lock().unwrap() += 1;
         }
-        fn set_output_rate(&mut self, _sample_rate: u32) {}
+        fn set_tempo(&mut self, _speed: f32) {}
         fn set_output_channels(&mut self, _channels: u16) {}
     }
 
@@ -672,7 +672,7 @@ mod tests {
             Ok(Receive::NeedInput)
         }
         fn flush(&mut self) {}
-        fn set_output_rate(&mut self, _sample_rate: u32) {}
+        fn set_tempo(&mut self, _speed: f32) {}
         fn set_output_channels(&mut self, _channels: u16) {}
     }
 
@@ -754,7 +754,7 @@ mod tests {
                 })
             }
             fn flush(&mut self) {}
-            fn set_output_rate(&mut self, _sample_rate: u32) {}
+            fn set_tempo(&mut self, _speed: f32) {}
             fn set_output_channels(&mut self, _channels: u16) {}
         }
         for n in 0..4u64 {
@@ -819,7 +819,7 @@ mod tests {
                 })
             }
             fn flush(&mut self) {}
-            fn set_output_rate(&mut self, _sample_rate: u32) {}
+            fn set_tempo(&mut self, _speed: f32) {}
             fn set_output_channels(&mut self, _channels: u16) {}
         }
         let mut a = PacketAudio::new(
@@ -852,7 +852,7 @@ mod tests {
                 Err(MediaError::Decode("bad frame".into()))
             }
             fn flush(&mut self) {}
-            fn set_output_rate(&mut self, _sample_rate: u32) {}
+            fn set_tempo(&mut self, _speed: f32) {}
             fn set_output_channels(&mut self, _channels: u16) {}
         }
         let (producer, _consumer) = audio_ring_buffer(PacketAudio::ring_config());

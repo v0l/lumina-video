@@ -9,6 +9,7 @@ use ffmpeg_next::ffi;
 use ffmpeg_next::Rescale;
 
 use crate::audio::{AudioSamples, SampleRun};
+use crate::time_stretch::TimeStretch;
 use crate::media_backend::{
     ticks_to_duration, AudioDecode, AudioDecoderProvider, AudioOutput, ChapterInfo, ContainerInfo,
     DecodedVideo, DecoderOptions, Demuxer, DemuxerProvider, MediaError, MediaProviders,
@@ -1654,6 +1655,7 @@ impl AudioDecoderProvider for FfmpegAudioProvider {
             time_base: stream.time_base,
             next_pts: None,
             run: None,
+            stretch: TimeStretch::new(),
         }))
     }
 }
@@ -1669,9 +1671,10 @@ struct FfmpegAudioDecode {
     time_base: (i32, i32),
     next_pts: Option<i64>,
     run: Option<SampleRun>,
+    stretch: TimeStretch,
 }
 
-// SAFETY: the decoder and resampler are owned by this value alone and are only used
+// SAFETY: the decoder, resampler and filter graph are owned by this value alone and are only used
 // through &mut self, so moving it to another thread cannot alias them.
 unsafe impl Send for FfmpegAudioDecode {}
 
@@ -1710,6 +1713,20 @@ impl FfmpegAudioDecode {
 }
 
 impl FfmpegAudioDecode {
+    fn receive_resampled(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
+        let mut frame = ffmpeg::frame::Audio::empty();
+        match self.decoder.receive_frame(&mut frame) {
+            Ok(()) => self.resample(frame).map(Receive::Item),
+            Err(ffmpeg::Error::Eof) => Ok(self
+                .flush_resampler_tail()
+                .map_or(Receive::Finished, Receive::Item)),
+            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
+                Ok(Receive::NeedInput)
+            }
+            Err(e) => Err(MediaError::Decode(format!("decode: {e}"))),
+        }
+    }
+
     fn flush_resampler_tail(&mut self) -> Option<AudioSamples> {
         let mut resampler = self.resampler.take()?;
         let layout = self.output_layout();
@@ -1761,9 +1778,44 @@ impl AudioDecode for FfmpegAudioDecode {
     }
 
     fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError> {
-        let mut frame = ffmpeg::frame::Audio::empty();
-        match self.decoder.receive_frame(&mut frame) {
-            Ok(()) => {
+        loop {
+            if let Some(samples) = self.stretch.pop() {
+                return Ok(Receive::Item(samples));
+            }
+            match self.receive_resampled()? {
+                Receive::Item(samples) => self.stretch.push(samples)?,
+                Receive::NeedInput => return Ok(Receive::NeedInput),
+                Receive::Finished => {
+                    self.stretch.finish();
+                    return Ok(self
+                        .stretch
+                        .pop()
+                        .map_or(Receive::Finished, Receive::Item));
+                }
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        self.decoder.flush();
+        self.resampler = None;
+        self.next_pts = None;
+        self.run = None;
+        self.stretch.flush();
+    }
+
+    fn set_tempo(&mut self, speed: f32) {
+        self.stretch.set_tempo(speed);
+    }
+
+    fn set_output_channels(&mut self, channels: u16) {
+        self.output.channels = supported_output_channels(channels);
+        self.resampler = None;
+    }
+}
+
+impl FfmpegAudioDecode {
+    fn resample(&mut self, mut frame: ffmpeg::frame::Audio) -> Result<AudioSamples, MediaError> {
                 self.ensure_resampler(&frame)?;
                 let layout = self.output_layout();
                 let input = frame_layout_for(&frame);
@@ -1817,39 +1869,12 @@ impl AudioDecode for FfmpegAudioDecode {
                     (data.len() / channels) as u64,
                     self.output.sample_rate,
                 );
-                Ok(Receive::Item(AudioSamples {
+                Ok(AudioSamples {
                     data,
                     sample_rate: self.output.sample_rate,
                     channels: self.output.channels,
                     pts,
-                }))
-            }
-            Err(ffmpeg::Error::Eof) => match self.flush_resampler_tail() {
-                Some(tail) => Ok(Receive::Item(tail)),
-                None => Ok(Receive::Finished),
-            },
-            Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
-                Ok(Receive::NeedInput)
-            }
-            Err(e) => Err(MediaError::Decode(format!("decode: {e}"))),
-        }
-    }
-
-    fn flush(&mut self) {
-        self.decoder.flush();
-        self.resampler = None;
-        self.next_pts = None;
-        self.run = None;
-    }
-
-    fn set_output_rate(&mut self, sample_rate: u32) {
-        self.output.sample_rate = sample_rate.max(1);
-        self.resampler = None;
-    }
-
-    fn set_output_channels(&mut self, channels: u16) {
-        self.output.channels = supported_output_channels(channels);
-        self.resampler = None;
+                })
     }
 }
 

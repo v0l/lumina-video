@@ -1429,6 +1429,7 @@ pub struct MediaAudioDecoder {
     stream: StreamInfo,
     audio_streams: Vec<usize>,
     output: AudioOutput,
+    tempo: f32,
     origin: Duration,
     relative: bool,
     eof_sent: bool,
@@ -1496,6 +1497,7 @@ impl MediaAudioDecoder {
             stream,
             audio_streams: tracks,
             output,
+            tempo: 1.0,
             origin: info.origin(),
             relative,
             eof_sent: false,
@@ -1530,9 +1532,9 @@ impl MediaAudioDecoder {
         self.demuxer.info().duration
     }
 
-    pub fn set_output_rate(&mut self, sample_rate: u32) {
-        self.output.sample_rate = sample_rate.max(1);
-        self.decoder.set_output_rate(sample_rate);
+    pub fn set_tempo(&mut self, speed: f32) {
+        self.tempo = speed;
+        self.decoder.set_tempo(speed);
     }
 
     pub fn set_output_channels(&mut self, channels: u16) {
@@ -1556,7 +1558,8 @@ impl MediaAudioDecoder {
             .audio
             .supports(&stream)
             .map_err(MediaError::Unsupported)?;
-        let decoder = self.providers.audio.open(&stream, self.output)?;
+        let mut decoder = self.providers.audio.open(&stream, self.output)?;
+        decoder.set_tempo(self.tempo);
         self.demuxer.set_active_streams(&[index])?;
         self.decoder = decoder;
         self.stream = stream;
@@ -2308,7 +2311,7 @@ mod tests {
         fn flush(&mut self) {
             self.0 = None;
         }
-        fn set_output_rate(&mut self, _: u32) {}
+        fn set_tempo(&mut self, _: f32) {}
         fn set_output_channels(&mut self, _: u16) {}
     }
 

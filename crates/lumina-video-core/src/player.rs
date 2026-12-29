@@ -482,6 +482,7 @@ impl CorePlayer {
             return false;
         };
         transfer_gain(&self.audio_handle, &audio_thread.handle());
+        audio_thread.set_speed(self.speed);
         self.audio_handle = audio_thread.handle();
         self.scheduler.set_audio_handle(self.audio_handle.clone());
         self.audio_thread = Some(audio_thread);

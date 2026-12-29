@@ -33,7 +33,8 @@ modules:
       - >-
         ./configure --prefix=/app --disable-gpl --disable-nonfree --disable-version3
         --enable-shared --disable-static --disable-programs --disable-doc
-        --disable-avdevice --disable-avfilter --disable-postproc --disable-everything
+        --disable-avdevice --enable-avfilter --disable-postproc --disable-everything
+        --enable-filter=atempo,abuffer,abuffersink
         --enable-protocol=file,http,https,tcp,tls,crypto,hls
         --enable-demuxer=mov,matroska,mpegts,hls,dash,ogg,flv,mp3,aac,wav,flac,avi,ac3,eac3,webvtt,srt,ass
         --enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,mpeg4,mpeg2video,aac,aac_latm,mp3,mp3float,mp2,mp2float,opus,vorbis,flac,pcm_s16le,pcm_s24le,pcm_f32le,ac3,eac3,mov_text,subrip,webvtt,ass,ssa,srt,dvdsub,pgssub

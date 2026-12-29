@@ -1255,7 +1255,7 @@ trait AudioSource {
     fn seek(&mut self, position: Duration) -> Result<(), String>;
     fn select_track(&mut self, track: u32) -> Result<(), String>;
     fn describe(&self) -> crate::audio_decoder::AudioMetadata;
-    fn set_output_rate(&mut self, sample_rate: u32);
+    fn set_tempo(&mut self, speed: f32);
     fn set_output_channels(&mut self, channels: u16);
 }
 
@@ -1280,8 +1280,8 @@ impl AudioSource for AudioDecoder {
         self.metadata().clone()
     }
 
-    fn set_output_rate(&mut self, sample_rate: u32) {
-        AudioDecoder::set_output_rate(self, sample_rate)
+    fn set_tempo(&mut self, speed: f32) {
+        AudioDecoder::set_tempo(self, speed)
     }
 
     fn set_output_channels(&mut self, channels: u16) {
@@ -1583,7 +1583,8 @@ fn process_audio_command<P: AudioTransport, D: AudioSource>(
             CommandResult::Seeking
         }
         DecodeCommand::SetSpeed(speed) => {
-            decoder.set_output_rate(feed.set_speed(speed));
+            feed.set_speed(speed);
+            decoder.set_tempo(speed);
             CommandResult::Continue(None)
         }
     }
@@ -2124,7 +2125,7 @@ mod tests {
 
         struct FakeSource {
             seeks: Vec<Duration>,
-            rates: Vec<u32>,
+            tempos: Vec<f32>,
             channels: Vec<u16>,
             reject_tracks: bool,
             while_selecting: Option<Box<dyn FnMut()>>,
@@ -2134,7 +2135,7 @@ mod tests {
             fn new() -> Self {
                 Self {
                     seeks: Vec::new(),
-                    rates: Vec::new(),
+                    tempos: Vec::new(),
                     channels: Vec::new(),
                     reject_tracks: false,
                     while_selecting: None,
@@ -2170,8 +2171,8 @@ mod tests {
                 }
             }
 
-            fn set_output_rate(&mut self, sample_rate: u32) {
-                self.rates.push(sample_rate);
+            fn set_tempo(&mut self, speed: f32) {
+                self.tempos.push(speed);
             }
 
             fn set_output_channels(&mut self, channels: u16) {
@@ -2365,7 +2366,7 @@ mod tests {
             rig.start_at(Duration::ZERO);
             rig.write_seconds(0.25);
             rig.send(DecodeCommand::SetSpeed(2.0));
-            assert_eq!(rig.source.rates, vec![RATE / 2]);
+            assert_eq!(rig.source.tempos, vec![2.0]);
             rig.write_seconds(0.25);
             rig.play_seconds(0.25);
             assert_eq!(rig.handle.speed(), 1.0);
