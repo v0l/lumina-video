@@ -81,6 +81,7 @@ pub mod hls_stream;
 pub mod media_backend;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod media_clock;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod media_decoder;
 pub mod media_info;
 pub mod media_names;
@@ -183,6 +184,7 @@ pub mod network;
     )
 ))]
 pub mod pcm_pull;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod player;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod sync_metrics;
