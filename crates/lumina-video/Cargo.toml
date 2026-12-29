@@ -137,14 +137,15 @@ windows = { version = "0.58", features = [
 ], optional = true }
 rodio = { version = "0.23", default-features = false, features = ["playback", "symphonia-all"], optional = true }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+egui-winit = { workspace = true }
+
 # Native-only dependencies (not available on wasm32)
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # Threading (wasm32 uses single-threaded model, std::thread unavailable)
 parking_lot = { workspace = true }
 crossbeam-channel = "0.5"
 crossbeam = "0.8.4"
-# egui-winit has clipboard support which depends on arboard (not wasm32 compatible)
-egui-winit = { workspace = true }
 # Async promises with tokio backend
 poll-promise = { workspace = true }
 # HTTP streaming - browser uses native fetch APIs instead
