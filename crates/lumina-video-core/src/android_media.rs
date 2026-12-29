@@ -272,7 +272,10 @@ mod tests {
     fn the_bridge_loads_the_library_this_code_was_built_into() {
         for (path, name) in [
             ("/data/app/x/lib/arm64/libagentbench.so", Some("agentbench")),
-            ("/data/app/x/base.apk!/lib/x86_64/libmy_app.so", Some("my_app")),
+            (
+                "/data/app/x/base.apk!/lib/x86_64/libmy_app.so",
+                Some("my_app"),
+            ),
             ("libapp.so", Some("app")),
             ("/system/bin/app_process64", None),
             ("/data/lib.so", None),
