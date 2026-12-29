@@ -24,7 +24,6 @@ hwmedia = { git = "https://github.com/v0l/hwmedia", rev = "39c88301a486bbf07d28a
 
 # Android native decoder + zero-copy
 [target.'cfg(target_os = "android")'.dependencies]
-android-activity = { version = "0.6", features = ["game-activity"] }
 ash = { version = "0.38" }
 cpal = { workspace = true }
 jni = { workspace = true }

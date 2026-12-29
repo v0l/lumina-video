@@ -3132,7 +3132,6 @@ name = "lumina-video-core"
 version = "0.2.2"
 dependencies = [
  "aes",
- "android-activity",
  "ash",
  "base64",
  "block2 0.6.2",
