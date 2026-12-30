@@ -1422,8 +1422,8 @@ pub fn first_sound(
         target_os = "windows"
     )
 ))]
-fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
-    crate::audio_output::set_null_output(null_audio);
+fn play_audio_only(source: &str, options: &CheckOptions) -> Value {
+    crate::audio_output::set_null_output(options.null_audio);
     let media = crate::media_info::MediaInfoHandle::new();
     let Some(thread) = crate::frame_queue::AudioThread::on_timeline(
         &url_of(source),
@@ -1440,14 +1440,23 @@ fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
     };
     let handle = thread.handle();
     handle.enable_playback_epoch();
+    if let Some(speed) = options.speed {
+        thread.set_speed(speed);
+    }
     thread.play();
-    let limit = Duration::from_secs_f64(seconds);
+    let limit = Duration::from_secs_f64(options.seconds);
+    let mut tap = handle.audio_tap(TAP_CAPACITY_FRAMES);
+    let mut window = Vec::new();
+    let mut meter = SpeedMeter::default();
     let started = Instant::now();
     while started.elapsed() < limit && !thread.exited() {
         std::thread::sleep(Duration::from_millis(5));
+        let info = tap.read_latest(TAP_WINDOW_FRAMES, &mut window);
+        meter.observe(handle.position(), &window, info);
     }
     let status = handle.status();
     json!({
+        "speed": meter.report(options.speed),
         "error": status.error,
         "stream_end": status.stream_end.map(|e| format!("{e:?}")),
         "ended": status.ended,
@@ -1467,12 +1476,72 @@ fn play_audio_only(source: &str, seconds: f64, null_audio: bool) -> Value {
         target_os = "windows"
     )
 )))]
-fn play_audio_only(_source: &str, _seconds: f64, _null_audio: bool) -> Value {
+fn play_audio_only(_source: &str, _options: &CheckOptions) -> Value {
     json!({ "error": "audio playback needs the ffmpeg and device-audio features" })
 }
 
 const TAP_WINDOW_FRAMES: usize = 2048;
 const TAP_CAPACITY_FRAMES: usize = TAP_WINDOW_FRAMES * 4;
+
+const SPEED_SETTLE: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct SpeedMeter {
+    first: Option<(Instant, Duration)>,
+    from: Option<(Instant, Duration)>,
+    to: Option<(Instant, Duration)>,
+    pitch_hz: Option<f64>,
+}
+
+impl SpeedMeter {
+    fn observe(&mut self, position: Duration, window: &[f32], info: crate::audio_tap::TapInfo) {
+        let now = Instant::now();
+        if position.is_zero() {
+            return;
+        }
+        if self.to.is_some_and(|(_, last)| last == position) {
+            return;
+        }
+        let first = *self.first.get_or_insert((now, position));
+        if now.duration_since(first.0) >= SPEED_SETTLE {
+            self.from.get_or_insert((now, position));
+        }
+        self.to = Some((now, position));
+        if let Some(hz) = tone_hz(window, info.channels, info.sample_rate) {
+            self.pitch_hz = Some(hz);
+        }
+    }
+
+    fn report(&self, requested: Option<f32>) -> Value {
+        let measured = self.from.zip(self.to).and_then(|(from, to)| {
+            let wall = to.0.duration_since(from.0).as_secs_f64();
+            (wall > 0.0).then(|| to.1.saturating_sub(from.1).as_secs_f64() / wall)
+        });
+        json!({
+            "requested": requested.unwrap_or(1.0),
+            "measured": measured,
+            "pitch_hz": self.pitch_hz,
+        })
+    }
+}
+
+fn tone_hz(window: &[f32], channels: u16, rate: u32) -> Option<f64> {
+    let left: Vec<f32> = window
+        .iter()
+        .step_by(usize::from(channels.max(1)))
+        .copied()
+        .collect();
+    let crossings: Vec<f64> = left
+        .windows(2)
+        .enumerate()
+        .filter_map(|(i, pair)| match *pair {
+            [a, b] if a <= 0.0 && b > 0.0 => Some(i as f64 + f64::from(a / (a - b))),
+            _ => None,
+        })
+        .collect();
+    let span = crossings.last()? - crossings.first()?;
+    (span > 0.0).then(|| (crossings.len() - 1) as f64 * f64::from(rate) / span)
+}
 
 fn hls_json(report: Option<crate::media_info::HlsReport>) -> Value {
     report.map_or(Value::Null, |r| {
@@ -1552,7 +1621,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let probed = probe_source(source, &probe_options)?;
     let planned = negotiate(&probed.inputs, &[]);
     if probed.inputs.video.is_none() {
-        let audio = play_audio_only(source, options.seconds, options.null_audio);
+        let audio = play_audio_only(source, options);
         return Ok(Report {
             json: json!({
                 "source": redact_credentials(source),
@@ -1699,6 +1768,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     let mut tap = player.audio_tap(TAP_CAPACITY_FRAMES);
     let mut tap_window = Vec::new();
     let mut tap_info = crate::audio_tap::TapInfo::default();
+    let mut speed_meter = SpeedMeter::default();
+    if let Some(speed) = options.speed {
+        player.set_speed(speed);
+    }
     let mut pause_state = PauseWalk::new(options.pause_for);
     let mut switch_state = SwitchWalk::new(options.switch_audio.clone());
     let mut rebuffers = Rebuffers::new(player.frame_rate());
@@ -1717,6 +1790,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         if latest.sample_rate != 0 {
             tap_info = latest;
         }
+        speed_meter.observe(player.position(), &tap_window, tap_info);
         if Instant::now() > deadline {
             failure = Some("deadline passed before the clip ended".into());
             break;
@@ -1912,6 +1986,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "out_of_sync_frames": sync.out_of_sync_count,
                 "samples": sync.sample_count,
             },
+            "speed": speed_meter.report(options.speed),
             "audio": {
                 "null_output": options.null_audio,
                 "largest_callback_ms": handle.largest_callback().as_secs_f64() * 1000.0,

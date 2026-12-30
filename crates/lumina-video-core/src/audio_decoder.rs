@@ -153,8 +153,8 @@ mod imp {
                 .map_err(|e| AudioError::SeekFailed(e.to_string()))
         }
 
-        pub fn set_output_rate(&mut self, sample_rate: u32) {
-            self.inner.set_output_rate(sample_rate);
+        pub fn set_tempo(&mut self, speed: f32) {
+            self.inner.set_tempo(speed);
         }
 
         pub fn hls(&self) -> Option<crate::media_info::HlsCounters> {

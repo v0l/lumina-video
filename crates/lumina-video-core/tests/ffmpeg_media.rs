@@ -565,25 +565,64 @@ fn the_decoder_only_sees_the_provider_traits() {
 }
 
 #[test]
-fn audio_resampling_follows_the_requested_rate_for_speed() {
+fn a_tone_played_at_another_speed_keeps_its_frequency() {
+    if !common::ffmpeg_available() {
+        return;
+    }
+    let dir = common::scratch_dir("ffmpeg-speed-pitch");
+    std::fs::create_dir_all(&dir).expect("dir");
+    let src = dir.join("tone.flac");
+    let status = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+        ])
+        .arg("sine=frequency=440:sample_rate=48000:duration=4")
+        .args(["-c:a", "flac"])
+        .arg(&src)
+        .status()
+        .expect("run ffmpeg");
+    assert!(status.success());
+    let mut a = AudioDecoder::new(src.to_str().unwrap(), 48_000).expect("audio open");
+    a.set_tempo(2.0);
+    let mut left = Vec::new();
+    while let Some(s) = a.decode_next().unwrap() {
+        left.extend(s.data.iter().step_by(2).copied());
+    }
+    let rising = left
+        .windows(2)
+        .filter(|w| w[0] <= 0.0 && w[1] > 0.0)
+        .count();
+    let played_seconds = left.len() as f64 / 48_000.0;
+    let hz = rising as f64 / played_seconds;
+    assert!((hz - 440.0).abs() < 5.0, "2x plays at {hz} Hz");
+}
+
+#[test]
+fn audio_length_follows_the_requested_speed() {
     if !common::ffmpeg_available() {
         return;
     }
     let dir = common::scratch_dir("ffmpeg-speed");
     let mkv = common::rich_mkv(&dir);
-    let count = |rate: u32| -> usize {
+    let count = |speed: f32| -> usize {
         let mut a = AudioDecoder::new(mkv.to_str().unwrap(), 48_000).expect("audio open");
-        a.set_output_rate(rate);
+        a.set_tempo(speed);
         let mut total = 0usize;
         while let Some(s) = a.decode_next().unwrap() {
-            assert_eq!(s.sample_rate, rate);
+            assert_eq!(s.sample_rate, (48_000.0 / speed).round() as u32);
             total += s.data.len() / 2;
         }
         total
     };
-    let normal = count(48_000);
-    let double = count(24_000);
-    let half = count(96_000);
+    let normal = count(1.0);
+    let double = count(2.0);
+    let half = count(0.5);
     let ratio = |a: usize, b: usize| a as f64 / b as f64;
     assert!(
         (ratio(double, normal) - 0.5).abs() < 0.03,

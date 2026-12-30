@@ -48,6 +48,7 @@ pub struct CheckOptions {
     pub switch_audio: Option<AudioSwitch>,
     pub rewind_after: Option<f64>,
     pub rewind_to: Option<f64>,
+    pub speed: Option<f32>,
 }
 
 pub struct Report {

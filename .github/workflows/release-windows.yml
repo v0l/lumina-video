@@ -75,7 +75,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target\release\lumina-video-demo.exe dist\
-          Copy-Item ffmpeg-lgpl\bin\*.dll dist\ -Exclude 'avdevice-*.dll','avfilter-*.dll'
+          Copy-Item ffmpeg-lgpl\bin\*.dll dist\ -Exclude 'avdevice-*.dll'
           Copy-Item LICENSE-MIT, LICENSE-APACHE dist\
           Copy-Item ffmpeg-lgpl\COPYING.LGPLv2.1 dist\
           Copy-Item ffmpeg-lgpl\CONFIGURE_LINE.txt, ffmpeg-lgpl\SOURCE_URL.txt dist\

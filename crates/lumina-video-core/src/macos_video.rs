@@ -65,8 +65,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, ProtocolObject};
 use objc2::MainThreadMarker;
 use objc2_av_foundation::{
-    AVMediaTypeVideo, AVPlayer, AVPlayerItem, AVPlayerItemOutput, AVPlayerItemOutputPullDelegate,
-    AVPlayerItemStatus, AVPlayerItemVideoOutput,
+    AVAudioTimePitchAlgorithmSpectral, AVMediaTypeVideo, AVPlayer, AVPlayerItem,
+    AVPlayerItemOutput, AVPlayerItemOutputPullDelegate, AVPlayerItemStatus,
+    AVPlayerItemVideoOutput,
 };
 use objc2_core_media::{CMTime, CMTimeFlags};
 use objc2_core_video::{
@@ -523,6 +524,11 @@ impl MacOSVideoDecoder {
 
         // Create AVPlayerItem
         let player_item = unsafe { AVPlayerItem::playerItemWithURL(&ns_url, mtm) };
+        unsafe {
+            if let Some(algorithm) = AVAudioTimePitchAlgorithmSpectral {
+                player_item.setAudioTimePitchAlgorithm(algorithm);
+            }
+        }
 
         // Create video output with BGRA settings + IOSurface/Metal compatibility
         let output_settings = Self::create_output_settings();

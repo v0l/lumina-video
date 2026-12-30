@@ -11,9 +11,9 @@ the repository.
 
 | Platform | Libraries | How they are linked |
 |----------|-----------|---------------------|
-| Linux x86_64 (tarball, .deb, .rpm, Flatpak) | `libavcodec`, `libavformat`, `libavutil`, `libswresample`, `libswscale` (shared) | dynamic, found through `$ORIGIN/lib` |
+| Linux x86_64 (tarball, .deb, .rpm, Flatpak) | `libavcodec`, `libavformat`, `libavutil`, `libavfilter`, `libswresample`, `libswscale` (shared) | dynamic, found through `$ORIGIN/lib` |
 | macOS (app bundle) | the same libraries as `.dylib` in `Contents/Frameworks` | dynamic, `@executable_path/../Frameworks` |
-| Windows (zip) | `avcodec`, `avformat`, `avutil`, `swresample`, `swscale` DLLs next to the executable | dynamic |
+| Windows (zip) | `avcodec`, `avformat`, `avutil`, `avfilter`, `swresample`, `swscale` DLLs next to the executable | dynamic |
 
 Android and iOS builds do not contain FFmpeg.
 
@@ -59,7 +59,7 @@ The script needs the build tools and libraries that `.github/workflows/ci.yml` i
 dav1d, libxml2 and GnuTLS among them).
 
 A distro FFmpeg also works for development (it needs the libavformat, libavcodec,
-libswresample, libswscale and libavutil development packages). Distro builds are often
+libswresample, libswscale, libavfilter and libavutil development packages). Distro builds are often
 GPL builds. Binaries you distribute that link such a build are your own licensing
 decision; the release archives from this repository never do.
 

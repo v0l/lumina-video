@@ -373,7 +373,7 @@ pub trait AudioDecode: Send {
     fn drain(&mut self);
     fn receive(&mut self) -> Result<Receive<AudioSamples>, MediaError>;
     fn flush(&mut self);
-    fn set_output_rate(&mut self, sample_rate: u32);
+    fn set_tempo(&mut self, speed: f32);
     fn set_output_channels(&mut self, channels: u16);
 }
 

@@ -105,7 +105,7 @@ Run the desktop demo with `cargo run -p lumina-video-demo`. With CMake 4, set `C
 ```bash
 # Debian and Ubuntu
 sudo apt install libavcodec-dev libavformat-dev libavutil-dev libswscale-dev \
-    libswresample-dev libclang-dev libasound2-dev libpipewire-0.3-dev pkg-config cmake
+    libswresample-dev libavfilter-dev libclang-dev libasound2-dev libpipewire-0.3-dev pkg-config cmake
 
 # Fedora (unverified)
 sudo dnf install ffmpeg-free-devel clang-devel alsa-lib-devel pipewire-devel cmake

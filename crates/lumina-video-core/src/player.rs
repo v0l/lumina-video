@@ -485,6 +485,7 @@ impl CorePlayer {
             return false;
         };
         transfer_gain(&self.audio_handle, &audio_thread.handle());
+        audio_thread.set_speed(self.speed);
         self.audio_handle = audio_thread.handle();
         self.scheduler.set_audio_handle(self.audio_handle.clone());
         self.audio_thread = Some(audio_thread);
@@ -1475,6 +1476,17 @@ impl CorePlayer {
         let accepted = thread.accepted_speed();
         if accepted != self.speed && self.scheduler.set_rate(accepted) {
             self.speed = accepted;
+            #[cfg(all(
+                ffmpeg_backend,
+                any(
+                    all(target_os = "linux", feature = "device-audio"),
+                    target_os = "macos",
+                    target_os = "windows"
+                )
+            ))]
+            if let Some(ref audio_thread) = self.audio_thread {
+                audio_thread.set_speed(accepted);
+            }
         }
     }
 
