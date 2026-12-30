@@ -737,6 +737,9 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
 
         let position_ms = position.as_millis() as i64;
 
+        const STATE_BUFFERING: i32 = 2;
+        self.state.lock().playback_state = STATE_BUFFERING;
+
         env.call_method(&self.bridge, "seek", "(J)V", &[JValue::Long(position_ms)])
             .map_err(|e| VideoError::SeekFailed(format!("Seek failed: {}", e)))?;
 
@@ -755,7 +758,7 @@ impl VideoDecoderBackend for AndroidVideoDecoder {
             .call_method(&self.bridge, "isAudioOnly", "()Z", &[])
             .and_then(|v| v.z())
             .ok()?;
-        if !audio_only {
+        if !audio_only && self.deliver_frames {
             return None;
         }
         let position_ms = env

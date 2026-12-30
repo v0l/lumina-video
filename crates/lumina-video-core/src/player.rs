@@ -1061,7 +1061,7 @@ impl CorePlayer {
 
     /// Sets the state (used by the egui layer for EOS/loop handling).
     pub fn set_state(&mut self, state: VideoState) {
-        if self.pictureless && matches!(state, VideoState::Ended) {
+        if matches!(state, VideoState::Ended) {
             self.pause();
         }
         self.state = state;
@@ -1629,6 +1629,18 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         false
+    }
+
+    #[test]
+    fn the_clock_stops_when_playback_ends() {
+        let mut player =
+            CorePlayer::with_decoder("fake://", Box::new(FakeDecoder::new(None, None)));
+        player.play();
+        assert!(player.is_playback_requested());
+        player.set_state(VideoState::Ended);
+        assert!(!player.is_playback_requested());
+        assert!(!player.is_playing());
+        assert!(matches!(player.state(), VideoState::Ended));
     }
 
     #[test]

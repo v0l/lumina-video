@@ -636,8 +636,7 @@ fn decode_loop<D: VideoDecoderBackend>(
                 } else {
                     // Placeholder frame, keep trying
                     preview_attempts += 1;
-                    if preview_attempts >= max_preview_attempts {
-                        tracing::debug!("Max preview attempts reached, using placeholder");
+                    if preview_attempts >= max_preview_attempts || decoder.duration().is_some() {
                         let _ = frame_queue.try_push(frame);
                         break;
                     }
@@ -2602,6 +2601,77 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    struct PlaceholderFake {
+        meta: crate::video::VideoMetadata,
+        produced: Arc<std::sync::atomic::AtomicU32>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl VideoDecoderBackend for PlaceholderFake {
+        fn open(_url: &str) -> Result<Self, VideoError> {
+            Err(VideoError::Generic("unused".into()))
+        }
+
+        fn decode_next(&mut self) -> Result<Option<VideoFrame>, VideoError> {
+            if self.produced.fetch_add(1, Ordering::SeqCst) >= 4 {
+                self.stop.store(true, Ordering::Release);
+            }
+            let plane = Plane {
+                data: vec![0],
+                stride: 1,
+            };
+            let cpu = CpuFrame::new(PixelFormat::Yuv420p, 1, 1, vec![plane]);
+            Ok(Some(VideoFrame::new(Duration::ZERO, DecodedFrame::Cpu(cpu))))
+        }
+
+        fn seek(&mut self, _p: Duration) -> Result<(), VideoError> {
+            Ok(())
+        }
+
+        fn metadata(&self) -> &VideoMetadata {
+            &self.meta
+        }
+    }
+
+    #[test]
+    fn placeholder_frames_do_not_hold_back_a_known_length() {
+        let produced = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let fake = PlaceholderFake {
+            meta: decode_fake(0).meta,
+            produced: Arc::clone(&produced),
+            stop: Arc::clone(&stop),
+        };
+        let duration = Arc::new(Mutex::new(None));
+        let (_tx, rx) = crossbeam_channel::unbounded();
+        let watched = Arc::clone(&duration);
+        let stop_watch = Arc::clone(&stop);
+        let watcher = std::thread::spawn(move || {
+            for _ in 0..2000 {
+                std::thread::sleep(Duration::from_millis(5));
+                if watched.lock().is_some() {
+                    break;
+                }
+            }
+            stop_watch.store(true, Ordering::Release);
+        });
+        decode_loop(
+            fake,
+            Arc::new(FrameQueue::new(4)),
+            rx,
+            stop,
+            Arc::clone(&duration),
+            Arc::new(Mutex::new(None)),
+            Arc::new(Mutex::new(None)),
+            Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            None,
+            Arc::new(AtomicU32::new(1.0f32.to_bits())),
+        );
+        let _ = watcher.join();
+        assert_eq!(produced.load(Ordering::SeqCst), 1);
+        assert_eq!(*duration.lock(), Some(Duration::from_secs(10)));
     }
 
     fn run_decode_loop_logged(decode: DecodeFake, cmds: Vec<DecodeCommand>) -> String {
