@@ -1304,8 +1304,8 @@ mod native_render_callback {
                     )
                 {
                     use crate::media::android_video::{
-                        is_yuv_candidate_hardware_buffer_format, is_yv12_format,
-                        record_cpu_assisted, record_import_failed, record_true_zero_copy,
+                        is_yuv_candidate_hardware_buffer_format, record_cpu_assisted,
+                        record_import_failed, record_true_zero_copy, request_cpu_readable_images,
                         AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM,
                     };
                     let pid = self.player_id;
@@ -1442,14 +1442,8 @@ mod native_render_callback {
                                     zero_copy_err
                                 );
 
-                                // Determine the correct pixel format based on HardwareBuffer format
-                                // YV12 returns 3 planes [Y, U, V] -> use Yuv420p shader
-                                // NV12 returns 2 planes [Y, UV] -> use Nv12 shader
-                                let pixel_format = if is_yv12_format(frame.format) {
-                                    PixelFormat::Yuv420p
-                                } else {
-                                    PixelFormat::Nv12
-                                };
+                                let pixel_format = PixelFormat::Yuv420p;
+                                request_cpu_readable_images(pid);
 
                                 match unsafe {
                                     zero_copy_android::android::import_ahardwarebuffer_yuv(

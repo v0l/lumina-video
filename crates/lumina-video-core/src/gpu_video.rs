@@ -1242,7 +1242,7 @@ impl VideoRenderer {
                 }
             }
         }
-        let planes: [wgpu::Texture; 3] = match surface.format {
+        let (planes, format): ([wgpu::Texture; 3], PixelFormat) = match surface.format {
             PixelFormat::Rgba => {
                 // SAFETY: the surface's owner keeps the AHardwareBuffer alive while the
                 // returned texture is in use.
@@ -1256,11 +1256,12 @@ impl VideoRenderer {
                     )
                 }
                 .map_err(err)?;
-                [t, dummy(), dummy()]
+                ([t, dummy(), dummy()], PixelFormat::Rgba)
             }
             _ => {
+                crate::android_video::request_cpu_readable_images_for(surface.owner().as_ref());
                 // SAFETY: as above, the owner keeps the buffer alive.
-                let mut p = unsafe {
+                let p = unsafe {
                     zc::import_ahardwarebuffer_yuv(
                         device,
                         queue,
@@ -1270,22 +1271,11 @@ impl VideoRenderer {
                         crate::android_video::AHARDWAREBUFFER_FORMAT_Y8CB8CR8_420,
                     )
                 }
-                .map_err(err)?
-                .into_iter();
-                let y = p
-                    .next()
-                    .ok_or_else(|| GpuVideoError::Import("no luma plane".into()))?;
-                let uv = p
-                    .next()
-                    .ok_or_else(|| GpuVideoError::Import("no chroma plane".into()))?;
-                let third = p.next().unwrap_or_else(dummy);
-                [y, uv, third]
+                .map_err(err)?;
+                let planes = <[wgpu::Texture; 3]>::try_from(p)
+                    .map_err(|_| GpuVideoError::Import("expected Y, U and V planes".into()))?;
+                (planes, PixelFormat::Yuv420p)
             }
-        };
-        let format = if surface.format == PixelFormat::Rgba {
-            PixelFormat::Rgba
-        } else {
-            PixelFormat::Nv12
         };
         let mut texture = self.with_planes(device, planes, w, h, format, true);
         texture.keepalive = Some(surface.owner());

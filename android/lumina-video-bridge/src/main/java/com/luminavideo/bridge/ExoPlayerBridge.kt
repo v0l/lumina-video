@@ -186,6 +186,7 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private var heldAtMost = MAX_IMAGES - 2
     private var imagesForcedBack = 0L
     private var poolRebuilds = 0
+    private var cpuReadable = false
     private var nextImageId = 1L
     private var lastImageTimestampNs = Long.MIN_VALUE
     private var imageTimestampRegressions = 0
@@ -658,6 +659,7 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
             override fun run() {
                 if (!isReleased.get()) {
                     releaseDroppedImages()
+                    makeImagesCpuReadableIfAsked()
                     handler?.postDelayed(this, IMAGE_RELEASE_INTERVAL_MS)
                 }
             }
@@ -732,6 +734,18 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
         } ?: Log.w(TAG, "setVideoSurfaceFromNative called before handler initialized")
     }
 
+    private fun makeImagesCpuReadableIfAsked() {
+        if (cpuReadable || imageReader == null || !nativeLibraryLoaded) return
+        if (!nativeWantsCpuReadableImages(playerId)) return
+        cpuReadable = true
+        val width = videoWidth
+        val height = videoHeight
+        videoWidth = 0
+        Log.i(TAG, "image pool: the renderer reads frames on the CPU, rebuilding readable")
+        setupImageReader(width, height)
+        player?.let { if (!it.playWhenReady) it.seekTo(it.currentPosition) }
+    }
+
     /**
      * Creates or recreates the ImageReader with the correct dimensions.
      *
@@ -763,7 +777,12 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
                 width,
                 height,
                 ImageFormat.PRIVATE,
-                poolImages
+                poolImages,
+                if (cpuReadable) {
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_CPU_READ_OFTEN
+                } else {
+                    HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
+                }
             ).apply {
                 setOnImageAvailableListener(
                     { reader -> onImageAvailable(reader) },
@@ -946,6 +965,8 @@ class ExoPlayerBridge internal constructor(private val nativeHandle: Long = 0L) 
     private external fun nativeTakeReleasedImageIds(playerId: Long): LongArray?
 
     private external fun nativeImagePoolSize(): Int
+
+    private external fun nativeWantsCpuReadableImages(playerId: Long): Boolean
 
     private external fun nativeImagesHeldAtMost(): Int
 

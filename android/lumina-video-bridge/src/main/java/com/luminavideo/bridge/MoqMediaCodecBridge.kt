@@ -122,6 +122,7 @@ class MoqMediaCodecBridge(
 
     // Codec configuration state
     private var codecConfigured = false
+    private var cpuReadable = false
 
     /**
      * NAL unit data with timestamp for queue.
@@ -161,18 +162,7 @@ class MoqMediaCodecBridge(
         try {
             // Create ImageReader for HardwareBuffer extraction with GPU usage
             // 5-arg ImageReader.newInstance requires API 29+
-            imageReader = ImageReader.newInstance(
-                width.get(),
-                height.get(),
-                ImageFormat.PRIVATE,  // Required for hardware decoder output
-                MAX_IMAGES,
-                HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE
-            ).apply {
-                setOnImageAvailableListener(
-                    { reader -> onImageAvailable(reader) },
-                    handler
-                )
-            }
+            imageReader = newImageReader(HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE)
 
             outputSurface = imageReader!!.surface
 
@@ -345,9 +335,39 @@ class MoqMediaCodecBridge(
     /**
      * Called when a decoded frame is available in the ImageReader.
      */
+    private fun newImageReader(usage: Long): ImageReader =
+        ImageReader.newInstance(
+            width.get(),
+            height.get(),
+            ImageFormat.PRIVATE,
+            MAX_IMAGES,
+            usage
+        ).apply {
+            setOnImageAvailableListener(
+                { reader -> onImageAvailable(reader) },
+                handler
+            )
+        }
+
+    private fun makeImagesCpuReadableIfAsked() {
+        val activeCodec = codec ?: return
+        if (cpuReadable || !nativeWantsCpuReadableImages(playerId)) return
+        cpuReadable = true
+        val old = imageReader
+        val reader = newImageReader(
+            HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_CPU_READ_OFTEN
+        )
+        activeCodec.setOutputSurface(reader.surface)
+        imageReader = reader
+        outputSurface = reader.surface
+        old?.close()
+    }
+
     private fun onImageAvailable(reader: ImageReader) {
         if (isReleased.get()) return
         if (!nativeLibraryLoaded) return
+        makeImagesCpuReadableIfAsked()
+        if (reader !== imageReader) return
 
         val image = try {
             reader.acquireLatestImage()
@@ -471,6 +491,8 @@ class MoqMediaCodecBridge(
      * @param message Error message
      */
     private external fun nativeOnError(playerId: Long, message: String)
+
+    private external fun nativeWantsCpuReadableImages(playerId: Long): Boolean
 
     /**
      * Notifies Rust of a video size change.

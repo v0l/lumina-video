@@ -1061,6 +1061,7 @@ struct PerPlayerStats {
     failed: AtomicU64,
     /// Result of the most recent frame (for non-sticky UI status)
     last_result: AtomicFrameResult,
+    wants_cpu_readable: std::sync::atomic::AtomicBool,
 }
 
 impl PerPlayerStats {
@@ -1070,6 +1071,7 @@ impl PerPlayerStats {
             cpu_assisted: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             last_result: AtomicFrameResult::new(FRAME_RESULT_NONE),
+            wants_cpu_readable: Default::default(),
         }
     }
 }
@@ -1217,6 +1219,63 @@ pub fn record_true_zero_copy(player_id: u64) {
         s.last_result
             .store(FRAME_RESULT_ZERO_COPY, Ordering::Relaxed);
     });
+}
+
+pub fn request_cpu_readable_images(player_id: u64) {
+    with_player_stats(player_id, |s| {
+        s.wants_cpu_readable.store(true, Ordering::Relaxed);
+    });
+}
+
+pub fn wants_cpu_readable_images(player_id: u64) -> bool {
+    PLAYER_QUEUES
+        .get()
+        .and_then(|queues| {
+            let guard = queues.read();
+            let state = guard.get(&player_id)?;
+            Some(state.stats.wants_cpu_readable.load(Ordering::Relaxed))
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn request_cpu_readable_images_for(owner: &(dyn std::any::Any + Send + Sync)) {
+    if let Some(frame) = owner.downcast_ref::<FrameOwner>() {
+        let player_id = frame.0.lock().player_id;
+        request_cpu_readable_images(player_id);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn Java_com_luminavideo_bridge_ExoPlayerBridge_nativeWantsCpuReadableImages(
+    _env: JNIEnv,
+    _this: JObject,
+    player_id: jni::sys::jlong,
+) -> jni::sys::jboolean {
+    wants_cpu_readable_images(player_id as u64).into()
+}
+
+#[repr(C)]
+struct AHardwareBufferDesc {
+    width: u32,
+    height: u32,
+    layers: u32,
+    format: u32,
+    usage: u64,
+    stride: u32,
+    rfu0: u32,
+    rfu1: u64,
+}
+
+pub(crate) unsafe fn hardware_buffer_usage(buffer: *mut std::ffi::c_void) -> u64 {
+    extern "C" {
+        fn AHardwareBuffer_describe(buffer: *mut std::ffi::c_void, desc: *mut AHardwareBufferDesc);
+    }
+    // SAFETY: the caller passes a live AHardwareBuffer and the out struct matches the NDK layout.
+    unsafe {
+        let mut desc = std::mem::zeroed::<AHardwareBufferDesc>();
+        AHardwareBuffer_describe(buffer, &mut desc);
+        desc.usage
+    }
 }
 
 /// Increment CPU-assisted frame count for a player (called from video_texture.rs)
@@ -2010,19 +2069,6 @@ fn submit_hardware_buffer(
         ) -> *mut std::ffi::c_void;
         fn AHardwareBuffer_acquire(buffer: *mut std::ffi::c_void);
         fn AHardwareBuffer_describe(buffer: *mut std::ffi::c_void, desc: *mut AHardwareBufferDesc);
-    }
-
-    /// AHardwareBuffer descriptor for querying buffer properties
-    #[repr(C)]
-    struct AHardwareBufferDesc {
-        width: u32,
-        height: u32,
-        layers: u32,
-        format: u32,
-        usage: u64,
-        stride: u32,
-        rfu0: u32,
-        rfu1: u64,
     }
 
     let ahb = unsafe {

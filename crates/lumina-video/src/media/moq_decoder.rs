@@ -3996,6 +3996,15 @@ pub mod android {
         );
     }
 
+    #[no_mangle]
+    pub extern "C" fn Java_com_luminavideo_bridge_MoqMediaCodecBridge_nativeWantsCpuReadableImages(
+        _env: JNIEnv,
+        _class: JClass,
+        player_id: jlong,
+    ) -> jni::sys::jboolean {
+        crate::media::android_video::wants_cpu_readable_images(player_id as u64).into()
+    }
+
     /// JNI callback for codec errors.
     #[no_mangle]
     pub extern "C" fn Java_com_luminavideo_bridge_MoqMediaCodecBridge_nativeOnError(

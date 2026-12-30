@@ -2367,9 +2367,7 @@ pub mod android {
     ///
     /// # Returns
     ///
-    /// Vector of plane textures:
-    /// - NV12: `[Y (R8Unorm), UV (RG8Unorm)]`
-    /// - YV12: `[Y (R8Unorm), U (R8Unorm), V (R8Unorm)]`
+    /// Plane textures `[Y, U, V]`, all `R8Unorm`, whatever the buffer's own layout is.
     pub unsafe fn import_ahardwarebuffer_yuv(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -2378,34 +2376,23 @@ pub mod android {
         height: u32,
         hw_buffer_format: u32,
     ) -> Result<Vec<wgpu::Texture>, ZeroCopyError> {
-        use crate::android_video::AHARDWAREBUFFER_FORMAT_YV12;
-        let is_yv12 = hw_buffer_format == AHARDWAREBUFFER_FORMAT_YV12;
+        use crate::yuv_layout::{
+            chroma_size, is_cpu_readable, plane_span, yuv420_planes, LockedPlane,
+        };
+
         if ahardware_buffer.is_null() {
             return Err(ZeroCopyError::InvalidResource(
                 "AHardwareBuffer is null".to_string(),
             ));
         }
+        // SAFETY: the pointer is non-null and the caller keeps the buffer alive.
+        let usage = unsafe { crate::android_video::hardware_buffer_usage(ahardware_buffer) };
+        if !is_cpu_readable(usage) {
+            return Err(ZeroCopyError::NotAvailable(format!(
+                "AHardwareBuffer usage {usage:#x} has no CPU read access"
+            )));
+        }
 
-        // Implementation Strategy:
-        //
-        // True zero-copy YUV import would require:
-        // 1. VkImage with VK_IMAGE_CREATE_DISJOINT_BIT and G8_B8R8_2PLANE_420_UNORM
-        // 2. VkBindImagePlaneMemoryInfo for per-plane memory binding
-        // 3. VkImageView with VK_IMAGE_ASPECT_PLANE_0_BIT / PLANE_1_BIT
-        //
-        // However, wgpu's TextureAspect enum doesn't include plane aspects, so we can't
-        // create plane-specific texture views through wgpu. This is a wgpu limitation.
-        //
-        // As a workaround, we use AHardwareBuffer_lockPlanes to get CPU-accessible plane
-        // pointers, copy the data, and create standard wgpu textures. This is more efficient
-        // than full RGBA conversion because:
-        // 1. We only copy Y and UV planes (1.5x pixel data vs 4x for RGBA)
-        // 2. The YUV->RGB conversion happens on GPU via the NV12 shader
-        //
-        // Future: When wgpu adds multi-planar texture support with plane aspects,
-        // this can be upgraded to true zero-copy using the Vulkan path above.
-
-        // NDK AHardwareBuffer plane locking structures
         #[repr(C)]
         struct ARect {
             left: i32,
@@ -2427,7 +2414,6 @@ pub mod android {
             planes: [AHardwareBufferPlane; 4],
         }
 
-        // NDK function declarations
         extern "C" {
             fn AHardwareBuffer_lockPlanes(
                 buffer: *mut std::ffi::c_void,
@@ -2440,7 +2426,6 @@ pub mod android {
             fn AHardwareBuffer_unlock(buffer: *mut std::ffi::c_void, fence: *mut i32) -> i32;
         }
 
-        // AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN = 0x00000003
         const AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN: u64 = 3;
 
         let rect = ARect {
@@ -2452,330 +2437,105 @@ pub mod android {
 
         let mut planes_info = std::mem::zeroed::<AHardwareBufferPlanes>();
 
+        // SAFETY: the caller guarantees a live AHardwareBuffer, rect and out struct outlive the call.
         let result = AHardwareBuffer_lockPlanes(
             ahardware_buffer,
             AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
-            -1, // no fence
+            -1,
             &rect,
             &mut planes_info,
         );
 
         if result != 0 {
-            // Lock failed - buffer might not support CPU access
-            // This is expected for some hardware-only buffers
-            debug!(
-                "AHardwareBuffer_lockPlanes failed with code {}. \
-                 Buffer may not support CPU access. Using CPU fallback.",
-                result
-            );
             return Err(ZeroCopyError::NotAvailable(format!(
-                "AHardwareBuffer_lockPlanes failed: {}. Buffer does not support CPU read access.",
-                result
+                "AHardwareBuffer_lockPlanes failed: {result}. Buffer does not support CPU read access."
             )));
         }
 
-        // Verify we have the expected number of planes
-        let expected_planes = if is_yv12 { 3 } else { 2 };
-        if planes_info.plane_count < expected_planes {
-            AHardwareBuffer_unlock(ahardware_buffer, std::ptr::null_mut());
-            let format_name = if is_yv12 { "YV12" } else { "NV12" };
-            warn!(
-                "YUV buffer has {} planes, expected at least {} for {}",
-                planes_info.plane_count, expected_planes, format_name
-            );
-            return Err(ZeroCopyError::InvalidResource(format!(
-                "YUV buffer has {} planes, expected at least {} for {}",
-                planes_info.plane_count, expected_planes, format_name
-            )));
-        }
-
-        let y_plane = &planes_info.planes[0];
-
-        // Validate Y plane pointer
-        if y_plane.data.is_null() {
-            AHardwareBuffer_unlock(ahardware_buffer, std::ptr::null_mut());
-            return Err(ZeroCopyError::InvalidResource(
-                "Y plane data pointer is null".to_string(),
-            ));
-        }
-
-        // Validate chroma plane pointers based on format
-        if is_yv12 {
-            // YV12: planes 1 (V) and 2 (U) must be valid
-            if planes_info.planes[1].data.is_null() || planes_info.planes[2].data.is_null() {
-                AHardwareBuffer_unlock(ahardware_buffer, std::ptr::null_mut());
-                return Err(ZeroCopyError::InvalidResource(
-                    "YV12 chroma plane data pointer is null".to_string(),
-                ));
+        let (chroma_width, chroma_height) = chroma_size(width as usize, height as usize);
+        let sizes = [
+            (width as usize, height as usize),
+            (chroma_width, chroma_height),
+            (chroma_width, chroma_height),
+        ];
+        let locked = |index: usize| -> Option<LockedPlane<'_>> {
+            let plane = planes_info.planes.get(index)?;
+            let (plane_width, plane_height) = *sizes.get(index)?;
+            let pixel_stride = plane.pixel_stride as usize;
+            let row_stride = plane.row_stride as usize;
+            let len = plane_span(pixel_stride, row_stride, plane_width, plane_height)?;
+            if plane.data.is_null() {
+                return None;
             }
-        } else {
-            // NV12: plane 1 (UV interleaved) must be valid
-            if planes_info.planes[1].data.is_null() {
-                AHardwareBuffer_unlock(ahardware_buffer, std::ptr::null_mut());
-                return Err(ZeroCopyError::InvalidResource(
-                    "NV12 UV plane data pointer is null".to_string(),
-                ));
+            Some(LockedPlane {
+                // SAFETY: the buffer stays locked while the slice is read, and the plane covers
+                // this span by the strides the device reported.
+                data: unsafe { std::slice::from_raw_parts(plane.data, len) },
+                pixel_stride,
+                row_stride,
+            })
+        };
+        let planes = match (planes_info.plane_count, locked(0), locked(1), locked(2)) {
+            (3, Some(y), Some(u), Some(v)) => {
+                debug!(
+                    "AHardwareBuffer format={:#x} pixel/row strides: Y={}/{} U={}/{} V={}/{}",
+                    hw_buffer_format,
+                    y.pixel_stride,
+                    y.row_stride,
+                    u.pixel_stride,
+                    u.row_stride,
+                    v.pixel_stride,
+                    v.row_stride
+                );
+                yuv420_planes([y, u, v], width as usize, height as usize)
             }
-        }
-
-        // Copy Y plane data (full resolution, R8)
-        let y_row_stride = y_plane.row_stride as usize;
-        let y_height = height as usize;
-        let y_copy_width = width as usize; // actual pixel width to copy
-
-        let mut y_data = Vec::with_capacity(y_row_stride * y_height);
-        for row in 0..y_height {
-            let src_ptr = y_plane.data.add(row * y_row_stride);
-            let row_slice = std::slice::from_raw_parts(src_ptr, y_copy_width);
-            y_data.extend_from_slice(row_slice);
-            // Pad to match wgpu's expected row alignment if needed
-            // wgpu requires COPY_BYTES_PER_ROW_ALIGNMENT (256) alignment for buffer copies
-            // but write_texture handles this internally
-        }
-
-        // Chroma plane dimensions (half resolution for 4:2:0)
-        let chroma_width = (width as usize + 1) / 2;
-        let chroma_height = (height as usize + 1) / 2;
-
-        // Extract chroma data based on format
-        let (u_data, v_data, uv_data) = if is_yv12 {
-            // YV12: 3-plane format with separate V and U planes
-            // Plane order in buffer: Y, V, U
-            // We extract and will return as [Y, U, V] to match Yuv420p shader expectations
-            let v_plane = &planes_info.planes[1]; // V comes first in YV12
-            let u_plane = &planes_info.planes[2]; // U comes second
-
-            let v_row_stride = v_plane.row_stride as usize;
-            let u_row_stride = u_plane.row_stride as usize;
-
-            let mut v_data = Vec::with_capacity(chroma_width * chroma_height);
-            for row in 0..chroma_height {
-                let src_ptr = v_plane.data.add(row * v_row_stride);
-                let row_slice = std::slice::from_raw_parts(src_ptr, chroma_width);
-                v_data.extend_from_slice(row_slice);
-            }
-
-            let mut u_data = Vec::with_capacity(chroma_width * chroma_height);
-            for row in 0..chroma_height {
-                let src_ptr = u_plane.data.add(row * u_row_stride);
-                let row_slice = std::slice::from_raw_parts(src_ptr, chroma_width);
-                u_data.extend_from_slice(row_slice);
-            }
-
-            (Some(u_data), Some(v_data), None)
-        } else {
-            // NV12: 2-plane format with interleaved UV
-            let uv_plane = &planes_info.planes[1];
-            let uv_row_stride = uv_plane.row_stride as usize;
-            let uv_copy_width = width as usize; // UV plane has width/2 pixels, but each is 2 bytes (RG)
-
-            let mut uv_data = Vec::with_capacity(uv_row_stride * chroma_height);
-            for row in 0..chroma_height {
-                let src_ptr = uv_plane.data.add(row * uv_row_stride);
-                let row_slice = std::slice::from_raw_parts(src_ptr, uv_copy_width);
-                uv_data.extend_from_slice(row_slice);
-            }
-
-            (None, None, Some(uv_data))
+            _ => None,
         };
 
-        // Unlock the buffer - we've copied the data
         let unlock_result = AHardwareBuffer_unlock(ahardware_buffer, std::ptr::null_mut());
         if unlock_result != 0 {
             warn!("AHardwareBuffer_unlock returned {}", unlock_result);
-            // Continue anyway - we have the data
         }
 
-        // Create Y texture (R8Unorm, full resolution)
-        let y_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Android YUV Y plane"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let Some(planes) = planes else {
+            return Err(ZeroCopyError::InvalidResource(format!(
+                "AHardwareBuffer format {hw_buffer_format:#x} has no readable YUV 4:2:0 layout ({} planes)",
+                planes_info.plane_count
+            )));
+        };
 
-        // Upload Y plane data
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &y_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &y_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width), // R8 = 1 byte per pixel
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let chroma_width_u32 = chroma_width as u32;
-        let chroma_height_u32 = chroma_height as u32;
-
-        if is_yv12 {
-            // YV12: Create separate U and V textures (R8Unorm each)
-            // Safety: u_data and v_data are guaranteed Some when is_yv12 is true (set above)
-            let (Some(u_data), Some(v_data)) = (u_data, v_data) else {
-                return Err(ZeroCopyError::ImportFailed(
-                    "YV12 plane data missing (internal error)".into(),
-                ));
-            };
-
-            let u_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Android YV12 U plane"),
-                size: wgpu::Extent3d {
-                    width: chroma_width_u32,
-                    height: chroma_height_u32,
+        Ok(planes
+            .iter()
+            .zip(sizes)
+            .map(|(data, (plane_width, plane_height))| {
+                let size = wgpu::Extent3d {
+                    width: plane_width as u32,
+                    height: plane_height as u32,
                     depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &u_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &u_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(chroma_width_u32),
-                    rows_per_image: Some(chroma_height_u32),
-                },
-                wgpu::Extent3d {
-                    width: chroma_width_u32,
-                    height: chroma_height_u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            let v_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Android YV12 V plane"),
-                size: wgpu::Extent3d {
-                    width: chroma_width_u32,
-                    height: chroma_height_u32,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::R8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &v_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &v_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(chroma_width_u32),
-                    rows_per_image: Some(chroma_height_u32),
-                },
-                wgpu::Extent3d {
-                    width: chroma_width_u32,
-                    height: chroma_height_u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            debug!(
-                "Extracted YV12 planes from AHardwareBuffer: Y={}x{}, U={}x{}, V={}x{}",
-                width, height, chroma_width, chroma_height, chroma_width, chroma_height
-            );
-
-            info!(
-                "Imported Android YV12 AHardwareBuffer as plane textures: Y={}x{} R8, U={}x{} R8, V={}x{} R8",
-                width, height, chroma_width_u32, chroma_height_u32, chroma_width_u32, chroma_height_u32
-            );
-
-            // Return [Y, U, V] plane textures for the Yuv420p shader
-            // Note: We swapped U and V from the YV12 buffer order (Y, V, U) to match
-            // the shader's expected order (Y, U, V)
-            Ok(vec![y_texture, u_texture, v_texture])
-        } else {
-            // NV12: Create single UV texture (Rg8Unorm, interleaved)
-            // Safety: uv_data is guaranteed Some when is_yv12 is false (set above)
-            let Some(uv_data) = uv_data else {
-                return Err(ZeroCopyError::ImportFailed(
-                    "NV12 UV plane data missing (internal error)".into(),
-                ));
-            };
-
-            let uv_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("Android NV12 UV plane"),
-                size: wgpu::Extent3d {
-                    width: chroma_width_u32,
-                    height: chroma_height_u32,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rg8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &uv_texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &uv_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(chroma_width_u32 * 2), // Rg8 = 2 bytes per pixel
-                    rows_per_image: Some(chroma_height_u32),
-                },
-                wgpu::Extent3d {
-                    width: chroma_width_u32,
-                    height: chroma_height_u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-
-            debug!(
-                "Extracted NV12 planes from AHardwareBuffer: Y={}x{} stride={}, UV={}x{}",
-                width, height, y_row_stride, chroma_width, chroma_height
-            );
-
-            info!(
-                "Imported Android NV12 AHardwareBuffer as plane textures: Y={}x{} R8, UV={}x{} RG8",
-                width, height, chroma_width_u32, chroma_height_u32
-            );
-
-            // Return [Y, UV] plane textures for the NV12 shader
-            Ok(vec![y_texture, uv_texture])
-        }
+                };
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("Android YUV plane"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                queue.write_texture(
+                    texture.as_image_copy(),
+                    data,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size.width),
+                        rows_per_image: Some(size.height),
+                    },
+                    size,
+                );
+                texture
+            })
+            .collect())
     }
 
     /// Finds a suitable memory type index for the given requirements.

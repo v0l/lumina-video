@@ -255,6 +255,9 @@ pub mod windows_video;
 ))]
 pub mod zero_copy;
 
+#[cfg(any(target_os = "android", test))]
+mod yuv_layout;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod deinterlace;
 #[cfg(any(
