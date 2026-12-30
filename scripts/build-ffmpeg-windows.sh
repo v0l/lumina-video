@@ -16,21 +16,11 @@ if ! command -v cl >/dev/null 2>&1; then
     exit 1
 fi
 
-is_msvc_link() {
-    local banner
-    banner=$(link 2>&1 || true)
-    printf '%s' "$banner" | head -n 3 | grep -qi 'microsoft'
-}
-
-if ! is_msvc_link; then
-    gnu_link=$(command -v link || true)
-    if [ -n "$gnu_link" ] && [ -f "$gnu_link" ]; then
-        mv "$gnu_link" "${gnu_link%.exe}-gnu.exe"
-    fi
-    if ! is_msvc_link; then
-        echo "link is not the MSVC linker, so FFmpeg would link with the wrong tool" >&2
-        exit 1
-    fi
+msvc_bin=$(dirname "$(command -v cl)")
+export PATH="$msvc_bin:$PATH"
+if [ ! -f "$msvc_bin/link.exe" ]; then
+    echo "no link.exe beside cl.exe in $msvc_bin: repair the MSVC install" >&2
+    exit 1
 fi
 
 mkdir -p "$deps" "$prefix"
