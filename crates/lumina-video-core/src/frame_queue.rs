@@ -2623,7 +2623,10 @@ mod tests {
                 stride: 1,
             };
             let cpu = CpuFrame::new(PixelFormat::Yuv420p, 1, 1, vec![plane]);
-            Ok(Some(VideoFrame::new(Duration::ZERO, DecodedFrame::Cpu(cpu))))
+            Ok(Some(VideoFrame::new(
+                Duration::ZERO,
+                DecodedFrame::Cpu(cpu),
+            )))
         }
 
         fn seek(&mut self, _p: Duration) -> Result<(), VideoError> {
