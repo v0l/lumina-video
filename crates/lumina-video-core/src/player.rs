@@ -118,6 +118,14 @@ impl AudioPlan {
     }
 }
 
+#[cfg(all(
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
 fn transfer_gain(from: &AudioHandle, to: &AudioHandle) {
     to.set_volume(from.volume());
     to.set_muted(from.is_muted());
