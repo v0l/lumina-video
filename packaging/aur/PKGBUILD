@@ -1,10 +1,10 @@
 # Maintainer: alltheseas <alltheseas@users.noreply.github.com>
 pkgname=lumina-video-demo
-pkgver=0.1.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Hardware-accelerated video player demo for egui with zero-copy GPU rendering"
 arch=('x86_64')
-url="https://github.com/lumina-video/lumina-video"
+url="https://github.com/v0l/lumina-video"
 license=('MIT OR Apache-2.0')
 
 # Runtime dependencies
@@ -30,7 +30,7 @@ makedepends=(
     'vulkan-headers'
 )
 
-source=("$pkgname-$pkgver.tar.gz::https://github.com/lumina-video/lumina-video/archive/refs/tags/v$pkgver.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::https://github.com/v0l/lumina-video/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('SKIP')  # Update with actual checksum on release
 
 build() {

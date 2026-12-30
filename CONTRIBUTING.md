@@ -5,7 +5,7 @@
 Install the build packages for your platform as the [README](README.md) lists them, then:
 
 ```bash
-git clone https://github.com/lumina-video/lumina-video.git
+git clone https://github.com/v0l/lumina-video.git
 cd lumina-video
 cargo test
 ```

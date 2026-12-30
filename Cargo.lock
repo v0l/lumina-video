@@ -3057,7 +3057,7 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
 name = "lumina-video"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "ash",
  "async-channel",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-video-android"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "android-activity",
  "android_logger",
@@ -3141,7 +3141,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-video-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "aes",
  "ash",
@@ -3213,7 +3213,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-video-demo"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",
@@ -3227,7 +3227,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-video-ios"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "lumina-video-core",
  "parking_lot",
@@ -3236,7 +3236,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-video-passthrough"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "alsa",
  "futures",
@@ -3250,7 +3250,7 @@ dependencies = [
 
 [[package]]
 name = "lumina-video-web-demo"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",

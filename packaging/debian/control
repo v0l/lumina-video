@@ -24,7 +24,7 @@ Build-Depends: debhelper-compat (= 13),
                libxi-dev,
                cmake
 Standards-Version: 4.6.0
-Homepage: https://github.com/lumina-video/lumina-video
+Homepage: https://github.com/v0l/lumina-video
 Rules-Requires-Root: no
 
 Package: lumina-video-demo

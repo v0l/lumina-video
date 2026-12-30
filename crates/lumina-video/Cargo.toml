@@ -4,7 +4,7 @@ version = { workspace = true }
 edition = "2021"
 description = "Cross-platform video playback for egui with hardware acceleration"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/lumina-video/lumina-video"
+repository = "https://github.com/v0l/lumina-video"
 keywords = ["egui", "video", "multimedia", "wgpu", "hardware-acceleration"]
 categories = ["gui", "multimedia", "rendering"]
 

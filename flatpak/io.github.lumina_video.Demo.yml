@@ -66,6 +66,6 @@ modules:
       - install -Dm644 LICENSE-APACHE /app/share/licenses/lumina-video/LICENSE-APACHE
     sources:
       - type: git
-        url: https://github.com/lumina-video/lumina-video.git
-        commit: 1f45c976
+        url: https://github.com/v0l/lumina-video.git
+        tag: v0.3.0
       - cargo-sources.json

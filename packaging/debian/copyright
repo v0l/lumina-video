@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: lumina-video
 Upstream-Contact: alltheseas <alltheseas@users.noreply.github.com>
-Source: https://github.com/lumina-video/lumina-video
+Source: https://github.com/v0l/lumina-video
 
 Files: *
 Copyright: 2024-2026 lumina-video contributors

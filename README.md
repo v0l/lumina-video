@@ -1,6 +1,6 @@
 # lumina-video
 
-[![CI](https://github.com/lumina-video/lumina-video/actions/workflows/ci.yml/badge.svg)](https://github.com/lumina-video/lumina-video/actions/workflows/ci.yml)
+[![CI](https://github.com/v0l/lumina-video/actions/workflows/ci.yml/badge.svg)](https://github.com/v0l/lumina-video/actions/workflows/ci.yml)
 
 A video player library in Rust for [egui](https://github.com/emilk/egui) apps. It plays files, HTTP and HLS streams and, with the `moq` feature, Media over QUIC live streams (experimental). Video is drawn with [wgpu](https://github.com/gfx-rs/wgpu). There are also bindings for iOS, Android and Flutter apps.
 
@@ -37,12 +37,12 @@ Details: [docs/PLATFORMS.md](docs/PLATFORMS.md).
 
 ## Add it to a Rust app
 
-The crates are not on crates.io. The current version is 0.2.2, built on egui 0.36 and wgpu 30, and needs Rust 1.95 or newer. Pin a `rev` if you need repeatable builds.
+The crates are not on crates.io. The current version is 0.3.0, built on egui 0.37 and wgpu 30, and needs Rust 1.95 or newer. Pin a `rev` if you need repeatable builds.
 
 ```toml
 [dependencies]
-lumina-video = { git = "https://github.com/lumina-video/lumina-video" }
-eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+lumina-video = { git = "https://github.com/v0l/lumina-video" }
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
 ```
 
 | Feature | What it adds |

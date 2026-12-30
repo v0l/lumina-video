@@ -12,9 +12,9 @@
 
 Pod::Spec.new do |s|
   s.name             = 'lumina_video_flutter'
-  s.version          = '0.1.0'
+  s.version          = '0.3.0'
   s.summary          = 'Hardware-accelerated zero-copy video player for Flutter.'
-  s.homepage         = 'https://github.com/lumina-video/lumina-video'
+  s.homepage         = 'https://github.com/v0l/lumina-video'
   s.license          = { :type => 'MIT' }
   s.author           = 'lumina-video'
   s.source           = { :path => '.' }

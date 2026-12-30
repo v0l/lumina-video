@@ -32,7 +32,7 @@ All optional, called by the app:
 - `display_probe::output_hdr_metadata` builds the static metadata for what lumina writes, after tone mapping.
 - On Linux, `hdr_surface::open_device_with_hdr_metadata` and `set_hdr_metadata` set it through `VK_EXT_hdr_metadata`.
 
-egui-wgpu 0.36 does not set a surface colour space, so an eframe app stays SDR. The example below creates its own swapchain.
+egui-wgpu 0.37 does not set a surface colour space, so an eframe app stays SDR. The example below creates its own swapchain.
 
 ## Metadata
 

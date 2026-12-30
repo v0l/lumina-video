@@ -184,7 +184,7 @@ jobs:
             "Release:        1%{?dist}" \
             "Summary:        Hardware-accelerated video player demo for egui" \
             "License:        MIT OR Apache-2.0" \
-            "URL:            https://github.com/lumina-video/lumina-video" \
+            "URL:            https://github.com/v0l/lumina-video" \
             "AutoReqProv:    no" \
             "Requires:       vulkan-loader" \
             "Requires:       alsa-lib" \

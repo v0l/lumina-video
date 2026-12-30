@@ -1,7 +1,7 @@
 name: lumina_video_flutter
 description: Hardware-accelerated, zero-copy video player for Flutter using lumina-video (iOS) and ExoPlayer (Android).
-version: 0.1.0
-homepage: https://github.com/lumina-video/lumina-video
+version: 0.3.0
+homepage: https://github.com/v0l/lumina-video
 
 environment:
   sdk: ^3.4.0

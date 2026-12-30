@@ -4,7 +4,7 @@ version = { workspace = true }
 edition = "2021"
 description = "Core video decode and zero-copy pipeline for lumina-video (egui-free)"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/lumina-video/lumina-video"
+repository = "https://github.com/v0l/lumina-video"
 keywords = ["video", "multimedia", "hardware-acceleration", "zero-copy"]
 categories = ["multimedia", "rendering"]
 
@@ -181,4 +181,4 @@ required-features = ["hwmedia", "ffmpeg"]
 
 [[example]]
 name = "lumina-probe"
-required-features = ["ffmpeg"]
+required-features = ["ffmpeg", "device-audio"]

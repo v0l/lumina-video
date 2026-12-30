@@ -71,7 +71,7 @@
         packages = {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "lumina-video-demo";
-            version = "0.1.0";
+            version = "0.3.0";
 
             src = ./.;
 
@@ -101,7 +101,7 @@
 
             meta = with pkgs.lib; {
               description = "Demo application for lumina-video video player with zero-copy GPU rendering";
-              homepage = "https://github.com/lumina-video/lumina-video";
+              homepage = "https://github.com/v0l/lumina-video";
               license = with licenses; [ mit asl20 ];
               platforms = platforms.linux;
             };

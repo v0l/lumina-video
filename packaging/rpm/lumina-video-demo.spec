@@ -1,10 +1,10 @@
 Name:           lumina-video-demo
-Version:        0.1.0
+Version:        0.3.0
 Release:        1%{?dist}
 Summary:        Hardware-accelerated video player demo for egui
 
 License:        MIT OR Apache-2.0
-URL:            https://github.com/lumina-video/lumina-video
+URL:            https://github.com/v0l/lumina-video
 Source0:        %{name}-%{version}.tar.gz
 
 # Fedora Rust packaging macros (required for Koji/mock builds)
@@ -60,6 +60,9 @@ install -D -m 755 target/release/lumina-video-demo %{buildroot}%{_bindir}/lumina
 %{_bindir}/lumina-video-demo
 
 %changelog
+* Wed Dec 30 2026 v0l <v0l@users.noreply.github.com> - 0.3.0-1
+- See CHANGELOG.md
+
 * Mon Feb 02 2026 alltheseas <alltheseas@users.noreply.github.com> - 0.1.0-1
 - Initial release
 - Video playback with zero-copy GPU rendering
