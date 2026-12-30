@@ -182,6 +182,11 @@ impl Pictureless {
             m.live = live;
             m.seek_refused = seek_refused;
         });
+        tracing::info!(
+            "no picture in this source, playing audio only: {} {:?}, live {live}",
+            audio.codec,
+            info.duration
+        );
         Some(Pictureless {
             metadata: crate::video::VideoMetadata {
                 width: 0,
