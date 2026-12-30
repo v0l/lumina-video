@@ -92,7 +92,7 @@ jobs:
           msystem: MSYS
           update: true
           install: >-
-            make diffutils pkgconf nasm yasm curl tar xz binutils git
+            make diffutils pkgconf nasm curl tar xz binutils git
       - name: Put the MSVC tools on the MSYS2 path
         shell: pwsh
         run: |
