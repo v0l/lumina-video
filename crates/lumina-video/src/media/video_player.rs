@@ -735,6 +735,11 @@ impl VideoPlayer {
             self.poll_moq_audio_handle();
         }
 
+        #[cfg(target_os = "android")]
+        if crate::media::android_video::has_pending_hardware_buffer(self.core.android_player_id()) {
+            self.pending_frame_writer.write(PendingFrame::default());
+        }
+
         // Update frame if playback requested (even if buffering), or try to get preview frame when Ready/Paused
         if self.core.is_playback_requested() {
             self.update_frame();
@@ -920,10 +925,6 @@ impl VideoPlayer {
     /// The actual texture creation and upload happens in the prepare callback
     /// which has access to VideoRenderResources.
     fn update_frame(&mut self) {
-        #[cfg(target_os = "android")]
-        if crate::media::android_video::has_pending_hardware_buffer(self.core.android_player_id()) {
-            self.pending_frame_writer.write(PendingFrame::default());
-        }
         // Get the next frame to display (CorePlayer updates state internally)
         if let Some(frame) = self.core.poll_frame() {
             // Frame received — loop seek succeeded if one was pending
