@@ -42,6 +42,8 @@ pub struct ShownReading {
     pub refresh_hz: Option<f32>,
     pub expected_held: u64,
     pub unexpected_held: u64,
+    pub startup_hold_ms: Option<f32>,
+    pub clock_wait_ms: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -98,6 +100,11 @@ pub struct VideoPresentMeter {
     second_field_of: Option<u64>,
     last_field_at: Option<f64>,
     field_intervals: std::collections::VecDeque<(f64, f32)>,
+    clock_held: bool,
+    still_at: Option<f64>,
+    last_field_was_still: bool,
+    startup_hold_ms: Option<f32>,
+    clock_wait_ms: Option<f32>,
 }
 
 impl VideoPresentMeter {
@@ -116,6 +123,13 @@ impl VideoPresentMeter {
             refresh_hz,
             ..Default::default()
         };
+    }
+
+    pub fn clock_held(&mut self, held: bool, now: f64) {
+        if let Some(at) = self.still_at.filter(|_| self.clock_held && !held) {
+            self.clock_wait_ms = Some(((now - at) * 1000.0) as f32);
+        }
+        self.clock_held = held;
     }
 
     pub fn drawn(&mut self, serial: u64, now: f64) {
@@ -138,7 +152,7 @@ impl VideoPresentMeter {
             self.drawn_frame(serial, now, due);
         }
         self.fields_shown += 1;
-        if let Some(t) = self.last_field_at {
+        if let Some(t) = self.last_field_at.filter(|_| !self.last_field_was_still) {
             self.field_intervals
                 .push_back((now, ((now - t) * 1000.0) as f32));
         }
@@ -150,6 +164,7 @@ impl VideoPresentMeter {
             self.field_intervals.pop_front();
         }
         self.last_field_at = Some(now);
+        self.last_field_was_still = self.clock_held;
     }
 
     pub fn drawn_frame(&mut self, serial: u64, now: f64, due: Option<(f64, f64)>) {
@@ -159,7 +174,9 @@ impl VideoPresentMeter {
         if let Some(prev) = self.last_serial {
             self.unseen += serial.saturating_sub(prev).saturating_sub(1);
         }
-        if let Some(t) = self.last_at {
+        if let Some(at) = self.still_at.take() {
+            self.startup_hold_ms = Some(((now - at) * 1000.0) as f32);
+        } else if let Some(t) = self.last_at {
             let ms = ((now - t) * 1000.0) as f32;
             if self.source_fps.is_some_and(|src| ms > 1500.0 / src) {
                 self.held += 1;
@@ -184,6 +201,7 @@ impl VideoPresentMeter {
         self.shown += 1;
         self.last_serial = Some(serial);
         self.last_at = Some(now);
+        self.still_at = self.clock_held.then_some(now);
     }
 
     pub fn field_reading(&self) -> Option<FieldReading> {
@@ -229,6 +247,8 @@ impl VideoPresentMeter {
             refresh_hz: self.refresh_hz,
             expected_held: expected.min(self.held),
             unexpected_held: self.held.saturating_sub(expected),
+            startup_hold_ms: self.startup_hold_ms,
+            clock_wait_ms: self.clock_wait_ms,
         })
     }
 }
@@ -265,6 +285,29 @@ mod tests {
         assert!((r.interval_p50_ms - 40.0).abs() < 0.5, "{r:?}");
         assert_eq!(r.source_fps, Some(25.0));
         assert_eq!(r.refresh_hz, Some(120.0));
+    }
+
+    #[test]
+    fn the_still_shown_while_the_clock_waits_for_audio_is_not_part_of_the_cadence() {
+        let mut m = VideoPresentMeter::default();
+        m.set_source_fps(Some(25.0));
+        m.clock_held(true, 0.0);
+        m.drawn_field(1, false, 0.0, None);
+        m.drawn_field(1, true, 0.02, None);
+        m.clock_held(false, 0.2);
+        for i in 0..10u64 {
+            let at = 0.27 + i as f64 * 0.04;
+            m.drawn_field(i + 2, false, at, None);
+            m.drawn_field(i + 2, true, at + 0.02, None);
+        }
+        let r = m.reading(11).unwrap();
+        assert_eq!((r.shown, r.held), (11, 0), "{r:?}");
+        assert!((r.shown_fps - 25.0).abs() < 0.01, "{r:?}");
+        assert!((r.interval_max_ms - 40.0).abs() < 0.01, "{r:?}");
+        assert!((r.startup_hold_ms.unwrap() - 270.0).abs() < 0.01, "{r:?}");
+        assert!((r.clock_wait_ms.unwrap() - 200.0).abs() < 0.01, "{r:?}");
+        let f = m.field_reading().unwrap();
+        assert!(f.interval_max_ms < 20.1, "{f:?}");
     }
 
     #[test]

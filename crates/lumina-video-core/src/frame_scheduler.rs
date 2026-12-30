@@ -185,11 +185,14 @@ impl FrameScheduler {
         self.position_at(self.wall())
     }
 
+    pub fn awaited_audio_position(&self) -> Option<Duration> {
+        self.awaiting_audio
+            .filter(|_| self.audio_is_live() && self.device().is_none())
+    }
+
     pub fn position_at(&self, wall: Duration) -> Duration {
-        if self.audio_is_live() && self.device().is_none() {
-            if let Some(at) = self.awaiting_audio {
-                return at;
-            }
+        if let Some(at) = self.awaited_audio_position() {
+            return at;
         }
         self.clock
             .now(wall, self.device())

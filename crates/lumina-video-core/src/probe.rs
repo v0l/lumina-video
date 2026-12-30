@@ -1799,6 +1799,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
             failure = Some(format!("playback: {e:?}"));
             break;
         }
+        meter.clock_held(
+            player.scheduler().awaited_audio_position().is_some(),
+            play_start.elapsed().as_secs_f64(),
+        );
         if let Some((pair, serial, due)) = pending_second.take() {
             if Instant::now() >= due {
                 let field = fields.show(&pair, true);
@@ -1840,6 +1844,10 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                     copied_frames += 1;
                 }
                 let serial = player.scheduler().frame_serial();
+                meter.clock_held(
+                    player.scheduler().awaited_audio_position().is_some(),
+                    play_start.elapsed().as_secs_f64(),
+                );
                 let due = Some((frame.pts.as_secs_f64(), player.position().as_secs_f64()));
                 let pair = match deinterlace {
                     crate::playback_plan::Deinterlace::Fields {
@@ -1975,6 +1983,8 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
                 "interval_p50_ms": s.interval_p50_ms,
                 "interval_p95_ms": s.interval_p95_ms,
                 "interval_max_ms": s.interval_max_ms,
+                "startup_hold_ms": s.startup_hold_ms,
+                "clock_wait_ms": s.clock_wait_ms,
                 "source_fps": s.source_fps,
             })),
             "av_sync": {

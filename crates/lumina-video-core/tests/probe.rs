@@ -720,6 +720,17 @@ fn assert_shown_at_the_source_cadence(clip: &std::path::Path, start_secs: f64, f
         (shown_fps - source_fps).abs() <= 2.0 * source_fps / shown,
         "{case}: shown {shown_fps:.2} fps of a {source_fps:.2} fps source: {video}"
     );
+    if let Some(hold_ms) = video["startup_hold_ms"].as_f64() {
+        let wait_ms = video["clock_wait_ms"].as_f64().expect("clock_wait_ms");
+        assert!(
+            wait_ms <= callback_ms + 2.0 * period_ms,
+            "{case}: the audio clock started {wait_ms:.1} ms after the picture: {video}"
+        );
+        assert!(
+            hold_ms - wait_ms <= 2.25 * period_ms,
+            "{case}: the first picture stayed {hold_ms:.1} ms with a {wait_ms:.1} ms clock wait: {video}"
+        );
+    }
     assert!(
         j["last_pts_s"].as_f64().expect("last pts") >= start_secs,
         "{case}: {j}"
