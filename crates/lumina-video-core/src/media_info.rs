@@ -391,16 +391,21 @@ impl MediaInfoHandle {
     }
 
     pub fn cue_at(&self, position: Duration) -> Option<String> {
+        let active: Vec<String> = self.cues_at(position).into_iter().map(|c| c.text).collect();
+        (!active.is_empty()).then(|| active.join("\n"))
+    }
+
+    pub fn cues_at(&self, position: Duration) -> Vec<EmbeddedCue> {
         let state = self.state();
         if state.info.selected_subtitle.is_none() && !state.info.subtitle_tracks.is_empty() {
-            return None;
+            return Vec::new();
         }
         let selected_id = state
             .info
             .selected_subtitle
             .and_then(|i| state.info.subtitle_tracks.iter().find(|t| t.index == i))
             .map(|t| t.id.as_str());
-        let active: Vec<&str> = state
+        state
             .cues
             .iter()
             .filter(|c| c.start <= position && position < c.end)
@@ -408,13 +413,8 @@ impl MediaInfoHandle {
                 (Some(s), Some(sel)) => s == sel,
                 _ => true,
             })
-            .map(|c| c.text.as_str())
-            .collect();
-        if active.is_empty() {
-            None
-        } else {
-            Some(active.join("\n"))
-        }
+            .cloned()
+            .collect()
     }
 }
 

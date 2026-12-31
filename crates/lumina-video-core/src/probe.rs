@@ -17,7 +17,7 @@ use crate::playback_plan::{
 };
 use crate::report::route_json;
 pub use crate::report::{
-    options_json, AudioSwitch, CheckOptions, ProbeOptions, RefreshPolicy, Report,
+    options_json, AudioSwitch, CheckOptions, ProbeOptions, RefreshPolicy, Report, SubtitleChoice,
 };
 
 fn dec_json(d: &DecoderCaps) -> Value {
@@ -1736,6 +1736,15 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     {
         meter.set_refresh_hz(mhz as f32 / 1000.0);
     }
+    let mut cues = options
+        .probe
+        .subtitles
+        .as_ref()
+        .map(crate::cue_watch::CueWatch::open)
+        .transpose()?;
+    if let Some(track) = cues.as_ref().and_then(|c| c.embedded_track()) {
+        player.select_subtitle_track(Some(track));
+    }
     let limit = Duration::from_secs_f64(options.seconds);
     if options.probe.start_secs > 0.0 {
         player.seek(Duration::from_secs_f64(options.probe.start_secs));
@@ -1779,7 +1788,16 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
     while play_start.elapsed() < limit + pause_state.total()
         && (!player.is_eos() || rewind.waiting())
     {
+        let jumped = rewind.from.is_none();
         rewind.step(&mut player, play_start.elapsed(), last_pts);
+        if let Some(cues) = cues.as_mut() {
+            if jumped && rewind.from.is_some() {
+                cues.jumped();
+                last_pts = rewind.to;
+            }
+            let picture = first_frame_ms.map(|_| last_pts);
+            cues.observe(player.position(), picture, |at| player.embedded_cues_at(at));
+        }
         pause_state.step(&mut player, play_start.elapsed());
         switch_state.step(&mut player, play_start.elapsed());
         if pause_state.holding() {
@@ -2033,6 +2051,7 @@ pub fn check(source: &str, options: &CheckOptions) -> Result<Report, String> {
         }),
     };
     report.json["audio"]["played"] = played_json(&player);
+    report.json["subtitles"] = cues.as_ref().map_or(Value::Null, |c| c.json());
     report.json["audio"]["host"] = json!(audio_host_name());
     report.json["decoder"] = decoder_pair;
     report.json["hls"] = hls_json(player.media_info().hls);

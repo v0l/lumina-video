@@ -34,6 +34,22 @@ pub struct ProbeOptions {
     pub field_route: Option<crate::gpu_video::FieldRoute>,
     pub null_audio_frames: Option<u32>,
     pub decoder_override: Option<crate::playback_plan::DecoderOverride>,
+    pub subtitles: Option<SubtitleChoice>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SubtitleChoice {
+    Embedded(u32),
+    External(String),
+}
+
+impl From<&str> for SubtitleChoice {
+    fn from(value: &str) -> SubtitleChoice {
+        match value.parse() {
+            Ok(index) => SubtitleChoice::Embedded(index),
+            Err(_) => SubtitleChoice::External(value.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

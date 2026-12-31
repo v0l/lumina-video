@@ -1419,6 +1419,13 @@ impl CorePlayer {
             .unwrap_or_default()
     }
 
+    pub fn embedded_cues_at(&self, position: Duration) -> Vec<crate::media_info::EmbeddedCue> {
+        self.media_info
+            .as_ref()
+            .map(|m| m.cues_at(position))
+            .unwrap_or_default()
+    }
+
     pub fn embedded_subtitle_at(&self, position: Duration) -> Option<String> {
         self.media_info.as_ref().and_then(|m| m.cue_at(position))
     }

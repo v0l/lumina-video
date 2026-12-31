@@ -1802,6 +1802,47 @@ fn the_headless_check_switches_the_track_and_prints_the_route_before_and_after()
     assert!(refused.contains("no audio track to switch to"), "{refused}");
 }
 
+#[test]
+fn the_headless_check_measures_cues_against_the_picture_of_the_platform_layer() {
+    use lumina_video_core::player_builder::PresentedLayer;
+    use lumina_video_core::presented::check_presented;
+    use lumina_video_core::probe::{ProbeOptions, SubtitleChoice};
+    let file = std::env::temp_dir().join(format!("presented-cues-{}.vtt", std::process::id()));
+    std::fs::write(
+        &file,
+        "WEBVTT\n\n00:00:00.300 --> 00:00:00.500\none\n\n00:00:00.700 --> 00:00:00.900\ntwo\n",
+    )
+    .unwrap();
+    let mut caps = tv_caps(true);
+    caps.entries
+        .extend([pcm_entry(), bitstream_entry("ac3", 6)]);
+    let layer = PresentedLayer::new(FakeBackend::shared(Script::new(caps)), (1920, 1080))
+        .with_window("window-1")
+        .with_media(
+            Arc::new(FakeOpener {
+                info: satip_channel(true),
+                seeks: Arc::new(Mutex::new(Vec::new())),
+                count: 2_000,
+                slow: None,
+            }),
+            Arc::new(FakeDecoders),
+        )
+        .with_sound(c4_earc());
+    let check = |subtitles: &str| {
+        let options = ProbeOptions {
+            subtitles: Some(SubtitleChoice::from(subtitles)),
+            ..ProbeOptions::default()
+        };
+        check_presented("satip://channel", &options, 1.5, None, layer.clone())
+    };
+    let j = check(file.to_str().unwrap()).unwrap().json;
+    assert_eq!(j["subtitles"]["cues_in_file"], 2, "{j:#}");
+    assert_eq!(j["subtitles"]["cues"][1]["text"], "two", "{j:#}");
+    let refused = check("0").err().unwrap();
+    assert!(refused.contains("no embedded subtitles"), "{refused}");
+    let _ = std::fs::remove_file(file);
+}
+
 fn bbc_one_with_narration_first() -> ContainerInfo {
     let mut info = media("h264", "mp2");
     info.streams[1].language = Some("NAR".into());
@@ -2149,6 +2190,10 @@ impl CuedPlay {
 fn assert_cues_meet_the_picture(what: &str, appeared: &[(f64, f64)]) {
     assert!(appeared.len() >= 2, "{what}: {appeared:?}");
     for (start, picture) in appeared {
+        println!(
+            "{what}: picture minus cue {:+.0} ms",
+            (picture - start) * 1000.0
+        );
         assert!(
             (picture - start).abs() < CUE_TOLERANCE,
             "{what}: the cue of {start:.2} s came up over the picture of {picture:.3} s, {:+.0} ms off",

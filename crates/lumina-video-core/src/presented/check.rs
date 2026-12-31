@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use crate::media_info::redact_credentials;
 use crate::player_api::{PlayerEvent, Track};
 use crate::player_builder::{BuiltPlayer, PlayerBuilder, PresentedLayer, PresentedSession};
-use crate::probe::{next_audio_track, AudioSwitch, ProbeOptions, Report};
+use crate::probe::{next_audio_track, AudioSwitch, ProbeOptions, Report, SubtitleChoice};
 
 const POLL: Duration = Duration::from_millis(5);
 
@@ -18,12 +18,17 @@ struct Seen {
     waiting_since: Option<Instant>,
     failure: Option<String>,
     ended: bool,
+    position: Option<Duration>,
+    cues: Option<crate::cue_watch::CueWatch>,
 }
 
 impl Seen {
     fn take(&mut self, session: &mut PresentedSession) {
         for event in session.poll() {
             match event {
+                PlayerEvent::Position(s) => {
+                    self.position = Some(Duration::from_secs_f64(s.max(0.0)));
+                }
                 PlayerEvent::Tracks(t) => self.tracks = t,
                 PlayerEvent::Buffering(percent) => {
                     let waiting = percent < 100;
@@ -45,6 +50,18 @@ impl Seen {
         }
     }
 
+    fn watch_cues(&mut self, session: &PresentedSession) {
+        let (Some(cues), Some(position)) = (self.cues.as_mut(), self.position) else {
+            return;
+        };
+        let picture = session
+            .reading()
+            .feed
+            .and_then(|f| f.displayed_pts_us)
+            .map(|us| Duration::from_micros(us.max(0) as u64));
+        cues.observe(position, picture, |_| Vec::new());
+    }
+
     fn rebuffer_time(&self) -> Duration {
         self.rebuffered + self.waiting_since.map_or(Duration::ZERO, |s| s.elapsed())
     }
@@ -57,6 +74,7 @@ impl Seen {
         let from = session.reading();
         while began.elapsed() < length && !self.ended && self.failure.is_none() {
             self.take(session);
+            self.watch_cues(session);
             std::thread::sleep(POLL);
         }
         let to = session.reading();
@@ -88,6 +106,15 @@ pub fn check_presented(
     switch: Option<&AudioSwitch>,
     layer: PresentedLayer,
 ) -> Result<Report, String> {
+    let cues = match &probe.subtitles {
+        Some(SubtitleChoice::Embedded(_)) => {
+            return Err("the platform layer has no embedded subtitles, give a subtitle file".into())
+        }
+        choice => choice
+            .as_ref()
+            .map(crate::cue_watch::CueWatch::open)
+            .transpose()?,
+    };
     let mut builder = PlayerBuilder::new(crate::probe::url_of(source))
         .audio_preference(probe.preference)
         .start_at(probe.start_secs as u32)
@@ -101,7 +128,10 @@ pub fn check_presented(
     let BuiltPlayer::Presented(mut session) = builder.negotiate().open()? else {
         return Err("the plan does not show this source on the platform layer".into());
     };
-    let mut seen = Seen::default();
+    let mut seen = Seen {
+        cues,
+        ..Seen::default()
+    };
     seen.take(&mut session);
     let total = Duration::from_secs_f64(seconds);
     let mut switched = Value::Null;
@@ -137,6 +167,7 @@ pub fn check_presented(
             "played": before,
             "audio_switch": switched,
             "played_after_switch": after,
+            "subtitles": seen.cues.as_ref().map(|c| c.json()),
             "ended": seen.ended,
             "failure": seen.failure.map(|f| redact_credentials(&f)),
             "log": log.iter().map(|l| redact_credentials(l)).collect::<Vec<_>>(),

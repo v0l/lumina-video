@@ -54,6 +54,8 @@ pub mod colour;
 pub mod colour_parse;
 pub mod colour_pipeline;
 pub mod compositor_output;
+#[cfg(probe_backend)]
+pub mod cue_watch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod decode_attempts;
 #[cfg(not(target_arch = "wasm32"))]
