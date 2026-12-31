@@ -2220,6 +2220,38 @@ fn an_external_subtitle_comes_up_with_the_picture_the_platform_shows_not_with_th
 }
 
 #[test]
+fn a_pause_holds_the_position_on_the_picture_and_cues_still_meet_it_after() {
+    let mut play = CuedPlay::start(Duration::ZERO, Some(Duration::from_secs(600)), 0);
+    play.run(2.0);
+    play.rig.player.toggle_pause();
+    play.run(0.2);
+    let held = play.position;
+    play.run(0.6);
+    let picture = play.base + play.playtime.unwrap();
+    assert!(
+        (play.position - held).abs() < CUE_TOLERANCE && (held - picture).abs() < CUE_TOLERANCE,
+        "paused on the picture of {picture:.3} s, the position went from {held:.3} s to {:.3} s",
+        play.position
+    );
+    play.rig.player.toggle_pause();
+    assert_cues_meet_the_picture("after a pause", &play.run(2.0));
+    play.rig.player.stop();
+}
+
+#[test]
+fn without_a_picture_reading_the_position_follows_the_sound() {
+    let mut play = CuedPlay::start(Duration::ZERO, Some(Duration::from_secs(600)), 0);
+    let events = play.rig.play_on(1.0);
+    let last = positions(&events).last().copied().unwrap();
+    let sound = play.rig.player.reading().feed.unwrap().position_secs;
+    assert!(
+        last >= 1.0 && (sound - last).abs() < CUE_TOLERANCE,
+        "the sound is at {sound:.3} s, the position says {last:.3} s"
+    );
+    play.rig.player.stop();
+}
+
+#[test]
 fn after_a_seek_the_position_waits_for_the_new_picture() {
     for origin in [Duration::ZERO, SATIP_ORIGIN] {
         let mut play = CuedPlay::start(origin, Some(Duration::from_secs(600)), 0);
