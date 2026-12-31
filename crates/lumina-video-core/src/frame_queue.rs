@@ -2241,6 +2241,97 @@ mod tests {
             }
         }
 
+        struct ToSync {
+            video_packets: u64,
+            device_time: Duration,
+            worst_offset: Duration,
+        }
+
+        fn play_to_sync(from: Duration) -> ToSync {
+            const TICK: Duration = Duration::from_millis(10);
+            const BLOCK: usize = 1536;
+            let (mut video, video_packets) = crate::media_decoder::one_second_gop_decoder();
+            let mut rig = Rig::new();
+            rig.handle.set_available(true);
+            let queue = FrameQueue::new(64);
+            let mut scheduler = crate::frame_scheduler::FrameScheduler::new();
+            scheduler.set_audio_handle(rig.handle.clone());
+            let mut wall = Duration::from_secs(500);
+            scheduler.start_at(wall);
+            if !from.is_zero() {
+                video.seek(from).expect("seek");
+                scheduler.seek_at(wall, from);
+                rig.send(DecodeCommand::Seek(from));
+            }
+            let asked = rig.source.seeks.last().copied().unwrap_or_default();
+            let mut audio_pts = Duration::from_secs(asked.as_secs());
+
+            let mut device_time = Duration::ZERO;
+            let mut worst_offset = Duration::ZERO;
+            let mut shown = None;
+            while shown.is_none_or(|at| at < from + Duration::from_millis(500)) {
+                assert!(
+                    device_time < Duration::from_secs(30),
+                    "never reached the resume point, showing {shown:?}"
+                );
+                while queue.len() < 8 {
+                    queue.push(video.decode_next().expect("decode").expect("frame"));
+                }
+                while rig.feed.pending_samples() < PER_SECOND / 5 {
+                    let samples = crate::audio::AudioSamples {
+                        data: vec![0.5; BLOCK * 2],
+                        sample_rate: RATE,
+                        channels: 2,
+                        pts: audio_pts,
+                    };
+                    audio_pts += Duration::from_secs_f64(BLOCK as f64 / f64::from(RATE));
+                    rig.feed.write(&samples);
+                }
+                rig.feed.service();
+                if let Some(frame) = scheduler.get_next_frame_at(&queue, wall) {
+                    let new = shown != Some(frame.pts);
+                    shown = Some(frame.pts);
+                    if new && frame.pts >= from {
+                        let audio = rig.handle.position_for_sync();
+                        worst_offset = worst_offset.max(audio.abs_diff(frame.pts));
+                    }
+                }
+                wall += TICK;
+                device_time += TICK;
+                rig.play_seconds(TICK.as_secs_f32());
+            }
+            ToSync {
+                video_packets: video_packets(),
+                device_time,
+                worst_offset,
+            }
+        }
+
+        #[test]
+        fn a_resume_mid_gop_is_in_sync_at_the_resume_point_on_the_sink_path() {
+            const FRAME: Duration = Duration::from_millis(40);
+            const GOP_FRAMES: u64 = 25;
+            let start = play_to_sync(Duration::ZERO);
+            let resume = play_to_sync(Duration::from_millis(10_520));
+            assert!(
+                resume.video_packets <= start.video_packets + GOP_FRAMES,
+                "resume decoded {} packets, the start {}",
+                resume.video_packets,
+                start.video_packets
+            );
+            assert!(
+                resume.device_time <= start.device_time + FRAME * 2,
+                "resume took {:?} of device time, the start {:?}",
+                resume.device_time,
+                start.device_time
+            );
+            assert!(
+                resume.worst_offset <= FRAME,
+                "audio is {:?} from the picture",
+                resume.worst_offset
+            );
+        }
+
         #[test]
         fn an_accepted_track_switch_keeps_the_player_channel_count() {
             let mut rig = Rig::new();
