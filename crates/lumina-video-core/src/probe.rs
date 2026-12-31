@@ -160,15 +160,14 @@ fn display_json(d: &ConnectedDisplay) -> Value {
 
 #[cfg(feature = "hwmedia")]
 fn platform_audio() -> Vec<crate::audio_passthrough::PlatformAudio> {
-    let (caps, _) = crate::capabilities::hwmedia_backend_report();
-    caps.entries
-        .iter()
+    crate::capabilities::hwmedia_audio_caps()
+        .entries
+        .into_iter()
         .filter(|e| {
             e.direction == hwmedia::Direction::Decode
                 && e.media == hwmedia::Media::Audio
                 && e.output.present.is_some()
         })
-        .cloned()
         .collect()
 }
 

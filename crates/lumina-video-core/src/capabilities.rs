@@ -728,6 +728,18 @@ pub fn decoders_not_offered(
 }
 
 #[cfg(feature = "hwmedia")]
+pub fn hwmedia_audio_caps() -> hwmedia::Capabilities {
+    #[cfg(target_os = "linux")]
+    {
+        hwmedia::Backend::capabilities(&hwmedia::LinuxBackend::probe_for(hwmedia::Media::Audio))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        hwmedia::default_backend().capabilities()
+    }
+}
+
+#[cfg(feature = "hwmedia")]
 pub fn hwmedia_backend_report() -> (hwmedia::Capabilities, Vec<hwmedia::Error>) {
     #[cfg(target_os = "linux")]
     {
