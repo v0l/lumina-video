@@ -1675,8 +1675,16 @@ impl MediaAudioDecoder {
     }
 }
 
-#[cfg(test)]
-pub(crate) use tests::one_second_gop_decoder;
+#[cfg(all(
+    test,
+    ffmpeg_backend,
+    any(
+        all(target_os = "linux", feature = "device-audio"),
+        target_os = "macos",
+        target_os = "windows"
+    )
+))]
+pub(crate) use tests::gop::one_second_gop_decoder;
 
 #[cfg(test)]
 mod tests {
@@ -1820,79 +1828,92 @@ mod tests {
         taken: AtomicBool,
     }
 
-    struct Counted(FakeDecoder, Arc<std::sync::atomic::AtomicU64>);
+    #[cfg(all(
+        ffmpeg_backend,
+        any(
+            all(target_os = "linux", feature = "device-audio"),
+            target_os = "macos",
+            target_os = "windows"
+        )
+    ))]
+    pub(crate) mod gop {
+        use super::*;
 
-    impl VideoDecode for Counted {
-        fn send(&mut self, packet: &Packet) -> Result<(), crate::media_backend::MediaError> {
-            self.1.fetch_add(1, Ordering::SeqCst);
-            self.0.send(packet)
-        }
-        fn drain(&mut self) {}
-        fn receive(
-            &mut self,
-        ) -> Result<Receive<crate::media_backend::DecodedVideo>, crate::media_backend::MediaError>
-        {
-            self.0.receive()
-        }
-        fn flush(&mut self) {
-            self.0.flush();
-        }
-    }
+        struct Counted(FakeDecoder, Arc<std::sync::atomic::AtomicU64>);
 
-    struct CountingVideoProvider(Arc<std::sync::atomic::AtomicU64>);
+        impl VideoDecode for Counted {
+            fn send(&mut self, packet: &Packet) -> Result<(), crate::media_backend::MediaError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                self.0.send(packet)
+            }
+            fn drain(&mut self) {}
+            fn receive(
+                &mut self,
+            ) -> Result<Receive<crate::media_backend::DecodedVideo>, crate::media_backend::MediaError>
+            {
+                self.0.receive()
+            }
+            fn flush(&mut self) {
+                self.0.flush();
+            }
+        }
 
-    impl crate::media_backend::VideoDecoderProvider for CountingVideoProvider {
-        fn name(&self) -> &str {
-            "counting"
-        }
-        fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
-            FakeVideoProvider.supports(stream)
-        }
-        fn supports_raw(&self, codec: crate::media_backend::RawCodec) -> Result<(), String> {
-            FakeVideoProvider.supports_raw(codec)
-        }
-        fn open_raw(
-            &self,
-            spec: &crate::media_backend::RawVideoSpec,
-        ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
-        {
-            FakeVideoProvider.open_raw(spec)
-        }
-        fn open(
-            &self,
-            stream: &StreamInfo,
-            _: crate::media_backend::DecoderOptions,
-        ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
-            let fake = FakeDecoder {
-                queued: None,
-                height: stream.height,
-            };
-            Ok(Box::new(Counted(fake, Arc::clone(&self.0))))
-        }
-    }
+        struct CountingVideoProvider(Arc<std::sync::atomic::AtomicU64>);
 
-    pub(crate) fn one_second_gop_decoder() -> (MediaVideoDecoder, impl Fn() -> u64) {
-        let decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let providers = Arc::new(MediaProviders {
-            demuxer: Arc::new(FakeDemuxerProvider {
-                gate: Arc::default(),
-                info: ContainerInfo {
-                    streams: vec![video(0, 180)],
-                    ..Default::default()
-                },
-                seek_works: true,
-                first_key_at: 1,
-                key_every: 25,
-            }),
-            hardware_video: Vec::new(),
-            software_video: Arc::new(CountingVideoProvider(Arc::clone(&decoded))),
-            audio: Arc::new(FakeAudioProvider),
-            subtitle: Arc::new(FakeSubtitleProvider),
-            decoder_override: None,
-            gpu: None,
-        });
-        let decoder = MediaVideoDecoder::open_with("fake://gop", providers, false).expect("open");
-        (decoder, move || decoded.load(Ordering::SeqCst))
+        impl crate::media_backend::VideoDecoderProvider for CountingVideoProvider {
+            fn name(&self) -> &str {
+                "counting"
+            }
+            fn supports(&self, stream: &StreamInfo) -> Result<(), String> {
+                FakeVideoProvider.supports(stream)
+            }
+            fn supports_raw(&self, codec: crate::media_backend::RawCodec) -> Result<(), String> {
+                FakeVideoProvider.supports_raw(codec)
+            }
+            fn open_raw(
+                &self,
+                spec: &crate::media_backend::RawVideoSpec,
+            ) -> Result<crate::media_backend::RawVideoDecoder, crate::media_backend::MediaError>
+            {
+                FakeVideoProvider.open_raw(spec)
+            }
+            fn open(
+                &self,
+                stream: &StreamInfo,
+                _: crate::media_backend::DecoderOptions,
+            ) -> Result<Box<dyn VideoDecode>, crate::media_backend::MediaError> {
+                let fake = FakeDecoder {
+                    queued: None,
+                    height: stream.height,
+                };
+                Ok(Box::new(Counted(fake, Arc::clone(&self.0))))
+            }
+        }
+
+        pub(crate) fn one_second_gop_decoder() -> (MediaVideoDecoder, impl Fn() -> u64) {
+            let decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let providers = Arc::new(MediaProviders {
+                demuxer: Arc::new(FakeDemuxerProvider {
+                    gate: Arc::default(),
+                    info: ContainerInfo {
+                        streams: vec![video(0, 180)],
+                        ..Default::default()
+                    },
+                    seek_works: true,
+                    first_key_at: 1,
+                    key_every: 25,
+                }),
+                hardware_video: Vec::new(),
+                software_video: Arc::new(CountingVideoProvider(Arc::clone(&decoded))),
+                audio: Arc::new(FakeAudioProvider),
+                subtitle: Arc::new(FakeSubtitleProvider),
+                decoder_override: None,
+                gpu: None,
+            });
+            let decoder =
+                MediaVideoDecoder::open_with("fake://gop", providers, false).expect("open");
+            (decoder, move || decoded.load(Ordering::SeqCst))
+        }
     }
 
     struct FakeDemuxer {
