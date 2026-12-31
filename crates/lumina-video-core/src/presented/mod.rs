@@ -5,6 +5,7 @@ mod options;
 mod platform_pcm;
 mod player;
 mod seam;
+mod shown_position;
 pub mod sound_output;
 pub mod sync_watch;
 pub mod video_feed;

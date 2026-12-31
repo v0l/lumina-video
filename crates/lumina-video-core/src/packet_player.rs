@@ -430,6 +430,10 @@ impl<S: PacketSink> PacketPlayer<S> {
         self.paused
     }
 
+    pub fn demux_can_seek(&self) -> bool {
+        self.demux.can_seek()
+    }
+
     pub fn position_secs(&self) -> f64 {
         secs_of(self.position_us)
     }

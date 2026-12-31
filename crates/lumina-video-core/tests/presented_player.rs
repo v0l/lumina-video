@@ -2025,6 +2025,174 @@ fn play_with_a_picture(
     }
 }
 
+const CUE_EVERY: f64 = 0.5;
+const CUE_LENGTH: f64 = 0.25;
+const PICTURE_BEHIND_FEED: f64 = 0.95;
+const CUE_TOLERANCE: f64 = 0.06;
+
+fn external_cues() -> lumina_video_core::subtitles::SubtitleTrack {
+    let stamp = |secs: f64| {
+        let ms = (secs * 1000.0).round() as u64;
+        format!(
+            "{:02}:{:02}:{:02},{:03}",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000
+        )
+    };
+    let srt: String = (0..1200)
+        .map(|n| {
+            let start = f64::from(n) * CUE_EVERY;
+            format!(
+                "{}\n{} --> {}\ncue {n}\n\n",
+                n + 1,
+                stamp(start),
+                stamp(start + CUE_LENGTH)
+            )
+        })
+        .collect();
+    lumina_video_core::subtitles::SubtitleTrack::from_srt(&srt).unwrap()
+}
+
+struct CuedPlay {
+    rig: RouteRig,
+    now: Arc<Mutex<f64>>,
+    cues: lumina_video_core::subtitles::SubtitleTrack,
+    position: f64,
+    base: f64,
+    playtime: Option<f64>,
+}
+
+impl CuedPlay {
+    fn start(origin: Duration, duration: Option<Duration>, at: u32) -> CuedPlay {
+        let now = Arc::new(Mutex::new(0.0));
+        let mut info = media("hevc", "ac3");
+        info.duration = duration;
+        for s in &mut info.streams {
+            s.start_time = Some(origin);
+        }
+        let mut rig = route_rig_from(
+            vec![pcm_entry(), bitstream_entry("ac3", 6)],
+            Arc::new(FakeOpener {
+                info,
+                seeks: Arc::new(Mutex::new(Vec::new())),
+                count: 20_000,
+                slow: None,
+            }),
+            Arc::new(FakeDecoders),
+            vec![],
+        );
+        let clock = now.clone();
+        rig.player = rig
+            .player
+            .with_clock(Arc::new(move || *clock.lock().unwrap()));
+        rig.player.start("fake://film", at).unwrap();
+        CuedPlay {
+            rig,
+            now,
+            cues: external_cues(),
+            position: f64::from(at),
+            base: f64::from(at),
+            playtime: None,
+        }
+    }
+
+    fn seek(&mut self, to: f64) {
+        self.rig.player.seek_to(to);
+        self.base = to;
+    }
+
+    fn run(&mut self, secs: f64) -> Vec<(f64, f64)> {
+        let from = *self.now.lock().unwrap();
+        let real = std::time::Instant::now();
+        let mut appeared = Vec::new();
+        let mut showing = self.cue();
+        while real.elapsed().as_secs_f64() < secs {
+            *self.now.lock().unwrap() = from + real.elapsed().as_secs_f64();
+            let fed = self
+                .rig
+                .player
+                .reading()
+                .feed
+                .map_or(0.0, |f| f.position_secs);
+            let fresh = fed - PICTURE_BEHIND_FEED - self.base;
+            if fresh >= 0.0 {
+                self.playtime = Some(fresh);
+            }
+            let picture = self.playtime.map(|p| self.base + p);
+            self.rig.pipeline.lock().unwrap().shown_us = picture.map(|p| (p * 1e6) as i64);
+            for e in self.rig.player.poll() {
+                if let PlayerEvent::Position(s) = e {
+                    self.position = s;
+                }
+            }
+            let cue = self.cue();
+            if let (Some(start), Some(picture), true) = (cue, picture, cue != showing) {
+                if fresh >= 0.0 && start > self.base {
+                    appeared.push((start, picture));
+                }
+            }
+            showing = cue;
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        appeared
+    }
+
+    fn cue(&self) -> Option<f64> {
+        self.cues
+            .get_cue_at(Duration::from_secs_f64(self.position.max(0.0)))
+            .map(|c| c.start.as_secs_f64())
+    }
+}
+
+fn assert_cues_meet_the_picture(what: &str, appeared: &[(f64, f64)]) {
+    assert!(appeared.len() >= 2, "{what}: {appeared:?}");
+    for (start, picture) in appeared {
+        assert!(
+            (picture - start).abs() < CUE_TOLERANCE,
+            "{what}: the cue of {start:.2} s came up over the picture of {picture:.3} s, {:+.0} ms off",
+            (picture - start) * 1000.0
+        );
+    }
+}
+
+#[test]
+fn an_external_subtitle_comes_up_with_the_picture_the_platform_shows_not_with_the_sound_it_was_fed()
+{
+    let film = Some(Duration::from_secs(600));
+    let sources = [
+        ("film", Duration::ZERO, film, 0),
+        ("resumed film", Duration::ZERO, film, 540),
+        ("recording", SATIP_ORIGIN, film, 30),
+        ("live channel", SATIP_ORIGIN, None, 0),
+    ];
+    for (what, origin, duration, at) in sources {
+        let mut play = CuedPlay::start(origin, duration, at);
+        assert_cues_meet_the_picture(what, &play.run(3.0));
+        play.rig.player.stop();
+    }
+}
+
+#[test]
+fn after_a_seek_the_position_waits_for_the_new_picture() {
+    for origin in [Duration::ZERO, SATIP_ORIGIN] {
+        let mut play = CuedPlay::start(origin, Some(Duration::from_secs(600)), 0);
+        play.run(1.6);
+        for to in [200.0, 40.0] {
+            play.seek(to);
+            play.run(0.4);
+            assert!(
+                (play.position - to).abs() < CUE_TOLERANCE,
+                "no picture of {to} s is up yet, the position says {:.3} s",
+                play.position
+            );
+            assert_cues_meet_the_picture(&format!("seek to {to}"), &play.run(2.6));
+        }
+        play.rig.player.stop();
+    }
+}
+
 #[test]
 fn a_picture_and_sound_that_stay_together_are_never_restarted_and_ones_that_part_are() {
     use lumina_video_core::presented::sync_watch::{HOLD, SETTLE, TOLERANCE};

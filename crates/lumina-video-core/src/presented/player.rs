@@ -106,7 +106,7 @@ pub struct PresentedPlayer {
     slow_polls: u32,
     sync: super::sync_watch::SyncWatch,
     resyncs: u32,
-    picture_at_restart: Option<i64>,
+    shown: super::shown_position::ShownPosition,
     sound: super::sound_output::SoundSource,
 }
 
@@ -140,7 +140,7 @@ impl PresentedPlayer {
             slow_polls: 0,
             sync: Default::default(),
             resyncs: 0,
-            picture_at_restart: None,
+            shown: super::shown_position::ShownPosition::starting_at(0.0),
             sound: Arc::new(|| {
                 crate::audio_passthrough::PlatformOutput::Unread(
                     "no sound output reader was given".into(),
@@ -677,6 +677,7 @@ impl PresentedPlayer {
             None => (None, None),
         };
         self.open = Some(PacketPlayer::new(inner, start_secs, route.sink, audio));
+        self.shown = super::shown_position::ShownPosition::starting_at(f64::from(start_secs));
         if let Some(p) = self.open.as_mut() {
             p.set_stall_target_duration(crate::hls_open::live_target_duration_secs(url));
         }
@@ -744,9 +745,17 @@ impl PresentedPlayer {
             }
         }
         let finished = p.is_finished();
+        self.shown.observe(
+            Duration::from_secs_f64(now.max(0.0)),
+            p.sink().and_then(|s| s.displayed_pts_us()),
+            p.position_secs(),
+            !p.is_paused(),
+        );
         for e in out {
             match e {
-                PacketEvent::Position(s) => self.events.push_back(PlayerEvent::Position(s)),
+                PacketEvent::Position(s) => self
+                    .events
+                    .push_back(PlayerEvent::Position(self.shown.for_event(s))),
                 PacketEvent::Note(n) => {
                     if n.starts_with("audio ended") {
                         tracing::info!("presented: {n}");
@@ -781,14 +790,7 @@ impl PresentedPlayer {
         let Some(p) = self.open.as_ref() else {
             return;
         };
-        let picture = p.sink().and_then(|s| s.displayed_pts_us());
-        let picture = match self.picture_at_restart {
-            Some(stale) if picture == Some(stale) => None,
-            _ => {
-                self.picture_at_restart = None;
-                picture
-            }
-        };
+        let picture = self.shown.picture_us();
         if let Some(a) = p.audio() {
             a.handle()
                 .set_shown_picture(picture.map(|us| Duration::from_micros(us.max(0) as u64)));
@@ -829,7 +831,7 @@ impl PresentedPlayer {
     }
 
     fn position_secs(&self) -> f64 {
-        self.open.as_ref().map(|p| p.position_secs()).unwrap_or(0.0)
+        self.open.as_ref().map_or(0.0, |_| self.shown.secs())
     }
 
     fn duration_secs(&self) -> f64 {
@@ -841,11 +843,15 @@ impl PresentedPlayer {
         let Some(p) = self.open.as_mut() else {
             return;
         };
-        self.picture_at_restart = p.sink().and_then(|s| s.displayed_pts_us());
+        let before = p.sink().and_then(|s| s.displayed_pts_us());
         if let Some(a) = p.audio() {
             a.handle().set_shown_picture(None);
         }
-        if let Err(e) = p.seek(secs) {
+        let sought = p.seek(secs);
+        if p.demux_can_seek() {
+            self.shown.restart(p.position_secs(), before);
+        }
+        if let Err(e) = sought {
             self.fail(e);
         }
     }
