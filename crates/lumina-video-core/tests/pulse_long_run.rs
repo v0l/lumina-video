@@ -12,12 +12,8 @@ use lumina_video_core::player::CorePlayer;
 use lumina_video_core::pulse_clients::open_connections;
 
 fn open_with(policy: &AudioBufferPolicy) -> Result<(), String> {
-    let (mut player, _producer) = AudioPlayer::new_ring_buffer(
-        RingBufferConfig::for_vod(48_000, 2),
-        None,
-        None,
-        policy,
-    )?;
+    let (mut player, _producer) =
+        AudioPlayer::new_ring_buffer(RingBufferConfig::for_vod(48_000, 2), None, None, policy)?;
     player.play();
     std::thread::sleep(Duration::from_millis(50));
     Ok(())
