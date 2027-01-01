@@ -66,13 +66,38 @@ pub fn reject_host(id: cpal::HostId, reason: &str) -> bool {
     another_left
 }
 
-fn replace_rejected(wanted: cpal::HostId) -> cpal::Host {
+fn usable_now(wanted: cpal::HostId) -> cpal::HostId {
     let rejected = REJECTED_HOSTS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let id = usable_host(wanted, &cpal::available_hosts(), &rejected);
-    cpal::host_from_id(id).unwrap_or_else(|_| cpal::default_host())
+    usable_host(wanted, &cpal::available_hosts(), &rejected)
+}
+
+fn replace_rejected(wanted: cpal::HostId) -> cpal::Host {
+    cpal::host_from_id(usable_now(wanted)).unwrap_or_else(|_| cpal::default_host())
+}
+
+fn open_failure(id: cpal::HostId, error: &cpal::Error) -> Option<String> {
+    (id.name() == "PulseAudio").then(|| format!("audio server refused the connection: {error}"))
+}
+
+pub(crate) fn output_host() -> Result<cpal::Host, String> {
+    let forced = *PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner());
+    let id = match forced {
+        Some(id) => id,
+        None => usable_now(system_host_id()),
+    };
+    match cpal::host_from_id(id) {
+        Ok(host) => Ok(host),
+        Err(e) => match open_failure(id, &e) {
+            Some(refused) => {
+                tracing::error!("{refused}");
+                Err(refused)
+            }
+            None => Ok(system_host()),
+        },
+    }
 }
 
 pub fn set_host_named(name: &str) -> Result<(), String> {
@@ -287,8 +312,20 @@ fn has_sink_node(listed: &[(String, cpal::DeviceDirection)]) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+fn pulse_server_answers() -> bool {
+    std::env::var("PULSE_SERVER").is_ok_and(|server| {
+        let path = server.strip_prefix("unix:").unwrap_or(&server);
+        probe_pulse_socket(std::path::Path::new(path)).is_ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn open_host(id: cpal::HostId) -> Result<(), String> {
-    let host = cpal::host_from_id(id).map_err(|e| e.to_string())?;
+    let host = match cpal::host_from_id(id) {
+        Ok(host) => host,
+        Err(e) if pulse_server_answers() && open_failure(id, &e).is_some() => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
     if id.name() != "PipeWire" {
         return Ok(());
     }
@@ -387,9 +424,12 @@ fn choose_host(
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 pub fn system_host() -> cpal::Host {
-    if let Some(host) = forced_host() {
-        return host;
-    }
+    forced_host().unwrap_or_else(|| replace_rejected(system_host_id()))
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn system_host_id() -> cpal::HostId {
     static CHOSEN: std::sync::OnceLock<cpal::HostId> = std::sync::OnceLock::new();
     let id = *CHOSEN.get_or_init(|| {
         let candidates: Vec<std::path::PathBuf> = PULSE_SOCKET_CANDIDATES
@@ -421,12 +461,17 @@ pub fn system_host() -> cpal::Host {
         }
         chosen
     });
-    replace_rejected(id)
+    id
 }
 
 #[cfg(not(target_os = "linux"))]
 pub fn system_host() -> cpal::Host {
-    forced_host().unwrap_or_else(|| replace_rejected(cpal::default_host().id()))
+    forced_host().unwrap_or_else(|| replace_rejected(system_host_id()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn system_host_id() -> cpal::HostId {
+    cpal::default_host().id()
 }
 
 pub(crate) fn ends_stream(kind: cpal::ErrorKind) -> bool {
@@ -518,7 +563,7 @@ pub fn play_test_tone(
     use crate::audio::AudioHandle;
     use crate::audio_ring_buffer::RingBufferConfig;
 
-    let host = system_host();
+    let host = output_host()?;
     let device = match device_id {
         Some(id) => find_device(&host, id).ok_or_else(|| format!("{id}: no such audio output"))?,
         None => open_output_device(&host)?,

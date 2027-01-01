@@ -1265,7 +1265,7 @@ mod cpal_impl {
         }
 
         pub fn device_max_channels() -> Result<u16, String> {
-            let host = crate::audio_output::system_host();
+            let host = crate::audio_output::output_host()?;
             let device = crate::audio_output::open_output_device(&host)?;
             let default = device
                 .default_output_config()
@@ -1294,7 +1294,7 @@ mod cpal_impl {
             policy: &crate::audio_buffer::AudioBufferPolicy,
         ) -> Result<(Self, RingBufferProducer), String> {
             loop {
-                let host = crate::audio_output::system_host();
+                let host = crate::audio_output::output_host()?;
                 let host_id = host.id();
                 let device = crate::audio_output::open_output_device(&host);
                 let result = device.and_then(|device| {
@@ -1542,7 +1542,7 @@ mod cpal_impl {
 
         /// Queries the default output device sample rate without creating a stream.
         pub fn query_device_sample_rate() -> Result<u32, String> {
-            let host = crate::audio_output::system_host();
+            let host = crate::audio_output::output_host()?;
             let device = crate::audio_output::open_output_device(&host)?;
             let config = device
                 .default_output_config()
