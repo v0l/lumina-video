@@ -21,11 +21,7 @@ fn is_connected_to(fd: RawFd, server: &Path) -> bool {
 
 fn server_name() -> Option<PathBuf> {
     let probe = UnixStream::connect(pulseaudio::socket_path_from_env()?).ok()?;
-    probe
-        .peer_addr()
-        .ok()?
-        .as_pathname()
-        .map(Path::to_path_buf)
+    probe.peer_addr().ok()?.as_pathname().map(Path::to_path_buf)
 }
 
 pub fn open_connections() -> usize {
