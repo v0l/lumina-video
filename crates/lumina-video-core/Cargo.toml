@@ -48,6 +48,7 @@ drm = "0.15"
 libc = { version = "0.2" }
 libloading = "0.8"
 pollster = "0.4"
+pulseaudio = { version = "0.3", optional = true }
 serde_json = "1"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
@@ -140,7 +141,7 @@ tokio = { workspace = true }
 [features]
 default = ["ffmpeg", "device-audio", "pipewire"]
 ffmpeg = ["dep:ffmpeg-next"]
-device-audio = ["dep:cpal"]
+device-audio = ["dep:cpal", "dep:pulseaudio"]
 pipewire = ["device-audio", "cpal/pipewire"]
 hwmedia = ["hwmedia/wgpu", "hwmedia/nvidia", "hwmedia/vaapi", "hwmedia/v4l2", "hwmedia/webos"]
 tv-pipeline = ["hwmedia/webos"]

@@ -1232,6 +1232,8 @@ mod cpal_impl {
         state: AudioState,
         /// Shared flag: true while playback is active (read by cpal callback).
         playing: Arc<AtomicBool>,
+        #[cfg(target_os = "linux")]
+        _log_on_close: crate::pulse_clients::LogOnClose,
     }
 
     impl AudioPlayer {
@@ -1535,6 +1537,8 @@ mod cpal_impl {
                 channels: device_channels,
                 state: AudioState::Paused,
                 playing,
+                #[cfg(target_os = "linux")]
+                _log_on_close: crate::pulse_clients::LogOnClose(host_name == "PulseAudio"),
             };
 
             Ok((player, producer))

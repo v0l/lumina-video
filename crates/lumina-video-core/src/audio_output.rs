@@ -74,8 +74,43 @@ fn usable_now(wanted: cpal::HostId) -> cpal::HostId {
     usable_host(wanted, &cpal::available_hosts(), &rejected)
 }
 
+#[cfg(target_os = "linux")]
+fn connect_host(id: cpal::HostId) -> Result<cpal::Host, cpal::Error> {
+    if id.name() != "PulseAudio" {
+        return cpal::host_from_id(id);
+    }
+    let host = crate::pulse_clients::handshake()
+        .map_err(|e| cpal::Error::with_message(cpal::ErrorKind::HostUnavailable, e))
+        .and_then(|()| cpal::host_from_id(id));
+    let open = crate::pulse_clients::open_connections();
+    match &host {
+        Ok(_) => {
+            tracing::info!("PulseAudio client opened, {open} connections open in this process")
+        }
+        Err(e) => tracing::warn!(
+            "PulseAudio client not opened: {e}, {open} connections open in this process"
+        ),
+    }
+    host
+}
+
+#[cfg(not(target_os = "linux"))]
+fn connect_host(id: cpal::HostId) -> Result<cpal::Host, cpal::Error> {
+    cpal::host_from_id(id)
+}
+
+#[cfg(target_os = "linux")]
+fn last_resort_host() -> cpal::Host {
+    cpal::host_from_id(cpal::HostId::Alsa).unwrap_or_else(|_| cpal::default_host())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn last_resort_host() -> cpal::Host {
+    cpal::default_host()
+}
+
 fn replace_rejected(wanted: cpal::HostId) -> cpal::Host {
-    cpal::host_from_id(usable_now(wanted)).unwrap_or_else(|_| cpal::default_host())
+    connect_host(usable_now(wanted)).unwrap_or_else(|_| last_resort_host())
 }
 
 fn open_failure(id: cpal::HostId, error: &cpal::Error) -> Option<String> {
@@ -88,7 +123,7 @@ pub(crate) fn output_host() -> Result<cpal::Host, String> {
         Some(id) => id,
         None => usable_now(system_host_id()),
     };
-    match cpal::host_from_id(id) {
+    match connect_host(id) {
         Ok(host) => Ok(host),
         Err(e) => match open_failure(id, &e) {
             Some(refused) => {
@@ -110,7 +145,7 @@ pub fn set_host_named(name: &str) -> Result<(), String> {
 
 fn forced_host() -> Option<cpal::Host> {
     let id = (*PREFERRED_HOST.lock().unwrap_or_else(|e| e.into_inner()))?;
-    match cpal::host_from_id(id) {
+    match connect_host(id) {
         Ok(host) => Some(host),
         Err(e) => {
             tracing::warn!("requested audio host {} unavailable: {e}", id.name());
@@ -321,7 +356,7 @@ fn pulse_server_answers() -> bool {
 
 #[cfg(target_os = "linux")]
 fn open_host(id: cpal::HostId) -> Result<(), String> {
-    let host = match cpal::host_from_id(id) {
+    let host = match connect_host(id) {
         Ok(host) => host,
         Err(e) if pulse_server_answers() && open_failure(id, &e).is_some() => return Ok(()),
         Err(e) => return Err(e.to_string()),
@@ -351,7 +386,7 @@ fn alias_channels(pulse_default: Option<u16>, sinks: &[u16]) -> Option<u16> {
 
 #[cfg(target_os = "linux")]
 fn pulse_default_sink() -> Option<cpal::Device> {
-    cpal::host_from_id(cpal::HostId::PulseAudio)
+    connect_host(cpal::HostId::PulseAudio)
         .ok()?
         .default_output_device()
 }
@@ -375,7 +410,7 @@ pub(crate) fn default_sink_channels(device: &cpal::Device) -> Option<u16> {
         return None;
     }
     let pulse = pulse_default_sink().and_then(|sink| sink.default_output_config().ok());
-    let host = cpal::host_from_id(device.id().ok()?.host()).ok()?;
+    let host = connect_host(device.id().ok()?.host()).ok()?;
     let sinks: Vec<u16> = host
         .output_devices()
         .ok()?

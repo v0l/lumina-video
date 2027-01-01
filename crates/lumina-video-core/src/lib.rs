@@ -131,6 +131,8 @@ pub mod presented;
 pub mod presented_pacing;
 #[cfg(probe_backend)]
 pub mod probe;
+#[cfg(all(target_os = "linux", feature = "device-audio"))]
+pub mod pulse_clients;
 #[cfg(all(
     ffmpeg_backend,
     any(target_os = "linux", target_os = "macos", target_os = "windows")
