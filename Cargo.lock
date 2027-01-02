@@ -3191,6 +3191,7 @@ dependencies = [
  "poll-promise",
  "pollster 0.4.0",
  "profiling",
+ "pulseaudio",
  "rcgen",
  "rodio",
  "rustls",
