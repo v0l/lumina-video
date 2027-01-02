@@ -98,7 +98,17 @@ impl LiveVideoDecoder {
             low_latency: true,
         };
         let (raw, path) = open_raw_decoder(providers, &spec, false).map_err(media_error)?;
-        tracing::info!("MoQ video decoder path: {path:?}");
+        tracing::info!(
+            "MoQ video decoder path: {} ({:?}) reason: {:?}",
+            match &path.path {
+                lumina_video_core::decode_path::DecodePath::Hardware { backend } => {
+                    format!("hardware via {backend}")
+                }
+                lumina_video_core::decode_path::DecodePath::Software => "software fallback".into(),
+            },
+            path.path,
+            path.reason
+        );
         Ok(Self {
             decoder: raw.decoder,
             packets: raw.packets,
@@ -493,19 +503,20 @@ pub(crate) mod tests {
             return;
         };
         let providers = default_providers().unwrap();
-        let mut hardware = match LiveVideoDecoder::open_with(
+        let mut hardware = LiveVideoDecoder::open_with(
             &providers,
             RawCodec::H264,
             Some(&extradata),
             320,
             240,
-        ) {
-            Ok(live) if !live.path().is_software() => live,
-            _ => {
-                eprintln!("no hwmedia H.264 decoder here, skipping");
-                return;
-            }
-        };
+        )
+        .unwrap();
+        if hardware.path().is_software() {
+            panic!(
+                "hwmedia H.264 decoder did not open, fell back: {:?}",
+                hardware.path()
+            );
+        }
         let mut software_providers = providers;
         software_providers.hardware_video.clear();
         let mut software = LiveVideoDecoder::open_with(
@@ -517,26 +528,110 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(software.path().is_software());
+        println!(
+            "hwmedia path: {:?} software path: {:?}",
+            hardware.path(),
+            software.path()
+        );
         let mut hardware_frames = Vec::new();
         let mut software_frames = Vec::new();
         for (i, (data, key)) in units.iter().enumerate() {
             let pts_us = i as u64 * 40_000;
             if let Some(f) = hardware.decode(data, pts_us, *key, true).unwrap() {
-                hardware_frames.push(f.pts);
+                hardware_frames.push(f);
             }
             if let Some(f) = software.decode(data, pts_us, *key, true).unwrap() {
-                software_frames.push(f.pts);
+                software_frames.push(f);
             }
         }
-        hardware_frames.extend(hardware.drain().iter().map(|f| f.pts));
-        software_frames.extend(software.drain().iter().map(|f| f.pts));
-        assert!(
-            hardware_frames.len() == software_frames.len(),
-            "hwmedia {} frames, software {} frames",
+        hardware_frames.extend(hardware.drain());
+        software_frames.extend(software.drain());
+        assert_eq!(
             hardware_frames.len(),
-            software_frames.len()
+            software_frames.len(),
+            "hwmedia frame count differs from software"
         );
-        assert_eq!(&hardware_frames[..3], &software_frames[..3]);
+        assert!(!hardware_frames.is_empty(), "no frames decoded");
+        let mut worst = 0i32;
+        for (index, (hardware_frame, software_frame)) in hardware_frames
+            .iter()
+            .zip(software_frames.iter())
+            .take(3)
+            .enumerate()
+        {
+            assert_eq!(
+                hardware_frame.pts, software_frame.pts,
+                "first frame {index} pts differ"
+            );
+            let hardware_cpu = match &hardware_frame.frame {
+                lumina_video_core::video::DecodedFrame::Cpu(cpu) => cpu,
+                other => panic!("frame {index} hardware path returned a non CPU frame: {other:?}"),
+            };
+            let software_cpu = match &software_frame.frame {
+                lumina_video_core::video::DecodedFrame::Cpu(cpu) => cpu,
+                other => panic!("frame {index} software path returned a non CPU frame: {other:?}"),
+            };
+            assert_eq!(hardware_cpu.width, software_cpu.width);
+            assert_eq!(hardware_cpu.height, software_cpu.height);
+            let hardware_planes = to_yuv420p(hardware_cpu);
+            let software_planes = to_yuv420p(software_cpu);
+            assert_eq!(hardware_planes.len(), software_planes.len());
+            for (plane_index, (hardware_plane, software_plane)) in
+                hardware_planes.iter().zip(software_planes.iter()).enumerate()
+            {
+                assert_eq!(hardware_plane.len(), software_plane.len());
+                for (hardware_value, software_value) in
+                    hardware_plane.iter().zip(software_plane.iter())
+                {
+                    worst = worst.max((i32::from(*hardware_value) - i32::from(*software_value)).abs());
+                }
+                println!(
+                    "frame {index} plane {plane_index}: {} bytes compared, worst difference {worst}",
+                    hardware_plane.len()
+                );
+            }
+        }
+        println!("hwmedia vs software first three frames: worst pixel difference {worst} (tolerance 2)");
+        assert!(
+            worst <= 2,
+            "hwmedia and software pictures differ by {worst}, tolerance is 2"
+        );
+    }
+
+    #[cfg(feature = "hwmedia")]
+    fn to_yuv420p(cpu: &lumina_video_core::video::CpuFrame) -> Vec<Vec<u8>> {
+        use lumina_video_core::video::PixelFormat;
+        let width = cpu.width as usize;
+        let height = cpu.height as usize;
+        let copy = |plane: &lumina_video_core::video::Plane, rows: usize, cols: usize| -> Vec<u8> {
+            (0..rows)
+                .flat_map(|row| plane.data.iter().skip(row * plane.stride).take(cols))
+                .copied()
+                .collect()
+        };
+        match cpu.format {
+            PixelFormat::Yuv420p => {
+                let luma = copy(cpu.planes.first().unwrap_or_else(|| panic!("no luma plane")), height, width);
+                let u = copy(cpu.planes.get(1).unwrap_or_else(|| panic!("no U plane")), height / 2, width / 2);
+                let v = copy(cpu.planes.get(2).unwrap_or_else(|| panic!("no V plane")), height / 2, width / 2);
+                vec![luma, u, v]
+            }
+            PixelFormat::Nv12 => {
+                let luma = copy(cpu.planes.first().unwrap_or_else(|| panic!("no luma plane")), height, width);
+                let chroma = cpu.planes.get(1).unwrap_or_else(|| panic!("no chroma plane"));
+                let mut u = Vec::with_capacity((width / 2) * (height / 2));
+                let mut v = Vec::with_capacity((width / 2) * (height / 2));
+                for row in 0..height / 2 {
+                    let start = row * chroma.stride;
+                    for col in 0..width / 2 {
+                        u.push(chroma.data.get(start + col * 2).copied().unwrap_or(0));
+                        v.push(chroma.data.get(start + col * 2 + 1).copied().unwrap_or(0));
+                    }
+                }
+                vec![luma, u, v]
+            }
+            other => panic!("unexpected pixel format in comparison: {other:?}"),
+        }
     }
 
     #[test]

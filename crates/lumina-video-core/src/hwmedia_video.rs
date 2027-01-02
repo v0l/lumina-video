@@ -161,39 +161,32 @@ impl crate::media_backend::PacketFactory for HwmediaPacketFactory {
 
     fn fill(&mut self, data: &[u8], pts_us: u64, keyframe: bool) -> &Packet {
         let ts = i64::try_from(pts_us).ok();
-        let reused = match self.reusable.as_mut() {
-            Some(packet) => match packet.payload.as_any_mut().downcast_mut::<HwmediaPacket>() {
-                Some(payload) => {
-                    payload.0.clear();
-                    payload.0.extend_from_slice(data);
-                    packet.pts = ts;
-                    packet.dts = ts;
-                    packet.keyframe = keyframe;
-                    true
-                }
-                None => false,
-            },
-            None => false,
-        };
-        if reused {
-            match self.reusable.as_ref() {
-                Some(packet) => return packet,
-                None => unreachable!(),
+        let mut reused = false;
+        if let Some(packet) = self.reusable.as_mut() {
+            if let Some(payload) = packet.payload.as_any_mut().downcast_mut::<HwmediaPacket>() {
+                payload.0.clear();
+                payload.0.extend_from_slice(data);
+                packet.pts = ts;
+                packet.dts = ts;
+                packet.keyframe = keyframe;
+                reused = true;
             }
         }
-        self.reusable = Some(Packet {
-            stream: 0,
-            pts: ts,
-            dts: ts,
-            duration: 0,
-            keyframe,
-            payload: Box::new(HwmediaPacket(data.to_vec())),
-        });
-        self.allocations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !reused {
+            self.reusable = Some(Packet {
+                stream: 0,
+                pts: ts,
+                dts: ts,
+                duration: 0,
+                keyframe,
+                payload: Box::new(HwmediaPacket(data.to_vec())),
+            });
+            self.allocations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         match self.reusable.as_ref() {
             Some(packet) => packet,
-            None => unreachable!(),
+            None => panic!("packet factory has no packet after storing one"),
         }
     }
 
