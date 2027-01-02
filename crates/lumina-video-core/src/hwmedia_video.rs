@@ -85,6 +85,123 @@ struct Plan {
     annex_b: Option<AnnexB>,
 }
 
+fn raw_stream(codec: RawCodec, spec: &RawVideoSpec) -> StreamInfo {
+    let name = match codec {
+        RawCodec::H264 => "h264",
+        RawCodec::H265 => "hevc",
+        RawCodec::Av1 => "av1",
+        RawCodec::Vp9 => "vp9",
+    };
+    StreamInfo {
+        index: 0,
+        kind: crate::media_backend::StreamKind::Video,
+        codec: name.into(),
+        extradata: spec.extradata.clone(),
+        native: crate::media_backend::NativeHandle::default(),
+        profile: None,
+        bit_depth: None,
+        language: None,
+        title: None,
+        default: true,
+        forced: false,
+        hearing_impaired: false,
+        bitmap_subtitle: false,
+        width: spec.width.max(1),
+        height: spec.height.max(1),
+        frame_rate: None,
+        pixel_aspect_ratio: None,
+        channels: 0,
+        sample_rate: 0,
+        bit_rate: 0,
+        time_base: (1, 1_000_000),
+        start_time: None,
+    }
+}
+
+struct HwmediaPacket(Vec<u8>);
+
+impl crate::media_backend::PacketPayload for HwmediaPacket {
+    fn bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+struct HwmediaPacketFactory {
+    reusable: Option<Packet>,
+    allocations: std::sync::atomic::AtomicU64,
+}
+
+impl HwmediaPacketFactory {
+    fn new() -> Self {
+        Self {
+            reusable: None,
+            allocations: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+}
+
+impl crate::media_backend::PacketFactory for HwmediaPacketFactory {
+    fn packet(&self, data: &[u8], pts_us: u64, keyframe: bool) -> Packet {
+        let ts = i64::try_from(pts_us).ok();
+        Packet {
+            stream: 0,
+            pts: ts,
+            dts: ts,
+            duration: 0,
+            keyframe,
+            payload: Box::new(HwmediaPacket(data.to_vec())),
+        }
+    }
+
+    fn fill(&mut self, data: &[u8], pts_us: u64, keyframe: bool) -> &Packet {
+        let ts = i64::try_from(pts_us).ok();
+        let reused = match self.reusable.as_mut() {
+            Some(packet) => match packet.payload.as_any_mut().downcast_mut::<HwmediaPacket>() {
+                Some(payload) => {
+                    payload.0.clear();
+                    payload.0.extend_from_slice(data);
+                    packet.pts = ts;
+                    packet.dts = ts;
+                    packet.keyframe = keyframe;
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        };
+        if reused {
+            match self.reusable.as_ref() {
+                Some(packet) => return packet,
+                None => unreachable!(),
+            }
+        }
+        self.reusable = Some(Packet {
+            stream: 0,
+            pts: ts,
+            dts: ts,
+            duration: 0,
+            keyframe,
+            payload: Box::new(HwmediaPacket(data.to_vec())),
+        });
+        self.allocations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self.reusable.as_ref() {
+            Some(packet) => packet,
+            None => unreachable!(),
+        }
+    }
+
+    fn buffer_allocations(&self) -> u64 {
+        self.allocations.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 fn av1_sequence_header(extradata: &[u8]) -> Vec<u8> {
     match extradata {
         [0x81, _, _, _, obus @ ..] => obus.to_vec(),
@@ -512,14 +629,49 @@ impl VideoDecoderProvider for HwmediaVideoProvider {
         Some(self.route_note(&plan))
     }
 
-    fn supports_raw(&self, _codec: RawCodec) -> Result<(), String> {
-        Err("hwmedia does not decode live MoQ streams yet".into())
+    fn supports_raw(&self, codec: RawCodec) -> Result<(), String> {
+        let plan = plan_for(&raw_stream(
+            codec,
+            &RawVideoSpec {
+                codec,
+                extradata: Vec::new(),
+                width: 320,
+                height: 240,
+                low_latency: false,
+            },
+        ))?;
+        self.backend()
+            .capabilities()
+            .check(Media::Video, Direction::Decode, &plan.config)
+            .map_err(|e| format!("hwmedia: {e}"))
     }
 
-    fn open_raw(&self, _spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError> {
-        Err(MediaError::Unsupported(
-            "hwmedia does not decode live MoQ streams yet".into(),
-        ))
+    fn open_raw(&self, spec: &RawVideoSpec) -> Result<RawVideoDecoder, MediaError> {
+        let mut plan = plan_for(&raw_stream(spec.codec, spec)).map_err(MediaError::Unsupported)?;
+        plan.config.low_latency = spec.low_latency;
+        self.capable(&plan).map_err(MediaError::Unsupported)?;
+        let route = self.frame_route(&plan);
+        plan.config.output = output_for(
+            plan.config.bit_depth,
+            matches!(route, Ok(FrameRoute::DmaBuf | FrameRoute::CudaBridge)),
+        );
+        let decoder = self
+            .backend()
+            .open_video_decoder(plan.config)
+            .map_err(|e| MediaError::Open(format!("hwmedia: {e}")))?;
+        Ok(RawVideoDecoder {
+            decoder: Box::new(HwmediaVideoDecode {
+                decoder,
+                pending: VecDeque::new(),
+                flush: None,
+                draining: false,
+                annex_b: plan.annex_b,
+                time_base: (1, 1_000_000),
+                #[cfg(target_os = "linux")]
+                shares_dmabuf: matches!(route, Ok(FrameRoute::DmaBuf)),
+            }),
+            packets: Box::new(HwmediaPacketFactory::new()),
+        })
     }
 
     fn open(

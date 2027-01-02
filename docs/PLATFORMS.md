@@ -5,14 +5,14 @@ recorded run is marked unverified.
 
 ## Support matrix
 
-| Platform | Video decoder | Frames reach the GPU as | CI |
-|----------|---------------|-------------------------|----|
-| Linux | FFmpeg software. Hardware through the `hwmedia` feature | CPU upload. With `hwmedia`, zero copy where the driver allows | Builds and tests |
-| macOS | FFmpeg software. VideoToolbox through the `hwmedia` feature | CPU upload. With `hwmedia`, IOSurface zero copy | Builds and tests, without `hwmedia` |
-| Windows | FFmpeg software. Media Foundation through `windows-native-video` | CPU upload. D3D zero copy import is untested | Builds and tests core |
-| Android | ExoPlayer and MediaCodec | AHardwareBuffer into Vulkan, see [ANDROID.md](ANDROID.md) | Build check only |
-| iOS | AVFoundation and VideoToolbox | IOSurface, see [IOS.md](IOS.md) | Build check only (simulator target) |
-| Web | `HTMLVideoElement`, hls.js for HLS outside Safari | `copy_external_image_to_texture` (WebGPU) | Build check only |
+| Platform | Video decoder | Frames reach the GPU as | hwmedia | CI |
+|----------|---------------|-------------------------|---------|----|
+| Linux | FFmpeg software. Hardware through the `hwmedia` feature | CPU upload. With `hwmedia`, zero copy where the driver allows | VA-API and NVDEC, live MoQ path on Linux | Builds and tests |
+| macOS | FFmpeg software. VideoToolbox through the `hwmedia` feature | CPU upload. With `hwmedia`, IOSurface zero copy | VideoToolbox, file path | Builds and tests, without `hwmedia` |
+| Windows | FFmpeg software. Media Foundation through `windows-native-video` | CPU upload. D3D zero copy import is untested | Not wired yet | Builds and tests core |
+| Android | ExoPlayer and MediaCodec | AHardwareBuffer into Vulkan, see [ANDROID.md](ANDROID.md) | Not wired yet | Build check only |
+| iOS | AVFoundation and VideoToolbox | IOSurface, see [IOS.md](IOS.md) | Not wired yet | Build check only (simulator target) |
+| Web | `HTMLVideoElement`, hls.js for HLS outside Safari | `copy_external_image_to_texture` (WebGPU) | Not wired yet | Build check only |
 
 `LUMINA_VIDEO_BACKEND=ffmpeg` turns hardware and native decode off on Linux, macOS and Windows.
 

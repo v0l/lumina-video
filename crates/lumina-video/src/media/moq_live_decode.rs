@@ -349,7 +349,8 @@ pub(crate) mod tests {
         let Some((extradata, units)) = h264_access_units() else {
             return;
         };
-        let providers = default_providers().unwrap();
+        let mut providers = default_providers().unwrap();
+        providers.hardware_video.clear();
         let mut live =
             LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
                 .unwrap();
@@ -415,7 +416,8 @@ pub(crate) mod tests {
         let Some((extradata, units)) = h264_access_units() else {
             return;
         };
-        let providers = default_providers().unwrap();
+        let mut providers = default_providers().unwrap();
+        providers.hardware_video.clear();
         let mut live =
             LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
                 .unwrap();
@@ -433,7 +435,8 @@ pub(crate) mod tests {
             eprintln!("ffmpeg missing, skipping");
             return;
         };
-        let providers = default_providers().unwrap();
+        let mut providers = default_providers().unwrap();
+        providers.hardware_video.clear();
         let mut live =
             LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
                 .unwrap();
@@ -467,7 +470,8 @@ pub(crate) mod tests {
         let Some((extradata, units)) = h264_access_units() else {
             return;
         };
-        let providers = default_providers().unwrap();
+        let mut providers = default_providers().unwrap();
+        providers.hardware_video.clear();
         let mut live =
             LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
                 .unwrap();
@@ -479,6 +483,60 @@ pub(crate) mod tests {
             .decode(&units[0].0, 80_000, true, true)
             .unwrap()
             .is_some());
+    }
+
+    #[cfg(feature = "hwmedia")]
+    #[test]
+    fn hwmedia_and_software_paths_decode_the_same_first_frames() {
+        let Some((extradata, units)) = h264_access_units() else {
+            eprintln!("ffmpeg missing, skipping");
+            return;
+        };
+        let providers = default_providers().unwrap();
+        let mut hardware = match LiveVideoDecoder::open_with(
+            &providers,
+            RawCodec::H264,
+            Some(&extradata),
+            320,
+            240,
+        ) {
+            Ok(live) if !live.path().is_software() => live,
+            _ => {
+                eprintln!("no hwmedia H.264 decoder here, skipping");
+                return;
+            }
+        };
+        let mut software_providers = providers;
+        software_providers.hardware_video.clear();
+        let mut software = LiveVideoDecoder::open_with(
+            &software_providers,
+            RawCodec::H264,
+            Some(&extradata),
+            320,
+            240,
+        )
+        .unwrap();
+        assert!(software.path().is_software());
+        let mut hardware_frames = Vec::new();
+        let mut software_frames = Vec::new();
+        for (i, (data, key)) in units.iter().enumerate() {
+            let pts_us = i as u64 * 40_000;
+            if let Some(f) = hardware.decode(data, pts_us, *key, true).unwrap() {
+                hardware_frames.push(f.pts);
+            }
+            if let Some(f) = software.decode(data, pts_us, *key, true).unwrap() {
+                software_frames.push(f.pts);
+            }
+        }
+        hardware_frames.extend(hardware.drain().iter().map(|f| f.pts));
+        software_frames.extend(software.drain().iter().map(|f| f.pts));
+        assert!(
+            hardware_frames.len() == software_frames.len(),
+            "hwmedia {} frames, software {} frames",
+            hardware_frames.len(),
+            software_frames.len()
+        );
+        assert_eq!(&hardware_frames[..3], &software_frames[..3]);
     }
 
     #[test]

@@ -110,6 +110,8 @@ jobs:
         run: cargo test --package lumina-video --package lumina-video-demo --verbose
       - name: Run the passthrough sink tests on the ALSA null and file devices
         run: cargo test --package lumina-video-passthrough --all-features
+      - name: Build with the hwmedia feature on Linux
+        run: cargo check --package lumina-video-core --package lumina-video --features hwmedia,moq --all-targets
 
   ffmpeg-macos:
     name: LGPL FFmpeg (macOS)
