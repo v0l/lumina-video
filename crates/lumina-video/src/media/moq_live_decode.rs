@@ -503,14 +503,9 @@ pub(crate) mod tests {
             return;
         };
         let providers = default_providers().unwrap();
-        let mut hardware = LiveVideoDecoder::open_with(
-            &providers,
-            RawCodec::H264,
-            Some(&extradata),
-            320,
-            240,
-        )
-        .unwrap();
+        let mut hardware =
+            LiveVideoDecoder::open_with(&providers, RawCodec::H264, Some(&extradata), 320, 240)
+                .unwrap();
         if hardware.path().is_software() {
             panic!(
                 "hwmedia H.264 decoder did not open, fell back: {:?}",
@@ -576,14 +571,17 @@ pub(crate) mod tests {
             let hardware_planes = to_yuv420p(hardware_cpu);
             let software_planes = to_yuv420p(software_cpu);
             assert_eq!(hardware_planes.len(), software_planes.len());
-            for (plane_index, (hardware_plane, software_plane)) in
-                hardware_planes.iter().zip(software_planes.iter()).enumerate()
+            for (plane_index, (hardware_plane, software_plane)) in hardware_planes
+                .iter()
+                .zip(software_planes.iter())
+                .enumerate()
             {
                 assert_eq!(hardware_plane.len(), software_plane.len());
                 for (hardware_value, software_value) in
                     hardware_plane.iter().zip(software_plane.iter())
                 {
-                    worst = worst.max((i32::from(*hardware_value) - i32::from(*software_value)).abs());
+                    worst =
+                        worst.max((i32::from(*hardware_value) - i32::from(*software_value)).abs());
                 }
                 println!(
                     "frame {index} plane {plane_index}: {} bytes compared, worst difference {worst}",
@@ -591,7 +589,9 @@ pub(crate) mod tests {
                 );
             }
         }
-        println!("hwmedia vs software first three frames: worst pixel difference {worst} (tolerance 2)");
+        println!(
+            "hwmedia vs software first three frames: worst pixel difference {worst} (tolerance 2)"
+        );
         assert!(
             worst <= 2,
             "hwmedia and software pictures differ by {worst}, tolerance is 2"
@@ -611,14 +611,37 @@ pub(crate) mod tests {
         };
         match cpu.format {
             PixelFormat::Yuv420p => {
-                let luma = copy(cpu.planes.first().unwrap_or_else(|| panic!("no luma plane")), height, width);
-                let u = copy(cpu.planes.get(1).unwrap_or_else(|| panic!("no U plane")), height / 2, width / 2);
-                let v = copy(cpu.planes.get(2).unwrap_or_else(|| panic!("no V plane")), height / 2, width / 2);
+                let luma = copy(
+                    cpu.planes
+                        .first()
+                        .unwrap_or_else(|| panic!("no luma plane")),
+                    height,
+                    width,
+                );
+                let u = copy(
+                    cpu.planes.get(1).unwrap_or_else(|| panic!("no U plane")),
+                    height / 2,
+                    width / 2,
+                );
+                let v = copy(
+                    cpu.planes.get(2).unwrap_or_else(|| panic!("no V plane")),
+                    height / 2,
+                    width / 2,
+                );
                 vec![luma, u, v]
             }
             PixelFormat::Nv12 => {
-                let luma = copy(cpu.planes.first().unwrap_or_else(|| panic!("no luma plane")), height, width);
-                let chroma = cpu.planes.get(1).unwrap_or_else(|| panic!("no chroma plane"));
+                let luma = copy(
+                    cpu.planes
+                        .first()
+                        .unwrap_or_else(|| panic!("no luma plane")),
+                    height,
+                    width,
+                );
+                let chroma = cpu
+                    .planes
+                    .get(1)
+                    .unwrap_or_else(|| panic!("no chroma plane"));
                 let mut u = Vec::with_capacity((width / 2) * (height / 2));
                 let mut v = Vec::with_capacity((width / 2) * (height / 2));
                 for row in 0..height / 2 {
